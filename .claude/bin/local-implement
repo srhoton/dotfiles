@@ -198,7 +198,8 @@ WATCH_FAILS=${LI_WATCH_FAILS:-3}
 # Hard limits on what comes out of a container (corollary 2): patch.diff 2 MB, gate.txt 1 MB.
 MAX_PATCH_BYTES=2097152
 MAX_GATE_BYTES=1048576
-# The enumerated tokens stage A may hold (4.3-g). Every other ${VAR} a .npmrc names gets offline-dummy.
+# The enumerated tokens stage A may hold (4.3-g). Every other ${VAR} a .npmrc names gets offline-dummy, and so does
+# ORG_GRADLE_PROJECT_codeartifactToken in every no-network stage of a Gradle repo (li_dummy_env).
 TOKEN_VARS="AWS_CODEARTIFACT_TOKEN ORG_GRADLE_PROJECT_codeartifactToken FONT_AWESOME_AUTH_TOKEN TF_TOKEN_app_harness_io"
 
 LI_RUN=""
@@ -231,6 +232,7 @@ LI_BASELINE=""
 LI_SEED_HEAD=""
 LI_SEED_BRANCH=""
 LI_NPMRC_VARS=()
+LI_GRADLE_REPO=0   # 1 when the seed has a gradlew; set by stage A, read by li_dummy_env
 LI_TOK_NAMES=()
 LI_TOK_VALS=()
 
@@ -3821,6 +3823,9 @@ li_have_tok() { local n; for n in ${LI_TOK_NAMES[@]+"${LI_TOK_NAMES[@]}"}; do if
 li_tok_add() { LI_TOK_NAMES+=("$1"); LI_TOK_VALS+=("$2"); }
 # li_dummy_env [A]: sets LI_DENV to `-e VAR=offline-dummy` for every .npmrc variable that has no real value in this stage.
 # Only stage A holds real tokens (pass A there: a variable it holds is left out); every later stage gets the dummy for all.
+# In a Gradle repo every later stage also gets ORG_GRADLE_PROJECT_codeartifactToken=offline-dummy (what the image's offline
+# ca-token stub prints), so a bare ./gradlew in a probe can read settings.gradle's $codeartifactToken. Stage A is left alone:
+# it holds the real token through the env-file (a -e would override it), or its build never reads the property.
 li_dummy_env() {
   local v
   LI_DENV=()
@@ -3828,6 +3833,13 @@ li_dummy_env() {
     if [ "${1:-}" = A ] && li_have_tok "$v"; then continue; fi
     LI_DENV+=(-e "$v=offline-dummy")
   done
+  if [ "${1:-}" != A ]; then
+    # LI_GRADLE_REPO is set by stage A's setup; a later stage that runs without it would silently lose the dummy.
+    [ "$LI_STAGE_A_DONE" = 1 ] || die "li_dummy_env: a no-network stage was set up before stage A has run (LI_GRADLE_REPO is not set)"
+    if [ "$LI_GRADLE_REPO" = 1 ] && ! li_npmrc_ref ORG_GRADLE_PROJECT_codeartifactToken; then
+      LI_DENV+=(-e "ORG_GRADLE_PROJECT_codeartifactToken=offline-dummy")
+    fi
+  fi
 }
 # li_ca_token <npm|gradle> <VAR>: the host's real ca-token. Sets TOKV (never printed) or LI_TOK_ERR and returns 1.
 TOKV=""
@@ -4025,6 +4037,7 @@ li_stage_A() {
   li_volume_create "li-$LI_RUN-work"
   docker volume inspect "$LI_CACHE_VOL" >/dev/null 2>&1 || docker volume create --label li.role=cache "$LI_CACHE_VOL" >/dev/null || die "cannot create $LI_CACHE_VOL"
   li_npmrc_vars "$LI_RUN_TMP/seed"
+  if [ -f "$LI_RUN_TMP/seed/gradlew" ]; then LI_GRADLE_REPO=1; else LI_GRADLE_REPO=0; fi
   li_tokens_collect
   li_tok_envfile; envf=$TMPF
   li_stage_env; li_proxy_env; li_dummy_env A
