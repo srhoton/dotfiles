@@ -2833,6 +2833,7 @@ for st in a2 a2g model diff gate; do
   L=$(cl $st)
   has "stage $st: AWS_CODEARTIFACT_TOKEN is the dummy (the real one is never here)" "$L" "-e AWS_CODEARTIFACT_TOKEN=offline-dummy"
   has "stage $st: NPM_REGISTRY is the dummy" "$L" "-e NPM_REGISTRY=offline-dummy"
+  lacks "stage $st: a node-only tree (no gradlew) gets no Gradle dummy" "$L" "ORG_GRADLE_PROJECT_codeartifactToken"
   has "stage $st: on the no-network net" "$L" "--network li-none"
 done
 has "stage B: the /in volume is read-only" "$MOD" "-v li-$RUN_ID-in:/in:ro"
@@ -3417,6 +3418,17 @@ has "the stage runs with both names in LI_TOKEN_NAMES (names only)" "$(calls)" "
 eq "the scan looked for both tokens" "AWS_CODEARTIFACT_TOKEN,ORG_GRADLE_PROJECT_codeartifactToken" "$(rj '",".join(d["facts"]["scan"]["names"])')"
 check "the user's wrapper distribution is in the shared cache volume" bash -c "find '$FAKE_DIR'/vols/li-cache-* -name 'gradle-8.5-bin.zip.ok' | grep -q ."
 no_leaks "no Gradle or npm token in any argv, env, state or output"
+# a bare ./gradlew in a no-network stage (the probe's) reads settings.gradle's $codeartifactToken: the sandbox sets the dummy
+for st in a2 a2g model diff gate; do
+  has "Gradle repo, stage $st: ORG_GRADLE_PROJECT_codeartifactToken is the dummy" "$(cl $st)" "-e ORG_GRADLE_PROJECT_codeartifactToken=offline-dummy"
+done
+lacks "Gradle repo, stage A: the real Gradle token is in the env-file only, never a -e" "$(cl install)" "-e ORG_GRADLE_PROJECT_codeartifactToken="
+gradle_world gt-dummy2 '// a plain build'; gw_dist; : > "$W/claude/bin/fail-gradle"; LI_GRADLE_HOME="$GH" run_li
+eq "a plain Gradle build with no Gradle token: ACCEPTED" 0 "$RC"; show 0
+lacks "...stage A has no Gradle dummy either" "$(cl install)" "-e ORG_GRADLE_PROJECT_codeartifactToken="
+for st in a2 a2g model diff gate; do
+  has "...stage $st still gets the dummy (the tree has a gradlew)" "$(cl $st)" "-e ORG_GRADLE_PROJECT_codeartifactToken=offline-dummy"
+done
 gradle_world gt-missing '// uses codeartifact'; LI_GRADLE_HOME="$GH" run_li
 eq "a wrapper distribution the host does not have: FALLBACK install" 10 "$RC"; has "...and says so" "$OUT" "FALLBACK install:"
 gradle_world gt-notoken '// uses codeartifact'; gw_dist; : > "$W/claude/bin/fail-gradle"; LI_GRADLE_HOME="$GH" run_li
