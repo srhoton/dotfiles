@@ -1,0 +1,25 @@
+// Stage A prefetch (liPrefetch): resolve every resolvable configuration, buildscript ones included, in every
+// project, so the later offline stages find every artifact in the cache. `./gradlew dependencies` covers only
+// the root project; this covers all of them. Run as: ./gradlew --no-daemon -I <this file> liPrefetch
+allprojects {
+  tasks.register("liPrefetch") {
+    doLast {
+      def fails = 0
+      // The first non-blank line of the message, or the exception class when there is none: an exception with a
+      // null or empty message must not make the catch block itself throw (readLines().first() on an empty list does).
+      def firstLine = { Throwable t ->
+        def lines = (t.message ?: '').readLines().findAll { it.trim() }
+        lines ? lines.first().trim() : t.class.name
+      }
+      (project.buildscript.configurations + project.configurations).findAll { it.canBeResolved }.each { c ->
+        try {
+          c.resolve()
+        } catch (Exception e) {
+          fails++
+          logger.warn("liPrefetch ${project.path}:${c.name} -> ${firstLine(e)}")
+        }
+      }
+      logger.lifecycle("liPrefetch ${project.path} done, unresolved=${fails}")
+    }
+  }
+}

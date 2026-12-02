@@ -1,0 +1,8 @@
+#!/bin/bash
+# Offline stub for the sandbox. Prints a dummy token in the exact shape repo-gate parses
+# (`export VAR='...'`); no network, no AWS, no real credential.
+case "${1:-} ${2:-}" in
+  "--env gradle") echo "export ORG_GRADLE_PROJECT_codeartifactToken='offline-dummy'" ;;
+  "--env npm") echo "export AWS_CODEARTIFACT_TOKEN='offline-dummy'" ;;
+  *) echo "ca-token (offline stub): usage: ca-token --env gradle|npm" >&2; exit 2 ;;
+esac

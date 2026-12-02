@@ -132,7 +132,7 @@ Language and tool rules live in `~/.claude/rules/` and load when matching files 
 - For any single output that would exceed roughly 150 lines or include large code/diff/log blocks (review findings, migration plans, scraped log dumps, multi-file refactor diffs): write the full content to `~/.claude/scratch/<repo-basename>/<topic>-<ISO8601>.md` (`mkdir -p` on demand) and post only a 3-bullet summary in chat with the path. Hard output-token caps have killed prior sessions mid-task; the scratch file is the durable artifact, chat is the index. Applies especially to reviewer output, deployment plans, and long log analyses.
 
 ### Compaction
-- When compacting, preserve: modified files, branches and PR numbers, test and gate commands with their last result, the review/fix round count, and every hard constraint stated in the session (prod read-only, secrets, public repo).
+- When compacting, preserve: modified files, branches and PR numbers, test and gate commands with their last result, the review/fix round count and the diff-growth measure recorded before and after each fix round, any `/deliver --local` state (the `local-implement` run ids, the ledger file, the budget file and the host-gate file path), and every hard constraint stated in the session (prod read-only, secrets, public repo).
 
 ## Code Quality
 - Prefer correct, complete implementations over minimal ones.
@@ -172,7 +172,7 @@ Adhere to the following guidelines when using tools:
   - **`haiku`** — pure lookups and transcription with no judgment: locating files or symbols, listing matches, counting rows or items, copying or reformatting already-written content into Jira, Confluence, or GitHub. Bulk Jira writes (5 or more in one step) are built as a list in the main loop and applied by one `model: haiku` agent that returns one result line per operation.
   - **`sonnet`** — the default for `Explore` and other read-only research that must read and then summarize or classify: mapping a contract, impact or drift audits, inventorying a repo's conventions.
   - **Omit `model` (inherit Opus)** — design, adversarial critique, root-cause triage, fix design, and orchestration. `Plan` agents always inherit.
-  - **Code writing goes to a Sonnet-pinned agent**: the `implementer` agent (`/deliver` Phase 2, the `/review` fix loop, any approved plan). Don't write that code in the main loop. The reviewers are pinned to Opus, except `code-quality-reviewer`, which is pinned to Sonnet.
+  - **Code writing goes to a Sonnet-pinned agent**: the `implementer` agent (`/deliver` Phase 2, the `/review` fix loop, any approved plan). Don't write that code in the main loop, except `/deliver --local` sections and its local fix rounds, which run through `bin/local-implement` in its sandbox and are applied only after the user approves them. The reviewers are pinned to Opus, except `code-quality-reviewer`, which is pinned to Sonnet.
   - When unsure between tiers, take the higher one; a wrong answer from a cheaper model costs more than it saves. Pinned custom agents (`model:` in their frontmatter: the implementer, the reviewers, `finding-verifier`, `premise-verifier`) keep their own model; never pass `model` to override it. `hooks/guard-agent-model.sh` blocks an override.
 
 ### Thinking Depth
