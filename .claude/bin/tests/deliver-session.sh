@@ -11,6 +11,10 @@
 #
 # Usage: bin/tests/deliver-session.sh        (exit 1 if any case fails)
 
+# SC1010: `do` here is the rex subcommand name (rcalls do, FAKE_REX_FAIL_ON=do), not a
+# loop keyword. SC1087: "$VAR[arg]" is deliberate: the logged argv text is [arg][arg].
+# shellcheck disable=SC1010,SC1087
+
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -631,6 +635,200 @@ assert_out_has "help - prints header usage" "deliver-session <repo> <ticket>"
 assert_out_lacks "help - stops at end of header" "set -uo pipefail"
 OUT=$("$DS" myrepo -h 2>&1); RC=$?
 assert_eq "-h after a positional - exit 0" 0 "$RC"
+
+# ---- 14. --local ------------------------------------------------------------------------------------------
+# The prompt becomes "/deliver <url> --local" in every launch mode; nothing else changes.
+# ${VAR%]} drops the closing bracket of the logged last argument, so " --local]" replaces it.
+LOCAL_PROMPT="/deliver $URL1 --local"
+note_count() { printf '%s\n' "$ERR" | grep -cF -- "--local did not apply"; }
+
+# launch mode 1: tmux new session (outside tmux)
+new_case l1
+run_ds myrepo HUB-841 --detach --local
+assert_eq "--local tmux new-session - exit 0" 0 "$RC"
+assert_eq "--local tmux new-session - exact argv, prompt has --local" "${NEW_HUB%]} --local]" "$(line_of new-session)"
+new_case l1b
+run_ds myrepo HUB-841 --detach
+assert_eq "no --local tmux new-session - prompt unchanged" "$NEW_HUB" "$(line_of new-session)"
+new_case l1c
+run_ds myrepo HUB-841 --dry-run --local
+eval "DRY_ARGV=($OUT)"
+assert_eq "--local tmux new-session --dry-run - last argument" "$LOCAL_PROMPT" "${DRY_ARGV[${#DRY_ARGV[@]}-1]}"
+assert_eq "--local tmux new-session --dry-run - argument count unchanged" 20 "${#DRY_ARGV[@]}"
+assert_eq "--local tmux new-session --dry-run - nothing created" 0 "$(calls new-session)"
+
+# launch mode 2: tmux pane
+new_case l2
+TMUX="$INSIDE" run_ds myrepo HUB-841 --local
+assert_eq "--local tmux pane - exit 0" 0 "$RC"
+assert_eq "--local tmux pane - exact split-window argv" "$SPLIT_HEAD${SPLIT_TAIL%]} --local]" "$(line_of split-window)"
+new_case l2b
+TMUX="$INSIDE" run_ds myrepo HUB-841
+assert_eq "no --local tmux pane - prompt unchanged" "$SPLIT_HEAD$SPLIT_TAIL" "$(line_of split-window)"
+new_case l2c
+TMUX="$INSIDE" run_ds myrepo HUB-841 --dry-run --local
+eval "DRY_ARGV=($OUT)"
+assert_eq "--local tmux pane --dry-run - last argument" "$LOCAL_PROMPT" "${DRY_ARGV[${#DRY_ARGV[@]}-1]}"
+assert_eq "--local tmux pane --dry-run - argument count unchanged" 21 "${#DRY_ARGV[@]}"
+assert_eq "--local tmux pane --dry-run - nothing created" 0 "$(calls split-window)"
+
+# launch mode 3: Rex split
+new_case l3
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841 --local
+assert_eq "--local rex split - exit 0" 0 "$RC"
+assert_eq "--local rex split - exact split argv" "$RX_SPLIT[--json]${RX_TAIL%]} --local]" "$(rline_of split)"
+new_case l3b
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841
+assert_eq "no --local rex split - prompt unchanged" "$RX_SPLIT[--json]$RX_TAIL" "$(rline_of split)"
+new_case l3c
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841 --dry-run --local
+eval "DRY_ARGV=($OUT)"
+assert_eq "--local rex split --dry-run - last argument" "$LOCAL_PROMPT" "${DRY_ARGV[${#DRY_ARGV[@]}-1]}"
+assert_eq "--local rex split --dry-run - argument count unchanged" 26 "${#DRY_ARGV[@]}"
+assert_eq "--local rex split --dry-run - nothing created" 0 "$(rcalls split)"
+
+# launch mode 4: Rex new session
+RX_NEW="[new][HUB-841][-c][$GIT_ROOT/myrepo][--shell=none][--json]"
+new_case l4
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841 --new-session --detach --local
+assert_eq "--local rex new - exit 0" 0 "$RC"
+assert_eq "--local rex new - exact new argv" "$RX_NEW${RX_TAIL%]} --local]" "$(rline_of new)"
+new_case l4b
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841 --new-session --detach
+assert_eq "no --local rex new - prompt unchanged" "$RX_NEW$RX_TAIL" "$(rline_of new)"
+new_case l4c
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841 --new-session --dry-run --local
+eval "DRY_ARGV=($OUT)"
+assert_eq "--local rex new --dry-run - last argument" "$LOCAL_PROMPT" "${DRY_ARGV[${#DRY_ARGV[@]}-1]}"
+assert_eq "--local rex new --dry-run - argument count unchanged" 20 "${#DRY_ARGV[@]}"
+assert_eq "--local rex new --dry-run - nothing created" 0 "$(rcalls new)"
+new_case l4d
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841 --new-session --dry-run
+eval "DRY_ARGV=($OUT)"
+assert_eq "no --local rex new --dry-run - argument count (baseline)" 20 "${#DRY_ARGV[@]}"
+
+# option placement: before, between and after the positionals; after -- it is positional
+new_case l5
+run_ds --local myrepo HUB-841 --detach
+assert_eq "--local before positionals - prompt has --local" "${NEW_HUB%]} --local]" "$(line_of new-session)"
+new_case l5b
+run_ds myrepo --local HUB-841 --detach
+assert_eq "--local between positionals - prompt has --local" "${NEW_HUB%]} --local]" "$(line_of new-session)"
+new_case l5c
+run_ds myrepo HUB-841 --detach --local
+assert_eq "--local after positionals - prompt has --local" "${NEW_HUB%]} --local]" "$(line_of new-session)"
+new_case l5d
+run_ds -- myrepo HUB-841 --local
+assert_eq "--local after -- is a third positional - exit 3" 3 "$RC"
+assert_err_has "--local after -- - too many arguments" "too many arguments: --local"
+assert_eq "--local after -- - no tmux call" 0 "$(total_calls)"
+new_case l5e
+run_ds --local -- myrepo HUB-841 --detach
+assert_eq "--local before -- still counts, later -d is positional - exit 3" 3 "$RC"
+assert_err_has "usage error - usage line lists --local" "[--local]"
+new_case l5f
+TMUX="$INSIDE" run_ds --local -- myrepo HUB-841
+assert_eq "--local before -- with two positionals - exit 0" 0 "$RC"
+assert_eq "--local before -- - prompt has --local" "$SPLIT_HEAD${SPLIT_TAIL%]} --local]" "$(line_of split-window)"
+
+# rejoin paths: nothing is started, so one stderr note says --local did not apply
+NOTE="--local did not apply: the existing pane, block or session was not restarted"
+DRY_NOTE="--local would not apply: the existing pane, block or session is not restarted"
+
+new_case l6
+TMUX="$INSIDE" FAKE_LIST_PANES=$'%9 HUB-841' run_ds myrepo HUB-841 --local
+assert_eq "--local existing pane - exit 0" 0 "$RC"
+assert_err_has "--local existing pane - note" "$NOTE"
+assert_eq "--local existing pane - exactly one note" 1 "$(note_count)"
+assert_eq "--local existing pane - still selects it" "[select-pane][-t][%9]" "$(line_of select-pane)"
+assert_eq "--local existing pane - nothing started" 0 "$(calls split-window)"
+new_case l6b
+TMUX="$INSIDE" FAKE_LIST_PANES=$'%9 HUB-841' run_ds myrepo HUB-841 --local --detach
+assert_eq "--local existing pane --detach - exit 0" 0 "$RC"
+assert_eq "--local existing pane --detach - exactly one note" 1 "$(note_count)"
+new_case l6c
+TMUX="$INSIDE" FAKE_LIST_PANES=$'%9 HUB-841' run_ds myrepo HUB-841 --local --dry-run
+assert_eq "--local existing pane --dry-run - exit 0" 0 "$RC"
+assert_out_has "--local existing pane --dry-run - message says so" "$DRY_NOTE"
+assert_eq "--local existing pane --dry-run - no stderr note" 0 "$(note_count)"
+new_case l6d
+TMUX="$INSIDE" FAKE_LIST_PANES=$'%9 HUB-841' run_ds myrepo HUB-841
+assert_eq "no --local existing pane - no note" 0 "$(note_count)"
+new_case l6e
+TMUX="$INSIDE" FAKE_LIST_PANES=$'%9 HUB-841' run_ds myrepo HUB-841 --dry-run
+assert_out_lacks "no --local existing pane --dry-run - message unchanged" "--local"
+
+new_case l7
+FAKE_HAS_SESSION=1 run_ds myrepo HUB-841 --local
+assert_eq "--local existing tmux session - exit 0" 0 "$RC"
+assert_err_has "--local existing tmux session - note" "$NOTE"
+assert_eq "--local existing tmux session - exactly one note" 1 "$(note_count)"
+assert_eq "--local existing tmux session - still attaches" "[attach-session][-t][=HUB-841]" "$(line_of attach-session)"
+assert_eq "--local existing tmux session - nothing started" 0 "$(calls new-session)"
+new_case l7b
+FAKE_HAS_SESSION=1 run_ds myrepo HUB-841 --local --detach
+assert_eq "--local existing tmux session --detach - exit 0" 0 "$RC"
+assert_eq "--local existing tmux session --detach - exactly one note" 1 "$(note_count)"
+new_case l7c
+FAKE_HAS_SESSION=1 run_ds myrepo HUB-841 --local --dry-run
+assert_eq "--local existing tmux session --dry-run - exit 0" 0 "$RC"
+assert_out_has "--local existing tmux session --dry-run - message says so" "$DRY_NOTE"
+assert_eq "--local existing tmux session --dry-run - no stderr note" 0 "$(note_count)"
+new_case l7d
+FAKE_HAS_SESSION=1 run_ds myrepo HUB-841
+assert_eq "no --local existing tmux session - no note" 0 "$(note_count)"
+
+new_case l8
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_BLOCKS="$BLK_MINE" run_ds myrepo HUB-841 --local
+assert_eq "--local existing rex block - exit 0" 0 "$RC"
+assert_err_has "--local existing rex block - note" "$NOTE"
+assert_eq "--local existing rex block - exactly one note" 1 "$(note_count)"
+assert_eq "--local existing rex block - still focuses it" "[focus][-s][$RS][block:b9]" "$(rline_of focus)"
+assert_eq "--local existing rex block - nothing started" 0 "$(rcalls split)"
+new_case l8b
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_BLOCKS="$BLK_MINE" run_ds myrepo HUB-841 --local --detach
+assert_eq "--local existing rex block --detach - exit 0" 0 "$RC"
+assert_eq "--local existing rex block --detach - exactly one note" 1 "$(note_count)"
+new_case l8c
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_BLOCKS="$BLK_MINE" run_ds myrepo HUB-841 --local --dry-run
+assert_eq "--local existing rex block --dry-run - exit 0" 0 "$RC"
+assert_out_has "--local existing rex block --dry-run - message says so" "$DRY_NOTE"
+assert_eq "--local existing rex block --dry-run - no stderr note" 0 "$(note_count)"
+new_case l8d
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_BLOCKS="$BLK_MINE" run_ds myrepo HUB-841
+assert_eq "no --local existing rex block - no note" 0 "$(note_count)"
+
+new_case l9
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_LS="$LS_HAS_KEY" run_ds myrepo HUB-841 --local
+assert_eq "--local existing rex session - exit 0" 0 "$RC"
+assert_err_has "--local existing rex session - note" "$NOTE"
+assert_eq "--local existing rex session - exactly one note" 1 "$(note_count)"
+assert_eq "--local existing rex session - still selects it" "[do][session.select][session_id=session:k1]" "$(rline_of do)"
+assert_eq "--local existing rex session - nothing started" 0 "$(rcalls split)"
+new_case l9b
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_LS="$LS_HAS_KEY" run_ds myrepo HUB-841 --local --detach
+assert_eq "--local existing rex session --detach - exit 0" 0 "$RC"
+assert_eq "--local existing rex session --detach - exactly one note" 1 "$(note_count)"
+new_case l9c
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_LS="$LS_HAS_KEY" run_ds myrepo HUB-841 --local --dry-run
+assert_eq "--local existing rex session --dry-run - exit 0" 0 "$RC"
+assert_out_has "--local existing rex session --dry-run - message says so" "$DRY_NOTE"
+assert_eq "--local existing rex session --dry-run - no stderr note" 0 "$(note_count)"
+new_case l9d
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_LS="$LS_HAS_KEY" run_ds myrepo HUB-841
+assert_eq "no --local existing rex session - no note" 0 "$(note_count)"
+
+# a launch prints no rejoin note
+new_case l10
+TMUX="$INSIDE" run_ds myrepo HUB-841 --local
+assert_eq "--local on a real launch - no rejoin note" 0 "$(note_count)"
+
+# help and usage document it
+OUT=$("$DS" --help 2>&1); RC=$?
+assert_out_has "help - documents --local" "--local       start /deliver in local mode"
+assert_out_has "help - usage line lists --local" "[--new-session] [--local] [--dry-run]"
+OUT=$("$DS" myrepo -h 2>&1); RC=$?
+assert_out_has "-h - mentions --local" "--local"
 
 echo
 echo "passed=$PASS failed=$FAIL"
