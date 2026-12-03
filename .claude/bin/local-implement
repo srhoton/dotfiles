@@ -63,6 +63,15 @@
 #              only when the gate ended with exit 1 and printed its whole run (the REPO-GATE summary, every gate of the
 #              baseline); a timeout, a kill or a truncated run is never excused. Newly red: FALLBACK host-gate (10), the
 #              manifest is `red`; nothing is rolled back for the caller.
+#              TERRAFORM (T1-T5): a section may change .tf files. Offline `terraform init` fails on the module registry
+#              whatever the code says, so nothing is inferred from its output. For each directory repo-gate prints (`.`,
+#              `terraform/`), a TYPECHECK that PASSED at baseline is judged strictly (newly red is a gate reason; on
+#              the host too); one that was red, skipped or absent at baseline is DEFERRED to the PR's CI: the judge
+#              records it in the deferred_gates fact of report.json (overwritten by every judge call) and the ACCEPTED,
+#              GATE OK, APPLIED and FINISHED lines print `deferred-gates=...`. terraform LINT (fmt -check) is required to
+#              have run and passed over every changed .tf, .tfvars and .tftest.hcl path; a .tf.json or plain .hcl path
+#              cannot be checked and is unverifiable. Module `source`, `backend`, `cloud`, `required_version` and
+#              `required_providers` lines and .harness/** are protected.
 #   host-gate  `--repo <root> --out <file>`: the host's repo-gate on the tree as it is, written to <file> (outside the repo)
 #              with a header naming the repo, HEAD, the tree's hash after the gate and the exit status: the baseline
 #              `apply --baseline-gate` accepts. Takes the apply lock. Exit 0 whatever the gate says.
@@ -2533,7 +2542,7 @@ GLOBS = [r"settings\.gradle.*", r"build\.gradle.*", r".*\.gradle", r".*\.gradle\
          r"vitest\.config\..*", r"vite\.config\..*", r"tsconfig.*\.json", r"eslint\.config\..*", r"\.eslintrc.*",
          r"\.prettierrc.*", r"babel\.config\..*", r"\.mocharc.*", r"playwright\.config\..*", r"cypress\.config\..*",
          r".*\.groovy"]
-DIRS = {"gradle", "buildsrc", "build-logic", ".husky", ".vscode", ".idea", ".github", "patches", "mockito-extensions"}
+DIRS = {"gradle", "buildsrc", "build-logic", ".husky", ".vscode", ".idea", ".github", "patches", "mockito-extensions", ".harness"}
 PY
 
 # PY_PROTECTED_TEXT: the sentence the prompt block carries, generated from PY_PROTECTED_LIST (the regexes read as globs).
@@ -2682,10 +2691,21 @@ for f in files:
         why = protected(p, refs)
         if why:
             verdict("fallback", "protected", "%s: %s" % (p, why), files)
+# (T3) Terraform is validated by the PR's CI, not here, so what that validation stands on is protected: the providers, the
+# module sources (what `init` fetches), the backend and the Terraform version. A line of one of these added, removed or
+# changed in a .tf, .tf.json or .tftest.hcl file is a FALLBACK (a `source =` in a resource is caught too: it cannot be told
+# from a module's in a diff, and the section goes to the Sonnet implementer instead). `.harness/**` is in DIRS above.
+TF_SENSITIVE = re.compile(r'^\s*"?(source|backend|cloud|required_version)"?\s*[={:"]')
 for f in parsed:
     d = dest_of(f)
-    if d and d.lower().endswith(".tf") and any("required_providers" in x for x in f["added"] + f["removed"] + f["ctx"]):
+    dl = (d or "").lower()
+    if dl.endswith((".tf", ".tf.json")) and any("required_providers" in x for x in f["added"] + f["removed"] + f["ctx"]):
         verdict("fallback", "protected", "%s: touches a required_providers block" % d, files)
+    if dl.endswith((".tf", ".tf.json", ".tftest.hcl")):
+        for x in f["added"] + f["removed"]:
+            m = TF_SENSITIVE.match(x)
+            if m:
+                verdict("fallback", "protected", "%s: adds, removes or changes a %s line (module sources, the backend and the Terraform version are what the PR's CI validates against)" % (d, m.group(1)), files)
 
 # 5. shape: symlinks, submodules, a new executable bit
 for path, mode, what in modes:
@@ -2814,6 +2834,11 @@ EXT = {"ts": "node", "tsx": "node", "js": "node", "jsx": "node", "mjs": "node", 
        "java": "gradle", "kt": "gradle", "kts": "gradle", "groovy": "gradle", "go": "go", "py": "python", "tf": "terraform",
        "tfvars": "terraform", "hcl": "terraform"}
 RANK = {"PASS": 0, "SKIPPED": 1, "FAIL": 2}
+# (T1) repo-gate prints one terraform LINT and TYPECHECK line per directory (`.` and `terraform/`), the directory being the
+# detail's leading `<dir>/` (none for the root). `terraform fmt` formats these files only; a .tf.json or a plain .hcl is not
+# checked by anything that runs here.
+LABEL = re.compile(r"^([^\s:]+/)")
+TF_FMT = (".tf", ".tfvars", ".tftest.hcl")
 
 
 def norm(s):
@@ -2821,7 +2846,7 @@ def norm(s):
 
 
 def load(path):
-    gates, last = {}, None
+    gates, tf, last = {}, {}, None
     for raw in open(path, encoding="utf-8", errors="replace").read().splitlines():
         # (V3) what follows the marker is the probe command's output, not repo-gate's: it must never override a gate line.
         if raw == "---- probe ----":   # (D4, D9) column 0 only: repo-gate's own excerpts are indented
@@ -2829,6 +2854,12 @@ def load(path):
         m = GATE.match(raw.strip()) if not raw.startswith(" ") else None
         if m:
             last = (m.group(1), m.group(2))
+            if m.group(1) == "terraform" and m.group(2) in ("TYPECHECK", "LINT"):
+                # (T1) kept per directory as well as under the merged key below: the worst line of a key hides which one it was
+                lm = LABEL.match(m.group(4) or "")
+                tk = (m.group(2), lm.group(1).lower() if lm else "")
+                if tk not in tf or RANK[m.group(3)] > RANK[tf[tk]]:
+                    tf[tk] = m.group(3)
             cur = {"status": m.group(3), "counts": {c.group(2).strip(): int(c.group(1)) for c in COUNT.finditer(m.group(4) or "")}, "fails": set()}
             old = gates.get(last)
             if old:
@@ -2846,10 +2877,10 @@ def load(path):
                 gates[last]["fails"].add(s)
         elif raw.strip():
             last = None if not raw.startswith(" ") else last
-    return gates
+    return gates, tf
 
 
-base, new = load(sys.argv[1]), load(sys.argv[2])
+(base, btf), (new, ntf) = load(sys.argv[1]), load(sys.argv[2])
 changed = [x.strip().lower() for x in open(sys.argv[3], encoding="utf-8", errors="replace").read().split("\n") if x.strip()]
 gate_r, unver = [], []
 if not new:
@@ -2858,7 +2889,9 @@ if not base:
     unver.append("the baseline printed no gate lines")
 for k, b in sorted(base.items()):
     name = "%s %s" % k
-    if k == ("terraform", "TYPECHECK") and b["status"] == "FAIL":
+    # (T1) The terraform TYPECHECK is judged per directory, below: its merged key would let one red directory hide the
+    # newly red one next to it.
+    if k == ("terraform", "TYPECHECK"):
         continue
     n = new.get(k)
     if n is None:
@@ -2878,7 +2911,7 @@ for k, b in sorted(base.items()):
         gate_r.append("%s: new failing test(s): %s" % (name, "; ".join(fresh[:5])))
 # (V10) A gate that is red in the patched run and was not run at baseline has no baseline to compare with: nothing excuses it.
 for k, n in sorted(new.items()):
-    if k not in base and n["status"] == "FAIL":
+    if k not in base and n["status"] == "FAIL" and k != ("terraform", "TYPECHECK"):
         gate_r.append("%s %s is red in the patched run and did not run at baseline" % k)
 node_project = any(k[0] == "node" for k in list(base) + list(new))
 
@@ -2902,6 +2935,38 @@ for p in changed:
         types.setdefault(lg, []).append(p)
     else:
         unmapped.append(p)
+
+
+def tf_name(label):
+    return "terraform TYPECHECK" + (" " + label if label else "")
+
+
+def tf_covers(label, p):
+    # the root label's `fmt -recursive` covers every path; `terraform/` covers terraform/**
+    return label == "" or p.startswith(label)
+
+
+# (T1) The terraform TYPECHECK, per directory. repo-gate prints a TYPECHECK line for `.` and for `terraform/`, and the
+# merged key above would let one red directory hide another going red. A directory that PASSED at baseline is judged as
+# strictly as any other gate (a repo whose Terraform validates offline loses nothing). A directory that was red or skipped at
+# baseline, or is new in the patched run, cannot tell the patch's errors from the old ones: for a patch that changes
+# terraform files it is DEFERRED (recorded, and validated by the PR's CI), never classified from its init output (offline,
+# `terraform init` prints only the registry error for a clean config and for a broken one alike). A red or skipped
+# directory with no terraform file in the patch is exempt as before.
+tf_patch = "terraform" in types
+tf_defer = []
+for (g, lb), bs in sorted(btf.items()):
+    if g != "TYPECHECK" or bs == "FAIL":
+        continue
+    ns = ntf.get((g, lb))
+    if ns is None:
+        if new:
+            gate_r.append("%s ran at baseline and is missing from the patched run" % tf_name(lb))
+    elif ns == "FAIL" and not (bs == "SKIPPED" and tf_patch):
+        gate_r.append("%s is newly red (baseline %s)" % (tf_name(lb), bs))
+for (g, lb), ns in sorted(ntf.items()):
+    if g == "TYPECHECK" and ns == "FAIL" and (g, lb) not in btf and not tf_patch:
+        gate_r.append("%s is red in the patched run and did not run at baseline" % tf_name(lb))
 # (V1) A changed path with no known language (a .yaml, a .json in a repo with no node project, a fixture, a script) can still
 # change what a gate prints (a JSON module a TS file imports, a .tfvars). While any other gate is red at baseline and not green
 # now, that red can hide new errors and nothing here can tell: unverifiable. The Terraform TYPECHECK is the known red of every
@@ -2914,8 +2979,9 @@ if unmapped:
         unver.append("%s %s was red at baseline and cannot vouch for the changed file(s) with no known language (changed: %s)" % (k[0], k[1], ", ".join(unmapped[:3])))
 # (F8) Every gate of a changed language is held to the baseline rule, not only its one test gate: a TYPECHECK or LINT that is
 # red or skipped at baseline cannot show that a patch added no new errors, since their failures are not parsed into names or
-# counts. A language's test gate (TESTGATE) also needs a count at baseline and in the patched run. The Terraform TYPECHECK
-# is exempt for a patch with no .tf file: that language is not in `types` then.
+# counts. A language's test gate (TESTGATE) also needs a count at baseline and in the patched run. Terraform is the exception
+# (T1): its TYPECHECK is judged per directory, above and below, and a LINT that ran and passed over every changed path is
+# required of it.
 for t, ps in sorted(types.items()):
     # (F18) The protected list (PY_ACCEPT) is deliberately limited to the three supported stacks: Node, Gradle and Terraform.
     # A Python or Go manifest or test configuration (pytest.ini, conftest.py, go.mod, ...) is not on it, so nothing here
@@ -2923,7 +2989,31 @@ for t, ps in sorted(types.items()):
     if t in ("python", "go"):
         unver.append("a %s change cannot be verified (the protected-file list covers Node, Gradle and Terraform only) (changed: %s)" % (t, ", ".join(ps[:3])))
         continue
+    if t == "terraform":
+        # (T1) LINT, the one Terraform check that runs offline, is REQUIRED and must cover every changed path: a patched run in
+        # which `terraform fmt -check` did not run and pass over a path says nothing about it, and a path fmt does not check at
+        # all (.tf.json, a plain .hcl) is unverifiable. Never a silent pass.
+        for p in ps:
+            if not p.endswith(TF_FMT):
+                unver.append("terraform fmt does not check %s (only .tf, .tfvars and .tftest.hcl files), and nothing else here validates it" % p)
+            elif not any(st == "PASS" for (g, lb), st in ntf.items() if g == "LINT" and tf_covers(lb, p)):
+                unver.append("no terraform LINT that covers %s ran and passed in the patched run (fmt -check is the only Terraform check that runs here)" % p)
+        for lb in sorted({lb for (g, lb) in list(btf) + list(ntf) if g == "TYPECHECK"}):
+            if not any(tf_covers(lb, p) for p in ps):
+                continue
+            bs, ns = btf.get(("TYPECHECK", lb)), ntf.get(("TYPECHECK", lb))
+            if bs == "PASS":
+                # strict: red is a gate reason above, a missing line too; skipped now cannot vouch for it
+                if ns == "SKIPPED":
+                    unver.append("%s passed at baseline and was skipped in the patched run (changed: %s)" % (tf_name(lb), ", ".join(ps[:3])))
+            elif bs is not None and ns is None:
+                # a directory that ran red or skipped at baseline and left no line at all now: not deferred, loud
+                unver.append("%s ran at baseline (%s) and is missing from the patched run (changed: %s)" % (tf_name(lb), bs, ", ".join(ps[:3])))
+            elif ns is not None and ns != "PASS":
+                tf_defer.append(tf_name(lb))
     for gname in sorted({TESTGATE[t], "TYPECHECK", "LINT", "TESTS"}):
+        if t == "terraform" and gname == "TYPECHECK":
+            continue
         k = (t, gname)
         b, n = base.get(k), new.get(k)
         strict = gname == TESTGATE[t]
@@ -2950,7 +3040,9 @@ for t, ps in sorted(types.items()):
             why = "%s %s printed no count in the patched run" % k
         if why:
             unver.append("%s (changed: %s)" % (why, ", ".join(ps[:3])))
-print(json.dumps({"verdict": "gate" if gate_r else ("unverifiable" if unver else "ok"), "reasons": gate_r + unver}))
+# (T1) `deferred` is the gates a verdict `ok` leaves to the PR's CI; a patch that is refused defers nothing.
+verdict = "gate" if gate_r else ("unverifiable" if unver else "ok")
+print(json.dumps({"verdict": verdict, "reasons": gate_r + unver, "deferred": sorted(set(tf_defer)) if verdict == "ok" else []}))
 PY
 
 # PY_REPORT <stream file>: the final report out of a claude stream-json file, as data (L-3). Prints
@@ -3469,6 +3561,21 @@ try: d = json.loads(sys.argv[1])
 except ValueError: sys.exit(0)
 v = d.get(sys.argv[2]) if isinstance(d, dict) else None
 print(",".join(str(x) for x in v) if isinstance(v, list) else ("" if v is None else v))' "$1" "$2"
+}
+
+# li_record_deferred <judge json>: (T5) the gates the judge leaves to the PR's CI, as the deferred_gates fact of report.json (a
+# JSON list, overwritten by every judge call: a later judgement replaces an earlier one, never adds to it) and in LI_DEFERRED,
+# which the ACCEPTED and GATE OK lines print.
+LI_DEFERRED=""
+li_record_deferred() {
+  local dj
+  dj=$(python3 -I -c 'import json,sys
+try: d = json.loads(sys.argv[1])
+except ValueError: d = {}
+v = d.get("deferred") if isinstance(d, dict) else None
+print(json.dumps(v if isinstance(v, list) else []))' "$1") || die "cannot read the deferred gates of the judge's answer"
+  li_fact deferred_gates "$dj"
+  LI_DEFERRED=$(li_jget "$1" deferred)
 }
 
 # li_budget_now: the seconds of budget left now (empty without --budget-file).
@@ -4158,6 +4265,15 @@ PY
 LI_MODEL_C=""
 LI_SUM=""
 LI_STREAM=""
+# li_scope_has_tf: 0 when a --scope entry is, or holds, a Terraform file (the prompt then says what Terraform can and cannot do here).
+li_scope_has_tf() {
+  local s
+  for s in "${RUN_SCOPE_REL[@]}"; do
+    case $s in *.tf|*.tfvars|*.tf.json|*.tftest.hcl) return 0 ;; esac
+    if [ -d "$LI_REPO_ROOT/$s" ] && [ -n "$(find "$LI_REPO_ROOT/$s" \( -name .git -o -name .terraform -o -name node_modules \) -prune -o \( -name '*.tf' -o -name '*.tfvars' -o -name '*.tf.json' -o -name '*.tftest.hcl' \) -print -quit 2>/dev/null)" ]; then return 0; fi
+  done
+  return 1
+}
 # li_prompt_block: the fixed text appended to the caller's prompt (a stated deviation: the design does not specify prompt
 # text). A first real run was lost to a model that reworded a comment outside --scope, because nothing had told it that any
 # change outside the scope fails the run. The scope paths are RUN_SCOPE_REL, one per line.
@@ -4170,6 +4286,11 @@ li_prompt_block() {
   # (W10) generated from PY_PROTECTED_LIST, the constants PY_ACCEPT enforces
   ptext=$(python3 -I -c "$PY_PROTECTED_LIST"$'\n'"$PY_PROTECTED_TEXT") || die "cannot print the protected files"
   printf -- '- %s\n' "$ptext"
+  if li_scope_has_tf; then
+    # (T4) terraform is in the image; what it cannot do here is reach the module registry, so it cannot validate
+    # shellcheck disable=SC2016  # the backticks are literal text for the model
+    printf -- '- `terraform validate` cannot run in this sandbox (there is no module registry), and `terraform init` fails here whatever the code says, so Terraform mistakes (a reference to something that does not exist, an unsupported argument, a wrong type) will only show in the PR'\''s CI, not here. Read the existing code and check every reference and argument you write against it. Run `terraform fmt` on every .tf file you change: the gate fails an unformatted file. A change to a module `source`, a `backend`, `cloud`, `required_version` or `required_providers` line, or to anything under .harness, fails the run.\n'
+  fi
   printf -- '- If the task cannot be done without such a change, make no change at all and say so on a BLOCKERS line.\n'
 }
 # li_in_fill: the /in volume (read-only in stage B): the caller's prompt (plus li_prompt_block) and the implementer body.
@@ -4294,7 +4415,11 @@ if host:
     if gone:
         print("gates of the baseline that did not run now: " + ", ".join(gone))
         sys.exit(0)
-new = sorted(name(k) for k, v in now.items() if v == "FAIL" and base.get(k) != "FAIL")
+# (T2) A terraform TYPECHECK directory is held to the strict rule only where it PASSED before the patch (host: the registry
+# is reachable and the tree validates). One that was red or skipped, or is new in the patched run, is the deferred gate: it
+# is excused here, and the judge (PY_GATE_JUDGE) is what records it as deferred and decides whether the patch may carry it.
+new = sorted(name(k) for k, v in now.items() if v == "FAIL" and base.get(k) != "FAIL"
+             and not (k[:2] == ("terraform", "TYPECHECK") and base.get(k) != "PASS"))
 if new:
     print(", ".join(new))
     sys.exit(0)
@@ -4538,6 +4663,7 @@ li_accept() {
   li_changed_paths "$acc" > "$changed"
   jv=$(python3 -I -c "$PY_GATE_JUDGE" "$basegate" "$gate" "$changed") || die "the gate comparison crashed"
   li_fact judge "$jv"
+  li_record_deferred "$jv"
   case $(li_jget "$jv" verdict) in
     ok) ;;
     gate) fallback gate "$(li_jget "$jv" reasons)" ;;
@@ -4569,7 +4695,7 @@ with open(dst, "w", encoding="utf-8") as fh:
     fh.write("\n")' "$LI_RUN" "$LI_REPO_ROOT" "$LI_BASELINE" "$sum" "$LI_RUN_OUT/pending" "$LI_SEED_BRANCH" "$LI_SEED_HEAD" || die "cannot write the pending marker"
   LI_KEEP_BASE=1
   LI_OUTCOME="ACCEPTED"
-  printf 'ACCEPTED run=%s patch=%s gate=%s report=%s base=li-%s-base\n' "$LI_RUN" "$LI_RUN_OUT/patch.diff" "$LI_RUN_OUT/gate.txt" "$LI_RUN_OUT/report.json" "$LI_RUN"
+  printf 'ACCEPTED run=%s patch=%s gate=%s report=%s base=li-%s-base%s\n' "$LI_RUN" "$LI_RUN_OUT/patch.diff" "$LI_RUN_OUT/gate.txt" "$LI_RUN_OUT/report.json" "$LI_RUN" "${LI_DEFERRED:+ deferred-gates=$LI_DEFERRED}"
 }
 
 # li_run_stages: steps 3-12 of `run`.
@@ -4739,6 +4865,7 @@ cmd_gate() {
   li_patch_paths "$changed" "${patches[@]}"
   jv=$(python3 -I -c "$PY_GATE_JUDGE" "$LI_RUN_OUT/baseline-gate.txt" "$LI_RUN_OUT/gate.txt" "$changed") || die "the gate comparison crashed"
   li_fact judge "$jv"
+  li_record_deferred "$jv"
   case $(li_jget "$jv" verdict) in
     ok) [ "${LI_GATE_RC:-1}" -eq 0 ] || log "repo-gate exited $LI_GATE_RC, but only gates that are red at baseline are red" ;;
     gate) fallback gate "the gate is worse than the baseline's (exit $LI_GATE_RC, see $LI_RUN_OUT/gate.txt): $(li_jget "$jv" reasons)" ;;
@@ -4747,7 +4874,7 @@ cmd_gate() {
   esac
   if [ -n "$probe" ] && [ "${LI_PROBE_RC:-1}" -ne 0 ]; then fallback gate "the probe command failed (exit ${LI_PROBE_RC:-?}); see $LI_RUN_OUT/gate.txt"; fi
   LI_OUTCOME="GATE OK"
-  printf 'GATE OK run=%s gate=%s report=%s\n' "$LI_RUN" "$LI_RUN_OUT/gate.txt" "$LI_RUN_OUT/report.json"
+  printf 'GATE OK run=%s gate=%s report=%s%s\n' "$LI_RUN" "$LI_RUN_OUT/gate.txt" "$LI_RUN_OUT/report.json" "${LI_DEFERRED:+ deferred-gates=$LI_DEFERRED}"
   return "$rc"
 }
 
@@ -5513,9 +5640,20 @@ li_baseline_check() {
 # li_apply_gate <run> <manifest>: the host gate after an apply, and what it means for the manifest. Returns 0 settled; exits
 # FALLBACK host-gate (10) when red. Never rolls back (R7-4).
 LI_APPLY_EXCUSED=""
+LI_APPLY_DEFERRED=""
+# li_apply_deferred <run dir>: (T5) the gates the judge left to the PR's CI (the deferred_gates fact of the run's report.json),
+# comma-joined; '' when the report has none. The fact is what the sandbox judged: the host gate only has to agree with it
+# (a terraform TYPECHECK directory that passed before the patch must pass after it; PY_GATE_NEWRED).
+li_apply_deferred() {
+  python3 -I -c 'import json,sys
+try: v = json.load(open(sys.argv[1], encoding="utf-8"))["facts"].get("deferred_gates")
+except (OSError, ValueError, KeyError, AttributeError): v = None
+print(",".join(str(x) for x in v) if isinstance(v, list) else "")' "$1/report.json"
+}
 li_apply_gate() {
   local run=$1 m=$2 rd="$RUNS_DIR/$1" rc=0 base="$RUNS_DIR/$1/apply-baseline-gate.txt" why
   LI_APPLY_EXCUSED=""; LI_APPLY_FOREIGN=""
+  LI_APPLY_DEFERRED=$(li_apply_deferred "$rd")
   # I1: this is the ONE place bytes the local model wrote run on the host, and only because the user approved them (`apply`
   # runs after approval, and `git apply --check` has passed). Everything before it ran in a container with no credentials.
   li_host_gate "$LI_REPO_ROOT" "$rd/apply-gate.txt" apply || rc=$?
@@ -5536,6 +5674,10 @@ li_apply_gate() {
     if ! li_gate_new_red "$rd/apply-gate.txt" "$base" host > "$LI_RUN_TMP/apply-excused.txt"; then
       LI_APPLY_EXCUSED=$(head -c 400 "$LI_RUN_TMP/apply-excused.txt" | tr '\n' ' ' | sed 's/ *$//')
       log "apply: the host gate is red (exit $rc) only where it was red before the patch: $LI_APPLY_EXCUSED"
+      # (T5) a red directory the judge deferred is recorded as deferred, not as excused
+      LI_APPLY_EXCUSED=$(python3 -I -c 'import sys
+d = {x for x in sys.argv[2].split(",") if x}
+print(", ".join(x for x in (y.strip() for y in sys.argv[1].split(", ")) if x and x not in d))' "$LI_APPLY_EXCUSED" "$LI_APPLY_DEFERRED") || die "cannot sort the excused gates from the deferred ones"
       li_apply_settle "$run" "$m" "$LI_APPLY_EXCUSED"
       return 0
     fi
@@ -5552,10 +5694,11 @@ li_apply_gate() {
 # recorded and is said: it is in LI_APPLY_FOREIGN (comma-separated) for the answer line.
 LI_APPLY_FOREIGN=""
 li_apply_record_gate() {
-  local m=$1 state=$2 settled=$3 kv=${4:-} r
+  local m=$1 state=$2 settled=$3 kv r
   local args=(update "$m" "$LI_REPO_ROOT" --post gate --state "$state" --settled "$settled")
   [ "$APPLY_REGATE" -ne 1 ] || args+=(--regate)
-  [ -z "$kv" ] || args+=(--set "$kv")
+  shift 3
+  for kv in "$@"; do args+=(--set "$kv"); done
   li_apply_holder_check "recording the post-gate hashes in $m (run finish to record them)"
   r=$(li_apply_py "${args[@]}") || die "cannot record the post-gate hashes in $m"
   LI_APPLY_FOREIGN=$(li_jget "$r" foreign)
@@ -5566,8 +5709,10 @@ li_apply_record_gate() {
 # fact), the pending marker goes, and so does the run's base volume (C6): a settled section needs neither. No later section
 # reads this run's base volume: --base-patch takes patch FILES and builds its own base.
 li_apply_settle() {
-  local run=$1 m=$2 ex=${3:-}
-  if [ -n "$ex" ]; then li_apply_record_gate "$m" settled true "excused=$ex"; else li_apply_record_gate "$m" settled true; fi
+  local run=$1 m=$2 ex=${3:-} kvs=()
+  [ -z "$ex" ] || kvs+=("excused=$ex")
+  [ -z "$LI_APPLY_DEFERRED" ] || kvs+=("deferred=$LI_APPLY_DEFERRED")
+  li_apply_record_gate "$m" settled true ${kvs[@]+"${kvs[@]}"}
   rm -f "$RUNS_DIR/$run/pending"
   li_drop_base "$run"
 }
@@ -5707,7 +5852,7 @@ print(json.dumps({"run": sys.argv[1], "repo": sys.argv[2], "branch": sys.argv[3]
   # (F4) the host gate runs the approved bytes and writes into the tree: not without the lock
   li_apply_holder_check "running the host gate on the patched tree"
   li_apply_gate "$run" "$m"
-  printf 'APPLIED run=%s settled files=%s gate=%s manifest=%s%s%s\n' "$run" "$(li_jget "$(li_apply_py status "$m")" files)" "$rd/apply-gate.txt" "$m" "${LI_APPLY_EXCUSED:+ excused-gates=$LI_APPLY_EXCUSED}" "${LI_APPLY_FOREIGN:+ foreign-files=$LI_APPLY_FOREIGN}"
+  printf 'APPLIED run=%s settled files=%s gate=%s manifest=%s%s%s%s\n' "$run" "$(li_jget "$(li_apply_py status "$m")" files)" "$rd/apply-gate.txt" "$m" "${LI_APPLY_EXCUSED:+ excused-gates=$LI_APPLY_EXCUSED}" "${LI_APPLY_DEFERRED:+ deferred-gates=$LI_APPLY_DEFERRED}" "${LI_APPLY_FOREIGN:+ foreign-files=$LI_APPLY_FOREIGN}"
 }
 
 cmd_finish() {
@@ -5737,7 +5882,7 @@ cmd_finish() {
       li_apply_holder_check "adopting the tree in $m"
       li_apply_py update "$m" "$LI_REPO_ROOT" --post pre > /dev/null || die "cannot record the tree as it is in $m"
       li_apply_gate "$run" "$m"
-      printf 'FINISHED run=%s settled gate=%s manifest=%s%s%s\n' "$run" "$rd/apply-gate.txt" "$m" "${LI_APPLY_EXCUSED:+ excused-gates=$LI_APPLY_EXCUSED}" "${LI_APPLY_FOREIGN:+ foreign-files=$LI_APPLY_FOREIGN}"
+      printf 'FINISHED run=%s settled gate=%s manifest=%s%s%s%s\n' "$run" "$rd/apply-gate.txt" "$m" "${LI_APPLY_EXCUSED:+ excused-gates=$LI_APPLY_EXCUSED}" "${LI_APPLY_DEFERRED:+ deferred-gates=$LI_APPLY_DEFERRED}" "${LI_APPLY_FOREIGN:+ foreign-files=$LI_APPLY_FOREIGN}"
       return 0 ;;
     rollback-incomplete) die "run $run was rolled back incompletely; run rollback again, or drop it ($SELF drop --repo $LI_REPO_ROOT --run $run: lists every difference, leaves the tree alone)" ;;
     partial) fallback apply "the apply of run $run left the tree partly patched; run rollback --repo $LI_REPO_ROOT --run $run" ;;
@@ -5757,7 +5902,7 @@ cmd_finish() {
   log "finish: the manifest of run $run has no post-gate hashes; running the host gate"
   li_apply_holder_check "running the host gate on the tree of $m"
   li_apply_gate "$run" "$m"
-  printf 'FINISHED run=%s settled gate=%s manifest=%s%s%s\n' "$run" "$rd/apply-gate.txt" "$m" "${LI_APPLY_EXCUSED:+ excused-gates=$LI_APPLY_EXCUSED}" "${LI_APPLY_FOREIGN:+ foreign-files=$LI_APPLY_FOREIGN}"
+  printf 'FINISHED run=%s settled gate=%s manifest=%s%s%s%s\n' "$run" "$rd/apply-gate.txt" "$m" "${LI_APPLY_EXCUSED:+ excused-gates=$LI_APPLY_EXCUSED}" "${LI_APPLY_DEFERRED:+ deferred-gates=$LI_APPLY_DEFERRED}" "${LI_APPLY_FOREIGN:+ foreign-files=$LI_APPLY_FOREIGN}"
 }
 
 # cmd_drop (D8): the user takes over a tree that rollback cannot put back (rollback-incomplete: a file that was edited since, a
