@@ -2298,7 +2298,7 @@ n=0
 for f in package.json pnpm-lock.yaml package-lock.json yarn.lock pnpm-workspace.yaml .npmrc .nvmrc .tool-versions mise.toml .terraform.lock.hcl versions.tf gradlew gradle.properties lefthook.yml .pre-commit-config.yaml .envrc Makefile .gitattributes .gitignore .gitmodules junit-platform.properties .babelrc nx.json turbo.json \
          build.gradle build.gradle.kts settings.gradle settings.gradle.kts deps.gradle app.gradle.kts jest.config.js jest.config.ts vitest.config.mts vite.config.js tsconfig.json tsconfig.build.json eslint.config.js .eslintrc.json .prettierrc .mocharc.yml playwright.config.ts cypress.config.js babel.config.js build.groovy \
          gradle/wrapper/gradle-wrapper.properties buildSrc/Plugin.java build-logic/x.kt .husky/pre-commit .vscode/settings.json .github/workflows/ci.yml patches/fix.patch src/test/resources/mockito-extensions/org.mockito.plugins.MockMaker src/test/resources/META-INF/services/x.Y \
-         apps/web/package.json packages/a/.npmrc deep/er/Makefile; do
+         .harness/pipeline.yaml deep/.harness/ci/stage.yml apps/web/package.json packages/a/.npmrc deep/er/Makefile; do
   n=$((n + 1))
   mk_patch "$WORK/p-prot" "mkdir -p \"\$(dirname '$f')\"; echo 1 > '$f'" "echo 2 > '$f'"
   acc_is "protected: $f" "$WORK/p-prot" "." "" fallback protected
@@ -2316,6 +2316,28 @@ mk_patch "$WORK/p-tf" 'echo "resource x y {}" > main.tf' 'printf "terraform {\n 
 acc_is "a .tf change that adds a required_providers block is protected" "$WORK/p-tf" "." "" fallback protected
 mk_patch "$WORK/p-tf-ok" 'echo "resource x y {}" > main.tf' 'echo "# note" >> main.tf'
 acc_is "control: an ordinary .tf change is accepted" "$WORK/p-tf-ok" "." "" ok ""
+# (T3) what the PR's CI validates against is protected: required_providers in .tf.json, module sources, the backend, the version
+mk_patch "$WORK/p-tfj" 'echo "{}" > main.tf.json' 'printf "{\"terraform\": {\"required_providers\": {}}}\n" > main.tf.json'
+acc_is "T3: a .tf.json change that touches required_providers is protected" "$WORK/p-tfj" "." "" fallback protected
+mk_patch "$WORK/p-tf-src" 'printf "module \"m\" {\n  source = \"app.harness.io/a/b\"\n  name   = \"x\"\n}\n" > main.tf' 'sed -i.bak "s#app.harness.io/a/b#app.harness.io/a/c#" main.tf; rm main.tf.bak'
+acc_is "T3: a changed module source line is protected" "$WORK/p-tf-src" "." "" fallback protected
+has "T3: ...and the detail names the line kind" "$(acc_detail)" "source line"
+mk_patch "$WORK/p-tf-src2" 'echo "# x" > main.tf' 'printf "module \"m\" {\n  source = \"app.harness.io/a/b\"\n}\n" >> main.tf'
+acc_is "T3: an ADDED module with a source line is protected" "$WORK/p-tf-src2" "." "" fallback protected
+mk_patch "$WORK/p-tf-src3" 'printf "module \"m\" {\n  source = \"app.harness.io/a/b\"\n}\n" > main.tf' 'echo "# gone" > main.tf'
+acc_is "T3: a REMOVED module source line is protected" "$WORK/p-tf-src3" "." "" fallback protected
+mk_patch "$WORK/p-tf-be" 'echo "# x" > main.tf' 'printf "terraform {\n  backend \"s3\" {}\n}\n" >> main.tf'
+acc_is "T3: a backend line is protected" "$WORK/p-tf-be" "." "" fallback protected
+mk_patch "$WORK/p-tf-cl" 'echo "# x" > main.tf' 'printf "terraform {\n  cloud {}\n}\n" >> main.tf'
+acc_is "T3: a cloud line is protected" "$WORK/p-tf-cl" "." "" fallback protected
+mk_patch "$WORK/p-tf-rv" 'echo "# x" > main.tf' 'printf "terraform {\n  required_version = \">= 1.5\"\n}\n" >> main.tf'
+acc_is "T3: a required_version line is protected" "$WORK/p-tf-rv" "." "" fallback protected
+mk_patch "$WORK/p-tf-jsrc" 'echo "{}" > main.tf.json' 'printf "{\"module\": {\"m\": {\n\"source\": \"x\"}}}\n" > main.tf.json'
+acc_is "T3: a source key in a .tf.json is protected" "$WORK/p-tf-jsrc" "." "" fallback protected
+mk_patch "$WORK/p-tf-near" 'printf "variable \"v\" {\n  description = \"a\"\n}\n" > main.tf' 'printf "variable \"v\" {\n  description = \"b\"\n  source_dir  = \"x\"\n}\n# the source of this\n" > main.tf'
+acc_is "T3: control, source_dir, a description and a comment that says source are ordinary changes" "$WORK/p-tf-near" "." "" ok ""
+mk_patch "$WORK/p-tf-ctx" 'printf "module \"m\" {\n  source = \"app.harness.io/a/b\"\n  name   = \"x\"\n  size   = 1\n}\n" > main.tf' 'sed -i.bak "s/size   = 1/size   = 2/" main.tf; rm main.tf.bak'
+acc_is "T3: control, a change NEXT TO an untouched module source line (context only) is accepted" "$WORK/p-tf-ctx" "." "" ok ""
 mk_patch "$WORK/p-ref" 'mkdir src; echo 1 > src/setup.js; echo 1 > src/a.js' 'echo 2 > src/setup.js'
 acc_is "a file the test-runner configuration names (BASELINE's cfgrefs) is protected" "$WORK/p-ref" "src" "src/setup.js" fallback protected
 acc_is "control: the same patch without the reference is accepted" "$WORK/p-ref" "src" "" ok ""
@@ -2473,9 +2495,9 @@ judge_with "the Terraform TYPECHECK exemption: a non-.tf patch is ok with a base
 # (V1) A changed path with no known language cannot vouch for a gate that is red at baseline and not green now: a JSON module
 # a TS file imports, a .tfvars, a .tf.json or a .hcl can add errors that the red gate then hides
 judge_with "V1: a changed .json is node code while a node project exists: a baseline-red node TYPECHECK cannot vouch for it" "$base_red_tc" "$base_red_tc" "src/data.json" unverifiable "node TYPECHECK was red at baseline"
-judge_with "V1: a changed .tfvars is terraform: the baseline-red terraform TYPECHECK cannot vouch for it" "$base_txt" "$base_txt" "env/prod.tfvars" unverifiable "terraform TYPECHECK was red at baseline"
-judge_with "V1: a changed .tf.json is terraform" "$base_txt" "$base_txt" "main.tf.json" unverifiable "terraform TYPECHECK was red at baseline"
-judge_with "V1: a changed .hcl is terraform" "$base_txt" "$base_txt" "live/terragrunt.hcl" unverifiable "terraform TYPECHECK was red at baseline"
+judge_with "V1/T1: a changed .tfvars is terraform: with no terraform LINT in the run nothing vouches for it (the red TYPECHECK is deferred, not a check)" "$base_txt" "$base_txt" "env/prod.tfvars" unverifiable "no terraform LINT that covers env/prod.tfvars"
+judge_with "V1/T1: a changed .tf.json is terraform, and fmt does not check it" "$base_txt" "$base_txt" "main.tf.json" unverifiable "terraform fmt does not check main.tf.json"
+judge_with "V1/T1: a changed plain .hcl is terraform, and fmt does not check it" "$base_txt" "$base_txt" "live/terragrunt.hcl" unverifiable "terraform fmt does not check live/terragrunt.hcl"
 judge_with "V1: a changed .yaml (no known language) with a baseline-red node TYPECHECK is unverifiable" "$base_red_tc" "$base_red_tc" "config/app.yaml" unverifiable "no known language"
 judge_with "V1: ...and so is a changed README.md while the node LINT is red at baseline" "$base_red_lint" "$base_red_lint" "README.md" unverifiable "node LINT was red at baseline and cannot vouch"
 judge_with "V1: control, an unmapped file with every non-Terraform gate green at baseline is ok" "$base_txt" "$base_txt" "README.md" ok
@@ -2498,6 +2520,58 @@ judge_with "V3: a gate line in the probe section does not turn a red gate green"
 drop_then_probe="${base_txt/20 passed/4 passed}"$'\n---- probe ----\nnode TESTS PASS (1s) 20 passed, 0 failed'
 judge_with "V3: a gate line in the probe section does not add to a test count that dropped" "$base_txt" "$drop_then_probe" "src/a.ts" gate "dropped from 20 to 4"
 judge_with "V3: ...nor in the baseline's file (a baseline count is not inflated by it)" "$base_txt"$'\n---- probe ----\nnode TESTS PASS (1s) 20 passed, 0 failed' "$base_txt" "src/a.ts" ok
+# (T1) a Terraform change: offline `terraform init` fails on the module registry whatever the code says, so nothing is read out
+# of its output. The TYPECHECK is judged per directory: PASS at baseline stays strict; red, skipped or new is DEFERRED to the
+# PR's CI (recorded in `deferred`), and terraform LINT (fmt -check) must have run and PASSed over every changed path.
+jdef() { python3 -I -c 'import json,sys;print(",".join(json.loads(sys.argv[1])["deferred"]))' "$GJV"; }
+tf_lint_root=$'terraform LINT PASS (1s) terraform fmt -check'
+tf_lint_dir=$'terraform LINT PASS (1s) terraform/terraform fmt -check'
+tf_tc_root_red=$'terraform TYPECHECK FAIL (4s) init -backend=false exit 1'
+tf_tc_root_pass=$'terraform TYPECHECK PASS (4s) terraform validate'
+tf_tc_dir_red=$'terraform TYPECHECK FAIL (4s) terraform/: init -backend=false exit 1'
+tf_red="$tf_lint_root"$'\n'"$tf_tc_root_red"
+judge_with "T1: a .tf change, TYPECHECK red at baseline and still red, LINT PASS: ok" "$tf_red" "$tf_red" "main.tf" ok
+eq "T1: ...and the red TYPECHECK is DEFERRED, named by its directory (the root has none)" "terraform TYPECHECK" "$(jdef)"
+judge_with "T1: a .tf change, TYPECHECK PASS at baseline and still PASS: ok, nothing deferred" "$tf_lint_root"$'\n'"$tf_tc_root_pass" "$tf_lint_root"$'\n'"$tf_tc_root_pass" "main.tf" ok
+eq "T1: ...a strict directory defers nothing" "" "$(jdef)"
+judge_with "T1: a TYPECHECK that PASSED at baseline and is red after the patch is a gate reason, not deferred" "$tf_lint_root"$'\n'"$tf_tc_root_pass" "$tf_red" "main.tf" gate "terraform TYPECHECK is newly red (baseline PASS)"
+eq "T1: ...and a refused patch defers nothing" "" "$(jdef)"
+judge_with "T1: a TYPECHECK that PASSED at baseline and is red after a NON-.tf patch is a gate reason too" "$tf_lint_root"$'\n'"$tf_tc_root_pass" "$tf_red" "src/a.ts" gate "terraform TYPECHECK is newly red (baseline PASS)"
+judge_with "T1: a TYPECHECK that PASSED at baseline and was skipped after the patch cannot vouch for a .tf change" "$tf_lint_root"$'\n'"$tf_tc_root_pass" "$tf_lint_root"$'\nterraform TYPECHECK SKIPPED (0s) --no-install and .terraform missing' "main.tf" unverifiable "terraform TYPECHECK passed at baseline and was skipped"
+judge_with "T1: a TYPECHECK that was SKIPPED at baseline and is red now is deferred for a .tf change" "$tf_lint_root"$'\nterraform TYPECHECK SKIPPED (0s) --no-install and .terraform missing' "$tf_red" "main.tf" ok
+eq "T1: ...named" "terraform TYPECHECK" "$(jdef)"
+judge_with "T1: ...but a SKIPPED-then-red TYPECHECK after a non-.tf patch is still a gate reason" "$tf_lint_root"$'\nterraform TYPECHECK SKIPPED (0s) --no-install and .terraform missing' "$tf_red" "src/a.ts" gate "terraform TYPECHECK is newly red (baseline SKIPPED)"
+judge_with "T1: a terraform directory that is NEW in the patched run is deferred for a .tf change" "node TESTS PASS (9s) 20 passed, 0 failed" "node TESTS PASS (9s) 20 passed, 0 failed"$'\n'"$tf_red" "main.tf" ok
+eq "T1: ...named" "terraform TYPECHECK" "$(jdef)"
+judge_with "T1: ...but a new red terraform directory beside a non-.tf patch is still a gate reason (V10)" "node TESTS PASS (9s) 20 passed, 0 failed" "node TESTS PASS (9s) 20 passed, 0 failed"$'\n'"$tf_red" "src/a.ts" gate "terraform TYPECHECK is red in the patched run and did not run at baseline"
+# the per-directory split: the merged key is as bad as its worst line, which would hide the strict directory
+tf_two_b="$tf_lint_root"$'\n'"$tf_tc_root_pass"$'\n'"$tf_lint_dir"$'\n'"$tf_tc_dir_red"
+tf_two_n="$tf_lint_root"$'\n'"$tf_tc_root_red"$'\n'"$tf_lint_dir"$'\n'"$tf_tc_dir_red"
+judge_with "T1: two directories, the root PASSED at baseline and is red now while terraform/ was red already: the root is newly red" "$tf_two_b" "$tf_two_n" "terraform/a.tf" gate "terraform TYPECHECK is newly red (baseline PASS)"
+judge_with "T1: ...the same for a patch that is not terraform at all" "$tf_two_b" "$tf_two_n" "src/a.ts" gate "terraform TYPECHECK is newly red (baseline PASS)"
+judge_with "T1: two directories, the root PASS held and terraform/ red as before: ok, and only terraform/ is deferred" "$tf_two_b" "$tf_two_b" "terraform/a.tf" ok
+eq "T1: ...the deferred directory is named with its label" "terraform TYPECHECK terraform/" "$(jdef)"
+judge_with "T1: ...a change to the root's main.tf (the strict, passing directory) defers nothing from terraform/" "$tf_two_b" "$tf_two_b" "main.tf" ok
+eq "T1: ...terraform/ does not cover a root path, so its red TYPECHECK is not deferred for it" "" "$(jdef)"
+# a directory that ran red or skipped at baseline and left NO TYPECHECK line in the patched run is neither red nor deferred: loud
+judge_with "T1: a TYPECHECK red at baseline that is MISSING from the patched run (its LINT still PASSes) is unverifiable, not deferred" "$tf_lint_dir"$'\n'"$tf_tc_dir_red" "$tf_lint_dir" "terraform/x.tf" unverifiable "terraform TYPECHECK terraform/ ran at baseline (FAIL) and is missing from the patched run"
+eq "T1: ...and nothing is deferred" "" "$(jdef)"
+judge_with "T1: a TYPECHECK that was SKIPPED at baseline and is missing now is already a gate reason (the baseline loop; only a red one needed the new rule)" "$tf_lint_root"$'\nterraform TYPECHECK SKIPPED (0s) --no-install and .terraform missing' "$tf_lint_root" "main.tf" gate "terraform TYPECHECK ran at baseline and is missing from the patched run"
+judge_with "T1: ...a missing red directory that the patch does not cover is not reported (terraform/ missing, a root path changed)" "$tf_lint_root"$'\n'"$tf_lint_dir"$'\n'"$tf_tc_dir_red" "$tf_lint_root"$'\n'"$tf_lint_dir" "main.tf" ok
+# LINT is required, and must cover every changed path
+judge_with "T1: a .tf change with no terraform LINT line in the run is unverifiable" "$tf_tc_root_red" "$tf_tc_root_red" "main.tf" unverifiable "no terraform LINT that covers main.tf ran and passed"
+judge_with "T1: a LINT that ran at baseline and is missing from the patched run is a gate reason (the loop that precedes the required-LINT rule)" "$tf_red" "$tf_tc_root_red" "main.tf" gate "terraform LINT ran at baseline and is missing from the patched run"
+judge_with "T1: a root .tf change when only terraform/ has a LINT line is unverifiable (the label does not cover it)" "$tf_lint_dir"$'\n'"$tf_tc_dir_red" "$tf_lint_dir"$'\n'"$tf_tc_dir_red" "main.tf" unverifiable "no terraform LINT that covers main.tf"
+judge_with "T1: control, a terraform/ change is covered by terraform/'s LINT" "$tf_lint_dir"$'\n'"$tf_tc_dir_red" "$tf_lint_dir"$'\n'"$tf_tc_dir_red" "terraform/a.tf" ok
+judge_with "T1: a LINT that was SKIPPED in the patched run covers nothing" "$tf_red" "terraform LINT SKIPPED (0s) no config"$'\n'"$tf_tc_root_red" "main.tf" unverifiable "no terraform LINT that covers main.tf"
+judge_with "T1: a LINT that is red in the patched run (a syntax error: fmt exits 2) and was green at baseline is a gate reason" "$tf_red" "terraform LINT FAIL (1s) fmt exit 2"$'\n'"$tf_tc_root_red" "main.tf" gate "terraform LINT is newly red"
+judge_with "T1: a LINT that was red at baseline and is red now cannot vouch for a .tf change" "terraform LINT FAIL (1s) 2 file(s) need formatting"$'\n'"$tf_tc_root_red" "terraform LINT FAIL (1s) 2 file(s) need formatting"$'\n'"$tf_tc_root_red" "main.tf" unverifiable "terraform LINT was red at baseline"
+judge_with "T1: a changed .tf.json is never covered by fmt, with a LINT that passed" "$tf_red" "$tf_red" "main.tf.json" unverifiable "terraform fmt does not check main.tf.json"
+judge_with "T1: a changed plain .hcl is never covered by fmt, with a LINT that passed" "$tf_red" "$tf_red" "live/terragrunt.hcl" unverifiable "terraform fmt does not check live/terragrunt.hcl"
+judge_with "T1: a changed .tfvars is covered by the LINT that passed" "$tf_red" "$tf_red" "env/prod.tfvars" ok
+judge_with "T1: a changed .tftest.hcl is covered by the LINT that passed" "$tf_red" "$tf_red" "tests/a.tftest.hcl" ok
+judge_with "T1: one covered and one uncovered path in the same patch: unverifiable for the uncovered one only" "$tf_red" "$tf_red" "main.tf"$'\n'"main.tf.json" unverifiable "terraform fmt does not check main.tf.json"
+lacks "T1: ...and the covered path is not named" "$GJV" "no terraform LINT that covers main.tf"
 # PY_GATE_NEWRED: exit 0 = red in a way the baseline does not excuse, exit 3 = only baseline-red gates are red (V7)
 newred() { # baseline-text patched-text: sets NRRC and NROUT
   printf '%s\n' "$1" > "$GJ/nb.txt"; printf '%s\n' "$2" > "$GJ/nn.txt"
@@ -2518,6 +2592,27 @@ newred $'node LINT FAIL (1s)' $'node LINT FAIL (1s)\nnode TESTS FAIL (1s) 4 pass
 eq "NEWRED (V7): a gate that is red and was not red at baseline is exit 0, named" "0|node TESTS" "$NRRC|$NROUT"
 newred $'node LINT PASS (1s)' 'nothing useful'
 eq "NEWRED: a patched text with no gate line at all stays red (exit 0)" "0|" "$NRRC|$NROUT"
+# (T2) host mode: a terraform TYPECHECK directory that PASSED on the unpatched tree must PASS after the patch; one that was red,
+# skipped or absent before it is the deferred gate, excused here (the judge records it as deferred)
+newred_host() { # baseline-text patched-text: sets NRRC and NROUT, with the host argument
+  printf '%s\n' "$1" > "$GJ/nb.txt"; printf '%s\n' "$2" > "$GJ/nn.txt"
+  NROUT=$(python3 -I "$PROG/PY_GATE_NEWRED.py" "$GJ/nn.txt" "$GJ/nb.txt" host); NRRC=$?
+}
+hb_pass=$'terraform LINT PASS (1s) terraform/terraform fmt -check\nterraform TYPECHECK PASS (2s) terraform/terraform validate'
+hn_fail=$'terraform LINT PASS (1s) terraform/terraform fmt -check\nterraform TYPECHECK FAIL (2s) terraform/: validate exit 1\nREPO-GATE: FAIL (1 gates)'
+newred_host "$hb_pass" "$hn_fail"
+eq "T2 host: a terraform TYPECHECK directory that PASSED before the patch and fails after it is newly red (exit 0, named with its directory)" "0|terraform TYPECHECK terraform/" "$NRRC|$NROUT"
+hb_fail=$'terraform LINT PASS (1s) terraform/terraform fmt -check\nterraform TYPECHECK FAIL (2s) terraform/: init -backend=false exit 1'
+newred_host "$hb_fail" "$hn_fail"
+eq "T2 host: ...and one that was red before the patch and is red after it is excused (exit 3)" "3|terraform TYPECHECK terraform/" "$NRRC|$NROUT"
+newred_host $'terraform LINT PASS (1s) terraform/terraform fmt -check\nterraform TYPECHECK SKIPPED (0s) terraform/: --no-install and .terraform missing' "$hn_fail"
+eq "T2 host: one that was SKIPPED before the patch is excused too (the deferred gate)" "3|terraform TYPECHECK terraform/" "$NRRC|$NROUT"
+newred_host $'node TESTS PASS (1s) 5 passed, 0 failed' $'node TESTS PASS (1s) 5 passed, 0 failed\nterraform LINT PASS (1s) terraform/terraform fmt -check\nterraform TYPECHECK FAIL (2s) terraform/: init -backend=false exit 1\nREPO-GATE: FAIL (1 gates)'
+eq "T2 host: a terraform directory that is new in the patched run and red is excused (the deferred gate)" "3|terraform TYPECHECK terraform/" "$NRRC|$NROUT"
+newred_host "$hb_pass"$'\nterraform LINT PASS (1s) terraform fmt -check\nterraform TYPECHECK FAIL (2s) init -backend=false exit 1' "${hn_fail/(1 gates)/(2 gates)}"$'\nterraform LINT PASS (1s) terraform fmt -check\nterraform TYPECHECK FAIL (2s) init -backend=false exit 1'
+eq "T2 host: ...and the baseline-PASS directory is not excused by a red one beside it (the per-directory key)" "0|terraform TYPECHECK terraform/" "$NRRC|$NROUT"
+newred_host "$hb_fail" $'terraform LINT FAIL (1s) terraform/: 1 file(s) need formatting\nterraform TYPECHECK FAIL (2s) terraform/: init -backend=false exit 1\nREPO-GATE: FAIL (2 gates)'
+eq "T2 host: control, a red terraform LINT is never excused by the TYPECHECK rule" "0|terraform LINT terraform/" "$NRRC|$NROUT"
 # PY_PATCH_PATHS: what `gate` feeds the judge as the changed paths
 # (V4, V11) the input is git's own parse, `git apply --numstat --summary -z`, one file per patch (as li_accept feeds PY_ACCEPT),
 # so a C-quoted path arrives decoded; the regexes this replaced dropped it
@@ -2572,7 +2667,7 @@ printf '' | caprun 1000 1000 sh -c 'kill -9 $$'; CRRC=$?
 eq "W3: a command killed by a signal is 128 + the signal, not a negative status" "137" "$CRRC"
 printf 'not numstat' > "$GJ/pp3.ns"; python3 -I "$PROG/PY_PATCH_PATHS.py" "$GJ/pp3.ns" > "$GJ/pp3.out" 2>/dev/null; eq "PY_PATCH_PATHS: input that is not numstat names no path (an empty list: the caller refuses it)" "0" "$(wc -c < "$GJ/pp3.out" | tr -d ' ')"
 printf '1\t1\t' > "$GJ/pp4.ns"; python3 -I "$PROG/PY_PATCH_PATHS.py" "$GJ/pp4.ns" >/dev/null 2>&1; eq "PY_PATCH_PATHS: a truncated record is exit 2" "2" "$?"
-judge "a changed .tf file against a baseline-red terraform typecheck is unverifiable" "$same_txt" "main.tf" unverifiable "was red at baseline"
+judge "a changed .tf file with a baseline-red terraform typecheck and no terraform LINT in the run is unverifiable (T1: the LINT is required)" "$same_txt" "main.tf" unverifiable "no terraform LINT that covers main.tf"
 judge "a test count that vanished from the patched run is a regression (the count dropped to nothing)" "${base_txt/20 passed, 0 failed/}" "src/a.ts" gate "dropped from 20 to nothing"
 judge "a skipped test gate in the patched run is a regression too" "${base_txt/node TESTS PASS (9s) 20 passed, 0 failed/node TESTS SKIPPED (0s) nothing}" "src/a.ts" gate "dropped from 20 to nothing"
 
@@ -2797,7 +2892,7 @@ has "the answer line names the run, patch, gate, report and base volume" "$OUT" 
 if [ "$RC" -ne 0 ]; then echo "      stderr: $ERR" | head -20; echo "      stdout: $OUT" | head; fi
 eq "report.json: outcome, mode, exit" "ACCEPTED|run|0|None" "$(rj 'd["outcome"] + "|" + d["mode"] + "|" + str(d["exit"]) + "|" + str(d["failed_stage"])')"
 eq "report.json: a timing for every stage the run went through" "accept,baseline,diff,gate,install,model,nudge,seed" "$(rj '",".join(sorted(d["stages"]))')"
-eq "report.json: the facts every stage recorded" "accept,baseline,baseline_gate_rc,gate_rc,install_log,judge,local_url,local_url_source,model_model,probe_rc,report,scan,seed,tripwire" "$(rj '",".join(sorted(d["facts"]))')"
+eq "report.json: the facts every stage recorded" "accept,baseline,baseline_gate_rc,deferred_gates,gate_rc,install_log,judge,local_url,local_url_source,model_model,probe_rc,report,scan,seed,tripwire" "$(rj '",".join(sorted(d["facts"]))')"
 eq "runs.jsonl: one row for the run" 1 "$(wc -l < "$W/claude/state/local-runs/runs.jsonl" | tr -d ' ')"
 check "patch.diff is the patch stage D made, byte for byte" cmp -s "$RO/patch.diff" "$FAKE_DIR/patch.diff"
 check "stage G was handed the same patch" cmp -s "$FAKE_DIR/gate_patch.diff" "$FAKE_DIR/patch.diff"
@@ -3597,6 +3692,49 @@ run_world gt-tf-tfpatch; mk_patch "$W/base.patch" 'mkdir -p terraform; echo 1 > 
 fd stage.baseline-gate.out "$GT_BASE"; fd stage.baseline-gate.err $'LI-GATE-RC 1\n'; fd stage.gate.out "$GT_BASE"; fd stage.gate.err $'LI-GATE-RC 1\n'
 li gate --repo "$W/repo" --patch "$W/base.patch"
 eq "gate (F2): a .tf patch against a red Terraform TYPECHECK is unverifiable, not ok" 10 "$RC"; has "gate (F2): ...FALLBACK unverifiable" "$OUT" "FALLBACK unverifiable"
+# (T1, T5) a Terraform section: the TYPECHECK that is red at baseline is DEFERRED to the PR's CI, with the LINT (fmt -check) as the check that ran
+GT_TFB=$'node INSTALL SKIPPED (0s) node_modules present\nnode TESTS PASS (3s) 5 passed, 0 failed\nterraform LINT PASS (0s) terraform/terraform fmt -check\nterraform TYPECHECK FAIL (0s) terraform/: init -backend=false exit 1\nREPO-GATE: FAIL (1 gates)\n'
+run_world gt-tf-deferred; mk_patch "$W/base.patch" 'mkdir -p terraform; echo "# a" > terraform/main.tf' 'echo "# b" > terraform/main.tf'
+fd stage.baseline-gate.out "$GT_TFB"; fd stage.baseline-gate.err $'LI-GATE-RC 1\n'; fd stage.gate.out "$GT_TFB"; fd stage.gate.err $'LI-GATE-RC 1\n'
+li gate --repo "$W/repo" --patch "$W/base.patch"
+eq "gate (T1): a .tf patch, the TYPECHECK red at baseline and a passing LINT: GATE OK" 0 "$RC"; show 0
+has "gate (T5): ...the GATE OK line names the deferred gate and its directory" "$OUT" "GATE OK run=$RUN_ID gate=$RO/gate.txt report=$RO/report.json deferred-gates=terraform TYPECHECK terraform/"
+eq "gate (T5): ...and report.json holds it as the deferred_gates fact (a list)" '["terraform TYPECHECK terraform/"]' "$(rj 'json.dumps(d["facts"]["deferred_gates"])')"
+run_world gt-tf-lintred; mk_patch "$W/base.patch" 'mkdir -p terraform; echo "# a" > terraform/main.tf' 'echo "# b" > terraform/main.tf'
+GT_TFN=${GT_TFB/terraform LINT PASS (0s) terraform\/terraform fmt -check/terraform LINT FAIL (0s) terraform/: fmt exit 2}
+fd stage.baseline-gate.out "$GT_TFB"; fd stage.baseline-gate.err $'LI-GATE-RC 1\n'; fd stage.gate.out "$GT_TFN"; fd stage.gate.err $'LI-GATE-RC 1\n'
+li gate --repo "$W/repo" --patch "$W/base.patch"
+eq "gate (T1): a LINT that is newly red (an unclosed block: fmt exits 2) is FALLBACK gate, not deferred" 10 "$RC"; has "gate (T1): ...naming the LINT" "$OUT" "FALLBACK gate: repo-gate is red in the sandbox (exit 1, see $RO/gate.txt): terraform LINT terraform/"
+eq "gate (T5): ...and no deferred_gates fact is recorded (the refusal came before the judge ran)" "False" "$(rj '"deferred_gates" in d["facts"]')"
+run_world gt-tf-nolint; mk_patch "$W/base.patch" 'mkdir -p terraform; echo "# a" > terraform/main.tf' 'echo "# b" > terraform/main.tf'
+GT_TFL=$'node INSTALL SKIPPED (0s) node_modules present\nnode TESTS PASS (3s) 5 passed, 0 failed\nterraform TYPECHECK FAIL (0s) terraform/: init -backend=false exit 1\nREPO-GATE: FAIL (1 gates)\n'
+fd stage.baseline-gate.out "$GT_TFL"; fd stage.baseline-gate.err $'LI-GATE-RC 1\n'; fd stage.gate.out "$GT_TFL"; fd stage.gate.err $'LI-GATE-RC 1\n'
+li gate --repo "$W/repo" --patch "$W/base.patch"
+eq "gate (T1): a .tf patch with no terraform LINT in the run is FALLBACK unverifiable (never a silent pass)" 10 "$RC"; has "gate (T1): ...saying the LINT is missing" "$OUT" "no terraform LINT that covers terraform/main.tf"
+eq "gate (T5): ...and the judge's refusal records an EMPTY deferred_gates (the fact is overwritten by every judge call)" "[]" "$(rj 'json.dumps(d["facts"]["deferred_gates"])')"
+# the same through `run`: the ACCEPTED line carries the deferred gate too
+run_world run-tf-deferred; mk_patch "$FAKE_DIR/patch.diff" 'mkdir -p terraform; echo "# a" > terraform/main.tf' 'echo "# b" > terraform/main.tf'
+fd stage.baseline-gate.out "$GT_TFB"; fd stage.baseline-gate.err $'LI-GATE-RC 1\n'; fd stage.gate.out "$GT_TFB"; fd stage.gate.err $'LI-GATE-RC 1\n'
+li run --repo "$W/repo" --scope terraform --prompt-file "$W/prompt.md"
+eq "run (T1): a .tf section with the TYPECHECK red at baseline and a passing LINT is ACCEPTED" 0 "$RC"; show 0
+has "run (T5): ...the ACCEPTED line names the deferred gate" "$OUT" "base=li-$RUN_ID-base deferred-gates=terraform TYPECHECK terraform/"
+eq "run (T5): ...and report.json holds the deferred_gates fact" '["terraform TYPECHECK terraform/"]' "$(rj 'json.dumps(d["facts"]["deferred_gates"])')"
+# (T4) the model's prompt says what Terraform cannot do here, when the scope holds a Terraform file
+rm -rf "$WORK/tfp"; mkdir -p "$WORK/tfp/terraform/modules/m" "$WORK/tfp/src" "$WORK/tfp/node_modules/x" "$WORK/tfp/.terraform/p"
+echo 'x = 1' > "$WORK/tfp/terraform/modules/m/main.tf"; echo 'module.exports = 1' > "$WORK/tfp/src/a.js"; echo 'resource "a" "b" {}' > "$WORK/tfp/node_modules/x/ignored.tf"; echo 'x = 1' > "$WORK/tfp/.terraform/p/ignored2.tf"
+tfp() { bash -c ". '$LI'; LI_REPO_ROOT='$WORK/tfp'; RUN_SCOPE_REL=($1); li_prompt_block" 2>&1; }
+# shellcheck disable=SC2016  # the prompt's own text, with literal backticks
+T4_VAL='`terraform validate` cannot run'
+# shellcheck disable=SC2016  # the prompt's own text, with literal backticks
+T4_FMT='Run `terraform fmt` on every .tf file you change'
+has "T4: a scope that holds a .tf file (at depth) gets the Terraform line" "$(tfp terraform)" "$T4_VAL in this sandbox"
+has "T4: ...it says semantic errors only show in CI, and to check references against the existing code" "$(tfp terraform)" "will only show in the PR's CI, not here. Read the existing code and check every reference and argument"
+has "T4: ...and to run terraform fmt on every .tf file it changes" "$(tfp terraform)" "$T4_FMT"
+has "T4: a scope naming a .tf file gets it too" "$(tfp terraform/modules/m/main.tf)" "$T4_VAL"
+has "T4: the repo root as a scope gets it (the .tf is below it)" "$(tfp .)" "$T4_VAL"
+lacks "T4: a scope with no Terraform file does not" "$(tfp src)" 'terraform validate'
+lacks "T4: .terraform and node_modules are not looked into" "$(tfp node_modules .terraform)" 'terraform validate'
+has "T4: .harness is on the protected list the prompt prints" "$(tfp src)" '.harness'
 # (V5) the judge runs on every exit status, as `run` runs it: a green repo-gate can still have lost tests, and a Python change is never verifiable
 run_world gt-green-drop; mk_patch "$W/base.patch" 'mkdir -p src; echo 1 > src/a.js' 'echo 3 > src/a.js'
 fd stage.gate.out $'node INSTALL SKIPPED (0s) node_modules present\nnode TESTS PASS (3s) 4 passed, 0 failed\nREPO-GATE: PASS (1 gates)\n'
@@ -4627,6 +4765,29 @@ eq "C4: ...mode" "0o600" "$(ap_perm "$AP_RD/apply-baseline-gate.txt")"
 check "C4: the pending marker is removed (settled)" test ! -e "$AP_RD/pending"
 eq "C4: the tree holds the patch" "$AP_POST" "$(ap_tree)"
 li rollback --repo "$W/repo" --run "$AP_RUN" --settled; eq "C4: rollback --settled of the excused apply: exit 0" 0 "$RC"; eq "C4: ...back to the pre-apply tree" "$AP_PRE" "$(ap_tree)"
+# (T5) a gate the judge deferred (report.json facts.deferred_gates) is recorded as DEFERRED, never as excused
+ap_defer() { python3 -I -c 'import json,sys
+p = sys.argv[1] + "/report.json"
+d = json.load(open(p)); d.setdefault("facts", {})["deferred_gates"] = ["terraform TYPECHECK"]
+json.dump(d, open(p, "w"))' "$AP_RD"; }
+ap_new ap-defer1; ap_run "$AP_RUN" 'echo two > src/a.js'; ap_defer
+printf '%s\n' "$AP_TFRED" > "$FAKE_DIR/gate.out"; printf 1 > "$FAKE_DIR/gate.rc"
+ap_apply_nb
+eq "T5: a red terraform TYPECHECK that was red before the patch, and the judge deferred it: exit 0 (settled)" 0 "$RC"; show 0
+has "T5: ...the answer names it as DEFERRED" "$OUT" "manifest=$AP_RD/apply.json deferred-gates=terraform TYPECHECK"
+lacks "T5: ...and not as excused" "$OUT" "excused-gates"
+eq "T5: ...the manifest records deferred, and no excused" "terraform TYPECHECK|False" "$(am 'd["deferred"] + "|" + str("excused" in d)')"
+li rollback --repo "$W/repo" --run "$AP_RUN" --settled; eq "T5: rollback --settled of the deferred apply: exit 0" 0 "$RC"
+ap_new ap-defer2; ap_run "$AP_RUN" 'echo two > src/a.js'; ap_defer
+printf '%s\n' "$AP_GREEN" > "$FAKE_DIR/gate.out"; printf 0 > "$FAKE_DIR/gate.rc"
+ap_apply_nb
+eq "T5: a green host gate with a deferred fact: exit 0" 0 "$RC"; show 0
+has "T5: ...the answer still names the deferred gate (the host's registry made it pass; the PR's CI is still the validation)" "$OUT" "deferred-gates=terraform TYPECHECK"
+li rollback --repo "$W/repo" --run "$AP_RUN" --settled
+ap_new ap-defer3; ap_run "$AP_RUN" 'echo two > src/a.js'; ap_defer
+ap_mkbase "$W/base-green.txt" "$AP_GREEN"; printf '%s\n' "$AP_TFRED" > "$FAKE_DIR/gate.out"; printf 1 > "$FAKE_DIR/gate.rc"
+li apply --repo "$W/repo" --run "$AP_RUN" --baseline-gate "$W/base-green.txt"
+eq "T5: a terraform TYPECHECK that PASSED on the unpatched host tree and is red after the patch is newly red, deferred fact or not: exit 10" 10 "$RC"; eq "T5: ...manifest red" "red" "$(am 'd["state"]')"
 # newly red: a gate the baseline did not have red
 ap_new ap-base2; ap_run "$AP_RUN" 'echo two > src/a.js'; AP_POST=$(ap_ref "$AP_RD/patch.diff")
 printf '%s\n' "$AP_TFRED" > "$FAKE_DIR/gate.out.1"; printf 1 > "$FAKE_DIR/gate.rc.1"; printf '%s\n' "$AP_NODERED" > "$FAKE_DIR/gate.out.2"; printf 1 > "$FAKE_DIR/gate.rc.2"
@@ -6059,7 +6220,11 @@ has "L3 S4: deliver.md lists measure-after among the ledger fields" "$(cat "$DEL
 has "L3 S4: CLAUDE.md's Compaction rule keeps the measure before and after each fix round" "$(cat "$CLAUDE_MD")" 'the diff-growth measure recorded before and after each fix round'
 # R5, R6: selection
 has "L3 R5: an existing test counterpart is included; when none exists only the repo's dominant convention is added" "$RV_TEXT" 'an existing counterpart is included; when none exists, add only the one path the repo'"'"'s dominant convention gives'
-has "L3 R6: no *.tf file in --scope, no Design Gate or durable-state migration finding (deliver.md Phase 1 step 4a)" "$RV_TEXT" '`--scope` has no `*.tf` file, and no selected finding concerns a Design Gate mechanism (CLAUDE.md) or a durable-state migration (a stored-data migration, a table or schema change)'
+has "L3 R6: no Design Gate or durable-state migration finding (deliver.md Phase 1 step 4a)" "$RV_TEXT" 'no selected finding concerns a Design Gate mechanism (CLAUDE.md) or a durable-state migration (a stored-data migration, a table or schema change)'
+has "T6: a *.tf file in --scope no longer excludes a local fix round" "$RV_TEXT" 'A `*.tf` file in `--scope` does not exclude the round'
+lacks "T6: ...and the old exclusion wording is gone" "$RV_TEXT" '`--scope` has no `*.tf` file'
+has "T6: a fix round records deferred= in its ledger entry, and the checkpoint carries the not-validated line" "$RV_TEXT" 'also records `deferred=<names>`'
+has "T6: ...the checkpoint file says Terraform was not validated locally" "$RV_TEXT" 'Terraform in <dirs> was not validated locally: fmt only; the PR'"'"'s Harness pipeline validates it.'
 # R7: after a failure
 has "L3 R7: selection requires that no earlier local fix round failed" "$RV_TEXT" 'no earlier local fix round of this `/deliver` ended as "After a failure" below says'
 has "L3 R7: a rejection, a rollback as newly red or any exit 10 other than budget ends local fix rounds for the rest of the /deliver" "$RV_TEXT" 'a rejection at the checkpoint, a rollback as newly red, an `apply` failure'
@@ -6198,8 +6363,8 @@ has "L3 S3: 7.3's 'roll back as in 7.4' does not apply to a fix round; this run 
 has "L3 S3: ...Sonnet takes the same iteration and it counts as a rollback as newly red" "$RV_TEXT" 'then Sonnet takes the same iteration, and it counts as a "rollback as newly red" for "After a failure" above'
 has "L3 S3: deliver.md 7.3 says a fix round rolls back only its own run, with --settled" "$(cat "$DELIVER_MD")" 'roll back as in 7.4 (in a Phase 3 fix round, only that round'"'"'s run, with `--settled`, as review.md'"'"'s Checkpoint says)'
 # S6, S8, S9: selection and the stop list
-has "L3 S6: the exclusions of deliver.md step 4a that apply to a fix round are three" "$RV_TEXT" 'the three exclusions of deliver.md Phase 1 step 4a that apply to a fix round'
-lacks "L3 S6: ...not two" "$RV_TEXT" 'the two exclusions'
+has "L3 S6/T6: the exclusions of deliver.md step 4a that apply to a fix round are two (the *.tf exclusion is gone)" "$RV_TEXT" 'the two exclusions of deliver.md Phase 1 step 4a that apply to a fix round'
+lacks "L3 S6/T6: ...not three" "$RV_TEXT" 'the three exclusions'
 has "L3 S8: apply exit 1 or another status points at Local sections 7.6's manifest check (partial rolled back first; unreadable or unknown state named)" "$RV_TEXT" '`apply` exit 1 or any other status (read the manifest as Local sections 7.6 says first: a `partial` one is rolled back before the report, and an unreadable or unknown state is reported by name)'
 has "L3 S9: a finding whose class-not-site enumeration would reach files beyond the 5-file scope is SONNET at selection" "$RV_TEXT" 'no selected finding is one whose class-not-site enumeration (Fix discipline, rule 1) would reach files beyond that scope: such a finding is SONNET'
 has "L3 S9: the P1 parity record is checked, as deliver.md step 4a does" "$RV_TEXT" 'a passing P1 parity record exists for this repo and the current image, by the same check as deliver.md Phase 1 step 4a'
@@ -6229,6 +6394,19 @@ has "L3: Phase 3 hands local mode to review.md as a --local token it strips" "$D
 has "L3: ...with the ticket key and the ledger, budget and 7.1 host-gate paths, so one ledger and one 3-hour budget cover the fix rounds" "$DM_TEXT" 'one ledger and one 3-hour budget for every `local-implement` call of this `/deliver`, fix rounds included'
 has "L3: ...and creates the ledger and budget file when Phase 2 made no call" "$DM_TEXT" 'the ledger and budget file do not exist yet: create them as Local sections step 1 says before the first fix round'
 has "L3: ...the 7.1 file exists only if a section was applied; without it no gate is excused" "$DM_TEXT" 'The 7.1 host-gate file exists only if a section was applied; without it no gate is excused'
+# (T6) Terraform LOCAL sections: the *.tf exclusion is gone, and the deferred gate is carried to every reader
+lacks "T6: Phase 1 step 4a no longer excludes *.tf sections" "$DM_TEXT" 'It changes no `*.tf` file'
+has "T6: ...it says a *.tf section qualifies under the same rules, its TYPECHECK deferred to the PR's CI" "$DM_TEXT" 'A `*.tf` section qualifies under the same rules as any other.'
+has "T6: ...and that a TYPECHECK directory that passed on the unpatched tree stays strict" "$DM_TEXT" 'A TYPECHECK directory that passed on the unpatched tree stays strict.'
+has "T6: ...and names what local-implement still refuses (.harness, module sources, .tf.json)" "$DM_TEXT" 'anything under `.harness/`), on an added, removed or changed module `source`, `backend`, `cloud`, `required_version` or `required_providers` line, and on a `.tf.json` or plain `.hcl` file'
+has "T6: the ledger field list has deferred=" "$DM_TEXT" '`deferred=<the run'"'"'s deferred-gates, or none>`'
+has "T6: the checkpoint file carries the not-validated-locally line" "$DM_TEXT" 'Terraform in <dirs> was not validated locally: fmt only; the PR'"'"'s Harness pipeline validates it.'
+has "T6: 7.3 puts a deferred directory under deferred-gates, not excused-gates, and exempts it from the count comparison" "$DM_TEXT" 'is named there and not under `excused-gates=`, and the count comparison below does not apply to it'
+has "T6: ...and a directory that PASSED on the unpatched host tree must still PASS" "$DM_TEXT" 'A directory that PASSED on the unpatched host tree must still PASS'
+has "T6: Phase 3 reviewer prompt says Terraform was not validated locally" "$DM_TEXT" 'the review prompt also says "Terraform in <dirs> was not validated locally (fmt only)'
+has "T6: Phase 4 step 4 confirms from the checks that Harness ran init and validate or plan; green with no Terraform step is unconfirmed" "$DM_TEXT" 'Green checks with no Terraform step for that directory mean **unconfirmed**: the PR is not merge-ready'
+has "T6: ...and a failed Terraform step is a CI fix recorded as deferred gate failed in CI" "$DM_TEXT" 'the ledger records "deferred gate failed in CI: <check>"'
+has "T6: the wrap-up lists every deferred gate with its Harness check result" "$DM_TEXT" 'every deferred gate (a Terraform TYPECHECK directory that was not validated locally, fmt only), with its Harness check result'
 has "L3: ...the stop-and-report listing and the drop of unapplied runs apply to fix rounds" "$DM_TEXT" 'the stop-and-report listing of outstanding ACCEPTED runs and the drop of unapplied runs (Local sections: the paragraph before step 1, and step 8) apply to it as to a section'
 has "L3: ...without --local or with LOCAL_IMPLEMENT_DISABLE=1 no token is passed" "$DM_TEXT" 'Without `--local`, or with `LOCAL_IMPLEMENT_DISABLE=1`, pass no token: every fix round goes to the Sonnet implementer'
 has "L3: the ledger covers local fix rounds" "$DM_TEXT" 'per LOCAL section, and per local fix round of Phase 3: `launch-epoch=<date +%s taken before the call starts>`, written before the call; run id,'
