@@ -17,6 +17,8 @@
 #   local-implement rollback --repo <root> --run <id> [--run <id>...] [--settled]
 #   local-implement drop   --repo <root> --run <id>
 #   local-implement host-gate --repo <root> --out <file>
+#   local-implement parity-check --repo <root>
+#   local-implement session --key <k> acquire|release|status [--repo <root>] [--id <session id>] [--force]
 #   local-implement reclaim [<run> | --cache <repo>]
 #   local-implement --build
 #   local-implement --probe [p0|p1|p3|p3b ...] [--repo <root> --sandbox-gate <f> --host-gate <f>]
@@ -75,6 +77,20 @@
 #   host-gate  `--repo <root> --out <file>`: the host's repo-gate on the tree as it is, written to <file> (outside the repo)
 #              with a header naming the repo, HEAD, the tree's hash after the gate and the exit status: the baseline
 #              `apply --baseline-gate` accepts. Takes the apply lock. Exit 0 whatever the gate says.
+#   parity-check  `--repo <root>`: read-only; exit 0 when a passing P1 parity record exists for the repo and the current
+#              image (the check `run` makes, in the one function both use), 1 when not. Prints `PARITY OK key=<key>` (the
+#              record that matched) or `NO PARITY repo=<root> tried=<keys>`. A linked worktree with no record of its own is
+#              judged by its main worktree's record: the record is per repo and image, not per commit, and the host gate
+#              still runs in the worktree at apply, so a host side that differs shows as a red apply. A linked worktree is
+#              one whose absolute git dir is <common dir>/worktrees/<name>, and whose common dir is `.git` of a worktree root;
+#              a bare repo, --separate-git-dir or a submodule has no fallback. A record the worktree has itself, passing or
+#              not, always decides. The shared cache volume (li-cache-*) of a linked worktree is the main worktree's.
+#   session    `--key <k> acquire|release|status`: the per-key lock of a standalone `/review --local` or `/fixit --local`
+#              session, in ~/.claude/state/local-sessions/<k>.json (a random session id, the start epoch, the repo root). A key is
+#              lowercase [a-z0-9._-]. acquire refuses (exit 1) while a lock exists, printing the holder and the release command;
+#              a lock older than 12 h is refused too, reported as STALE, so the user decides. release needs --id <session id> (the
+#              one acquire printed) or --force, and refuses a lock another session holds. status exits 0 when the lock is held
+#              (and, with --id, held by that id), 1 when not. Nothing here touches a repo or Docker.
 #   finish     An unsettled manifest with no post-gate hashes (a crash between the apply and the gate): classifies the
 #              files against the recorded prior and expected states, then re-runs the host gate (judged as apply does).
 #              Green settles it; red is FALLBACK host-gate. Never rolls back. A `red` manifest is re-run only with
@@ -156,6 +172,7 @@ STATE_DIR="${LI_STATE_DIR:-$CLAUDE_DIR/state/local-implement}"
 PARITY_FILE="${LI_PARITY_FILE:-$CLAUDE_DIR/state/local-parity.json}"
 IMAGE_JSON="$STATE_DIR/image.json"
 RUNS_DIR="$CLAUDE_DIR/state/local-runs"
+SESSIONS_DIR="$CLAUDE_DIR/state/local-sessions"
 
 NET_NONE=li-none
 NET_EGRESS=li-egress
@@ -1322,12 +1339,54 @@ os.replace(tmp, path)
 PY
 }
 
-# li_parity_ok <repo> <image id>: exit 0 only when a matching record says ok (what L2's eligibility reads).
-li_parity_ok() {
+# li_main_root <repo root>: when <repo root> is a LINKED worktree, prints the physical root of its main worktree, exit 0.
+# Exit 1 (prints nothing) for anything else: a main worktree, a bare repo, --separate-git-dir, a submodule. The test is that
+# the absolute git dir is <common dir>/worktrees/<name> and that the parent of the common dir is a worktree root whose
+# `.git` is that common dir, so a layout git did not make this way gets no fallback.
+li_main_root() {
+  local d=$1 gd cdir top
+  gd=$(git -C "$d" rev-parse --absolute-git-dir 2>/dev/null) || return 1
+  cdir=$(git -C "$d" rev-parse --git-common-dir 2>/dev/null) || return 1
+  case $cdir in /*) ;; *) cdir="$d/$cdir" ;; esac
+  gd=$(cd "$gd" 2>/dev/null && pwd -P) || return 1
+  cdir=$(cd "$cdir" 2>/dev/null && pwd -P) || return 1
+  [ "$gd" != "$cdir" ] || return 1
+  case $gd in "$cdir"/worktrees/*) ;; *) return 1 ;; esac
+  [ "$(basename "$cdir")" = .git ] || return 1
+  top=$(cd "$(dirname "$cdir")" 2>/dev/null && pwd -P) || return 1
+  [ -d "$top/.git" ] && [ "$(cd "$top/.git" && pwd -P)" = "$cdir" ] || return 1
+  [ "$top" != "$d" ] || return 1
+  printf '%s\n' "$top"
+}
+
+# li_parity_rec <key>: exit 0 when the record for <key> says ok, 1 when there is a record that does not, 2 when there is none
+# (or the file cannot be read).
+li_parity_rec() {
   python3 -I -c 'import json,sys
 try: d=json.load(open(sys.argv[1]))
-except (OSError, ValueError): sys.exit(1)
-sys.exit(0 if d.get("%s@%s" % (sys.argv[2], sys.argv[3]), {}).get("ok") is True else 1)' "$PARITY_FILE" "$1" "$2"
+except (OSError, ValueError): sys.exit(2)
+r=d.get(sys.argv[2]) if isinstance(d, dict) else None
+if r is None: sys.exit(2)
+sys.exit(0 if isinstance(r, dict) and r.get("ok") is True else 1)' "$PARITY_FILE" "$1"
+}
+
+# li_parity_ok <repo> <image id>: exit 0 only when a matching record says ok (what L2's eligibility reads). A repo with no
+# record of its own that is a linked worktree is judged by its main worktree's record (a record of its own, ok or not, decides).
+# Sets LI_PARITY_KEY (the key that matched, empty when none did) and LI_PARITY_TRIED (the keys looked up).
+LI_PARITY_KEY=""
+LI_PARITY_TRIED=""
+li_parity_ok() {
+  local repo=$1 img=$2 rc=0 main
+  LI_PARITY_KEY=""; LI_PARITY_TRIED="$repo@$img"
+  li_parity_rec "$repo@$img" || rc=$?
+  case $rc in
+    0) LI_PARITY_KEY="$repo@$img"; return 0 ;;
+    1) return 1 ;;
+  esac
+  main=$(li_main_root "$repo") || return 1
+  LI_PARITY_TRIED="$LI_PARITY_TRIED $main@$img"
+  li_parity_rec "$main@$img" || return 1
+  LI_PARITY_KEY="$main@$img"
 }
 
 # ---- stream scan and driver (R6-2, R7-2; L1b's watchdog reuses these) -------------------------------------------
@@ -3827,11 +3886,14 @@ li_repo_root() {
   LI_CACHE_VOL=$(li_cache_name "$d")
 }
 # li_cache_name <repo root>: li-cache-<name>-<6 hex of the path>, only [a-z0-9.-].
+# A linked worktree uses its main worktree's volume (same name, same hash): the global lock serialises runs, so sharing is safe,
+# and a worktree of its own would start cold and leave a volume nothing reclaims.
 li_cache_name() {
-  local slug h
-  slug=$(basename "$1" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9.\n-' '-' | sed 's/^[-.]*//' | cut -c1-40)
+  local base=$1 main slug h
+  main=$(li_main_root "$1") && base=$main
+  slug=$(basename "$base" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9.\n-' '-' | sed 's/^[-.]*//' | cut -c1-40)
   [ -n "$slug" ] || slug=repo
-  h=$(printf '%s' "$1" | sha256_str | cut -c1-6)
+  h=$(printf '%s' "$base" | sha256_str | cut -c1-6)
   printf 'li-cache-%s-%s' "$slug" "$h"
 }
 
@@ -6008,6 +6070,142 @@ cmd_host_gate() {
   printf 'HOST GATE exit=%s head=%s out=%s\n' "$rc" "$(li_baseline_field "$out" head)" "$out"
 }
 
+# cmd_parity_check: read-only; the same li_parity_ok `run` uses, against the recorded image. Needs neither Docker nor a model.
+cmd_parity_check() {
+  local repo="" img
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --repo) need_arg "$@"; repo=$2; shift 2 ;;
+      *) die_usage "unknown parity-check argument: $1" ;;
+    esac
+  done
+  [ -n "$repo" ] || die_usage "parity-check needs --repo"
+  li_repo_root "$repo"
+  img=$(li_image_field id)
+  if [ -z "$img" ]; then printf 'NO PARITY repo=%s: no image is recorded (run: %s --build)\n' "$LI_REPO_ROOT" "$SELF"; exit 1; fi
+  if li_parity_ok "$LI_REPO_ROOT" "$img"; then
+    printf 'PARITY OK key=%s\n' "$LI_PARITY_KEY"
+  else
+    printf 'NO PARITY repo=%s tried=%s (run: %s --probe p1 --repo %s)\n' "$LI_REPO_ROOT" "$LI_PARITY_TRIED" "$SELF" "$LI_REPO_ROOT"
+    exit 1
+  fi
+}
+
+# cmd_session: the per-key lock of a standalone local session (see the header). All the work is one python call so that
+# acquire is atomic (a temp file linked into place: link fails when the lock exists).
+cmd_session() {
+  local key="" action="" repo="" want="" force=0
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --key) need_arg "$@"; key=$2; shift 2 ;;
+      --repo) need_arg "$@"; repo=$2; shift 2 ;;
+      --id) need_arg "$@"; want=$2; shift 2 ;;
+      --force) force=1; shift ;;
+      acquire|release|status) [ -z "$action" ] || die_usage "session takes one of acquire, release, status"; action=$1; shift ;;
+      *) die_usage "unknown session argument: $1" ;;
+    esac
+  done
+  [ -n "$key" ] || die_usage "session needs --key"
+  [ -n "$action" ] || die_usage "session needs acquire, release or status"
+  [[ $key =~ ^[a-z0-9][a-z0-9._-]{0,127}$ ]] || die_usage "--key must be lowercase [a-z0-9._-], at most 128 characters, starting with a letter or digit: $key"
+  if [ "$action" = acquire ]; then
+    if [ -n "$repo" ]; then li_repo_root "$repo"; repo=$LI_REPO_ROOT
+    else repo=$(git rev-parse --show-toplevel 2>/dev/null) && repo=$(cd "$repo" && pwd -P) || repo=""; fi
+  fi
+  python3 -I - "$action" "$SESSIONS_DIR" "$key" "$(now)" "$repo" "$want" "$force" "$SELF" <<'PY'
+import json, os, secrets, sys, time
+
+action, sdir, key, now, repo, want, force, self_name = sys.argv[1:9]
+now = int(now)
+force = force == "1"
+path = os.path.join(sdir, key + ".json")
+STALE_AFTER = 12 * 3600
+
+
+def read():
+    """(record, problem): a good record, or None with None (no lock) or a word for what is wrong with the file."""
+    try:
+        with open(path) as fh:
+            v = json.load(fh)
+    except FileNotFoundError:
+        return None, None
+    except (OSError, ValueError):
+        return None, "unreadable"
+    if not (isinstance(v, dict) and isinstance(v.get("id"), str) and isinstance(v.get("started"), int)
+            and not isinstance(v.get("started"), bool)):
+        return None, "malformed"
+    return v, None
+
+
+def iso(t):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
+
+
+def describe(v):
+    age = max(0, now - v["started"])
+    return "id=%s started=%s age=%ds repo=%s" % (v["id"], iso(v["started"]), age, v.get("repo", ""))
+
+
+def release_hint():
+    return "if that session is dead: %s session --key %s release --force" % (self_name, key)
+
+
+rec, bad = read()
+if action == "acquire":
+    if rec is not None or bad is not None:
+        if bad:
+            print("SESSION BUSY key=%s: the lock file %s is %s; %s" % (key, path, bad, release_hint()))
+        elif now - rec["started"] >= STALE_AFTER:
+            print("SESSION STALE key=%s: the lock is older than 12 h (%s); the user decides: %s" % (key, describe(rec), release_hint()))
+        else:
+            print("SESSION BUSY key=%s: held (%s); %s" % (key, describe(rec), release_hint()))
+        sys.exit(1)
+    os.makedirs(sdir, mode=0o700, exist_ok=True)
+    new = {"id": secrets.token_hex(8), "started": now, "repo": repo}
+    tmp = "%s.tmp.%d" % (path, os.getpid())
+    with open(tmp, "w") as fh:
+        json.dump(new, fh)
+        fh.write("\n")
+    try:
+        os.link(tmp, path)
+    except FileExistsError:
+        rec, bad = read()
+        print("SESSION BUSY key=%s: taken just now (%s); %s" % (key, describe(rec) if rec else bad, release_hint()))
+        sys.exit(1)
+    finally:
+        os.unlink(tmp)
+    print("SESSION ACQUIRED key=%s %s" % (key, describe(new)))
+elif action == "release":
+    if rec is None and bad is None:
+        print("SESSION NOT HELD key=%s: there is no lock to release" % key)
+        sys.exit(0)
+    if not force:
+        if bad:
+            print("SESSION REFUSED key=%s: the lock file is %s; release --force once you know no session holds it" % (key, bad))
+            sys.exit(1)
+        if not want:
+            print("SESSION REFUSED key=%s: release needs --id <the session id from the ledger header>, or --force" % key)
+            sys.exit(1)
+        if want != rec["id"]:
+            print("SESSION REFUSED key=%s: held by another session (%s), not by id=%s" % (key, describe(rec), want))
+            sys.exit(1)
+    os.unlink(path)
+    print("SESSION RELEASED key=%s%s" % (key, (" " + describe(rec)) if rec else ""))
+else:
+    if bad:
+        print("SESSION UNREADABLE key=%s: the lock file %s is %s" % (key, path, bad))
+        sys.exit(1)
+    if rec is None:
+        print("SESSION NONE key=%s: no lock is held" % key)
+        sys.exit(1)
+    stale = "yes" if now - rec["started"] >= STALE_AFTER else "no"
+    if want and want != rec["id"]:
+        print("SESSION MISMATCH key=%s: held by another session (%s stale=%s), not by id=%s" % (key, describe(rec), stale, want))
+        sys.exit(1)
+    print("SESSION HELD key=%s %s stale=%s" % (key, describe(rec), stale))
+PY
+}
+
 cmd_rollback() {
   local run m rd prev_ns="" ns res bad=0 detail="" st n
   li_apply_args rollback "$@"
@@ -6073,6 +6271,8 @@ main() {
     rollback) shift; cmd_rollback "$@" ;;
     drop) shift; cmd_drop "$@" ;;
     host-gate) shift; li_need_timeout; cmd_host_gate "$@" ;;
+    parity-check) shift; cmd_parity_check "$@" ;;
+    session) shift; cmd_session "$@" ;;
     reclaim) shift; li_load_conf static; cmd_reclaim "$@" ;;
     --build) shift; [ $# -eq 0 ] || die_usage "--build takes no arguments"; cmd_build ;;
     --probe) shift; li_need_timeout; cmd_probe "$@" ;;

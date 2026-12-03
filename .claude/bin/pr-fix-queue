@@ -57,11 +57,12 @@
 # Exit 1 if any PR FAILED, else 0.
 #
 # Usage: pr-fix-queue [-n] [-f] [-m N] [-d DIR] [-o ORG ...] [--include-bots]
-#                     [--retry OWNER/REPO#N] [--clean]
+#                     [--retry OWNER/REPO#N] [--clean] [--local]
 #   -n              dry run: report what would launch, change nothing
 #   -f              force: ignore the state file (both the cooldown and STUCK)
 #                   for EVERY PR, including ones with a session still running
-#   -m N            max sessions launched per run (default 2; each one pushes)
+#   -m N            max sessions launched per run (default 2, or 1 with --local;
+#                   each one pushes)
 #   -d DIR          clone root (default $PR_FIX_DIR or ~/git)
 #   -o ORG          only PRs in this org/owner (repeatable; default: all)
 #   --include-bots  also trigger on review threads opened by bot reviewers.
@@ -71,6 +72,17 @@
 #                   no longer IN-FLIGHT or STUCK, then run as usual
 #   --clean         remove fix worktrees whose PR is no longer open (only when
 #                   clean and with nothing unpushed) and drop their state
+#   --local         launch `/fixit <N> --local`: eligible fix rounds are written by
+#                   the local model through local-implement and applied only after
+#                   you approve them, so each session STOPS for your approval in
+#                   its own window (tmux), tab (Rex) or this terminal, and waits
+#                   there. Defaults -m to 1 so that few windows wait on you at
+#                   once. Such a launch is recorded in the state file with
+#                   local: true and counts as in flight for 6 hours instead of 2,
+#                   since a session waiting at a checkpoint is not stuck.
+#                   LOCAL_IMPLEMENT_DISABLE, when set here, is passed to the tmux
+#                   and Rex sessions explicitly (they do not inherit this shell's
+#                   environment); /fixit then runs every round the ordinary way.
 #
 # Testing: PR_FIX_QUEUE_FIXTURE=<file> reads that GraphQL response instead of
 # calling GitHub, prints the classifier's plan rows, and exits before any state
@@ -80,8 +92,9 @@ set -uo pipefail
 
 STATE="${PR_FIX_STATE:-$HOME/.claude/state/pr-fix-queue.json}"
 DIR="${PR_FIX_DIR:-$HOME/git}"
-DRY=0; FORCE=0; MAX=2; CLEAN=0; ORGS=""; INCLUDE_BOTS=0; RETRY=""
+DRY=0; FORCE=0; MAX=2; MAX_SET=0; CLEAN=0; ORGS=""; INCLUDE_BOTS=0; RETRY=""; LOCAL=0
 COOLDOWN_HOURS=2
+LOCAL_COOLDOWN_HOURS=6
 FIXTURE="${PR_FIX_QUEUE_FIXTURE:-}"
 
 # The header comment is the help text: everything from line 2 to the first
@@ -93,18 +106,27 @@ while [ $# -gt 0 ]; do
   case "$1" in
     -n) DRY=1 ;;
     -f) FORCE=1 ;;
-    -m) MAX="${2:?-m needs a number}"; shift ;;
+    -m) MAX="${2:?-m needs a number}"; MAX_SET=1; shift ;;
     -d) DIR="${2:?-d needs a directory}"; DIR="${DIR/#\~/$HOME}"; shift ;;
     -o) ORGS="$ORGS ${2:?-o needs an org}"; shift ;;
     --include-bots) INCLUDE_BOTS=1 ;;
     --retry) RETRY="${2:?--retry needs OWNER/REPO#N}"; shift ;;
     --clean) CLEAN=1 ;;
+    --local) LOCAL=1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "pr-fix-queue: unknown option '$1'" >&2; usage >&2; exit 1 ;;
   esac
   shift
 done
 case "$MAX" in ''|*[!0-9]*) echo "pr-fix-queue: -m needs a number" >&2; exit 1 ;; esac
+# Every --local session pauses for the user's approval of the model's patch, so
+# fewer of them run at once unless -m says otherwise.
+if [ "$LOCAL" = 1 ] && [ "$MAX_SET" = 0 ]; then MAX=1; fi
+# The prompt each launched session gets, and the env a tmux or Rex session needs
+# (it starts from that multiplexer's environment, not this shell's).
+FIXIT_LOCAL=""; [ "$LOCAL" = 1 ] && FIXIT_LOCAL=" --local"
+DISABLE_ARGS=()
+if [ -n "${LOCAL_IMPLEMENT_DISABLE:-}" ]; then DISABLE_ARGS=(env "LOCAL_IMPLEMENT_DISABLE=$LOCAL_IMPLEMENT_DISABLE"); fi
 if [ -n "$RETRY" ] && ! printf '%s' "$RETRY" | grep -Eq '^[^/#[:space:]]+/[^/#[:space:]]+#[0-9]+$'; then
   echo "pr-fix-queue: --retry needs OWNER/REPO#N, got '$RETRY'" >&2; exit 1
 fi
@@ -142,14 +164,17 @@ emit() { RESULTS="${RESULTS}$1"$'\t'"$2"$'\t'"$3"$'\n'; }
 # Writes take an exclusive lock on a sibling .lock file (macOS has no flock(1),
 # so the lock lives inside python) and land via os.replace, so readers never
 # need a lock to see a consistent file.
-state_get() {  # key -> "fingerprint<TAB>attempts<TAB>within_cooldown<TAB>launched_at"
-  python3 - "$STATE" "$1" "$COOLDOWN_HOURS" <<'PY'
+state_get() {  # key -> "fingerprint<TAB>attempts<TAB>within_cooldown<TAB>launched_at<TAB>cooldown_hours"
+  python3 - "$STATE" "$1" "$COOLDOWN_HOURS" "$LOCAL_COOLDOWN_HOURS" <<'PY'
 import datetime, json, sys
-path, key, hours = sys.argv[1], sys.argv[2], float(sys.argv[3])
+path, key, hours, local_hours = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
 try:
     rec = json.load(open(path)).get(key) or {}
 except (OSError, ValueError):
     rec = {}
+# a --local launch waits for the user's approval, so it stays in flight longer
+if isinstance(rec, dict) and rec.get("local") is True:
+    hours = max(hours, local_hours)
 fp = rec.get("fingerprint", "")
 attempts = int(rec.get("attempts", 0) or 0)
 within = 0
@@ -162,14 +187,14 @@ if stamp:
         within = 1 if age < hours * 3600 else 0
     except ValueError:
         within = 0
-print("\t".join([fp, str(attempts), str(within), stamp]))
+print("\t".join([fp, str(attempts), str(within), stamp, "%g" % hours]))
 PY
 }
 
-state_put() {  # key fingerprint attempts head_sha
-  python3 - "$STATE" "$1" "$2" "$3" "$4" <<'PY'
+state_put() {  # key fingerprint attempts head_sha [local: 1 when launched with --local]
+  python3 - "$STATE" "$1" "$2" "$3" "$4" "${5:-0}" <<'PY'
 import datetime, fcntl, json, os, sys
-path, key, fp, attempts, sha = sys.argv[1:6]
+path, key, fp, attempts, sha, local = sys.argv[1:7]
 os.makedirs(os.path.dirname(path), exist_ok=True)
 with open(path + ".lock", "a+") as lf:
     fcntl.flock(lf, fcntl.LOCK_EX)
@@ -184,6 +209,8 @@ with open(path + ".lock", "a+") as lf:
         "fingerprint": fp,
         "attempts": int(attempts),
     }
+    if local == "1":
+        data[key]["local"] = True
     tmp = path + ".tmp"
     with open(tmp, "w") as fh:
         json.dump(data, fh, indent=2, sort_keys=True)
@@ -198,9 +225,9 @@ PY
 # unconditionally. Exit 3: none of the keys was removed. Exit 4: there is no
 # readable state file at all. Callers that care (--retry) tell the two apart.
 state_del() {  # keep_hours key [key ...]
-  python3 - "$STATE" "$@" <<'PY'
+  python3 - "$STATE" "$1" "$LOCAL_COOLDOWN_HOURS" "${@:2}" <<'PY'
 import datetime, fcntl, json, os, sys
-path, keep_hours, keys = sys.argv[1], float(sys.argv[2]), sys.argv[3:]
+path, keep_hours, local_hours, keys = sys.argv[1], float(sys.argv[2]), float(sys.argv[3]), sys.argv[4:]
 if not os.path.exists(path):
     sys.exit(4)
 
@@ -213,7 +240,8 @@ def in_flight(rec):
     except (TypeError, ValueError):
         return False
     age = (datetime.datetime.now(datetime.timezone.utc) - then).total_seconds()
-    return age < keep_hours * 3600
+    hours = max(keep_hours, local_hours) if rec.get("local") is True else keep_hours
+    return age < hours * 3600
 
 with open(path + ".lock", "a+") as lf:
     fcntl.flock(lf, fcntl.LOCK_EX)
@@ -508,6 +536,20 @@ rex_tab_open() {
 }
 LAUNCHED=0
 
+if [ "$LOCAL" = 1 ]; then
+  case $MUX in
+    tmux) where="in its own tmux window" ;;
+    rex) where="in its own Rex tab" ;;
+    *) where="in this terminal, one after another" ;;
+  esac
+  {
+    echo "note: --local: each session writes eligible fix rounds with the local model and then"
+    echo "      STOPS for your approval of the patch $where. It waits there until you answer;"
+    echo "      nothing is applied or pushed before then. Up to $MAX session(s) this run."
+    echo
+  } >&2
+fi
+
 # fd 3 carries the plan so that claude (sequential mode) keeps the terminal on stdin.
 while IFS=$'\t' read -r kind slug repo num head base fp headoid detail <&3; do
   key="$slug#$num"
@@ -516,9 +558,9 @@ while IFS=$'\t' read -r kind slug repo num head base fp headoid detail <&3; do
 
   clone="$DIR/$repo"; wt="$WTROOT/$repo-$num"; win="fix-$repo#$num"
 
-  IFS=$'\t' read -r st_fp st_attempts st_within st_when <<< "$(state_get "$key")"
+  IFS=$'\t' read -r st_fp st_attempts st_within st_when st_hours <<< "$(state_get "$key")"
   if [ "$FORCE" = 0 ] && [ "$st_within" = "1" ]; then
-    emit IN-FLIGHT "$key" "launched $st_when (<${COOLDOWN_HOURS}h ago) — -f to relaunch"; continue
+    emit IN-FLIGHT "$key" "launched $st_when (<${st_hours:-$COOLDOWN_HOURS}h ago) — -f to relaunch"; continue
   fi
   if [ "$FORCE" = 0 ] && [ -n "$st_fp" ] && [ "$st_fp" = "$fp" ] && [ "$st_attempts" -ge 1 ]; then
     emit STUCK "$key" "already ran on this exact input and it is still blocked — $detail"; continue
@@ -544,6 +586,7 @@ while IFS=$'\t' read -r kind slug repo num head base fp headoid detail <&3; do
 
   if [ "$DRY" = 1 ]; then
     how="worktree $wt on pr-fix/$num"; [ -e "$clone" ] || how="clone $slug, then $how"
+    [ "$LOCAL" = 0 ] || how="$how; /fixit $num --local"
     emit WOULD-LAUNCH "$key" "$detail ($how)"; LAUNCHED=$((LAUNCHED + 1)); continue
   fi
 
@@ -606,24 +649,26 @@ while IFS=$'\t' read -r kind slug repo num head base fp headoid detail <&3; do
   fi
 
   if [ "$IN_TMUX" = 1 ]; then
+    # one shell string for tmux, so the env prefix is quoted with %q
+    envpfx=""; [ "${#DISABLE_ARGS[@]}" -eq 0 ] || envpfx="env LOCAL_IMPLEMENT_DISABLE=$(printf '%q' "$LOCAL_IMPLEMENT_DISABLE") "
     if ! err=$(tmux new-window -d -n "$win" -c "$wt" \
-          "claude --model $MODEL -n 'fix $repo#$num' '/fixit $num'" 2>&1); then
+          "${envpfx}claude --model $MODEL -n 'fix $repo#$num' '/fixit $num$FIXIT_LOCAL'" 2>&1); then
       emit FAILED "$key" "tmux new-window: $(first_line "$err")"; continue
     fi
-    state_put "$key" "$fp" 1 "$headoid"
+    state_put "$key" "$fp" 1 "$headoid" "$LOCAL"
     emit LAUNCHED "$key" "window '$win' — $detail$note"
   elif [ "$MUX" = rex ]; then
     # argv, not a shell string: nothing here needs quoting
     if ! err=$("$REX_CMD" window new -s "$REX_SESSION" "$win" -c "$wt" --focus=false \
-          -- claude --model "$MODEL" -n "fix $repo#$num" "/fixit $num" 2>&1 </dev/null); then
+          -- ${DISABLE_ARGS[@]+"${DISABLE_ARGS[@]}"} claude --model "$MODEL" -n "fix $repo#$num" "/fixit $num$FIXIT_LOCAL" 2>&1 </dev/null); then
       emit FAILED "$key" "rex window new: $(first_line "$err")"; continue
     fi
-    state_put "$key" "$fp" 1 "$headoid"
+    state_put "$key" "$fp" 1 "$headoid" "$LOCAL"
     emit LAUNCHED "$key" "tab '$win' — $detail$note"
   else
     echo ">>> $key — $detail$note" >&2
-    state_put "$key" "$fp" 1 "$headoid"
-    (cd "$wt" && claude --model "$MODEL" -n "fix $repo#$num" "/fixit $num")
+    state_put "$key" "$fp" 1 "$headoid" "$LOCAL"
+    (cd "$wt" && claude --model "$MODEL" -n "fix $repo#$num" "/fixit $num$FIXIT_LOCAL")
     emit LAUNCHED "$key" "ran in this terminal — $detail$note"
   fi
   LAUNCHED=$((LAUNCHED + 1))
