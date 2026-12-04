@@ -1,0 +1,3 @@
+Session prompt: make the local implementer's BLOCKERS sign-off syntax a warn, not a fail (judge on: result returned, gates pass, review loop passes); and stop requiring user approval of the local implementer's result - if it passes standard verification and gates, accept it like Sonnet.
+Plan: ~/.claude/plans/i-want-to-work-temporal-riddle.md
+Gates: tests/local-implement.sh 4029 pass / 0 fail; all other bin/tests/*.sh exit 0; bash -n and shellcheck clean. Review: 2 fanout rounds, round 2 clean (0 actionable).
