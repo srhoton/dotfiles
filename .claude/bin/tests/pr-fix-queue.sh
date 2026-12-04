@@ -127,12 +127,14 @@ queue none -n --local
 eq "-n --local: exit 0" 0 "$RC"
 has "-n --local: the plan row says what would be launched" "$OUT" "WOULD-LAUNCH   acme/repo#7"
 has "-n --local: ...and that it is /fixit 7 --local" "$OUT" "/fixit 7 --local"
-has "-n --local: the approval note says each session stops for the user" "$ERR" "STOPS for your approval of the patch in this terminal, one after another"
+has "-n --local: the note says each session applies accepted rounds with no approval pause" "$ERR" "with the local model in this terminal, one after another"
+has "-n --local: ...and says there is no approval pause" "$ERR" "There is no approval pause"
+lacks "-n --local: ...and no longer says it STOPS for approval" "$ERR" "STOPS for your approval"
 eq "-n --local: nothing was launched" "" "$LOG"
 eq "-n --local: no state was written" "no" "$([ -e "$STATE" ] && echo yes || echo no)"
 queue none -n
 lacks "-n without --local: the plan row names no --local" "$OUT" "--local"
-lacks "-n without --local: no approval note" "$ERR" "STOPS for your approval"
+lacks "-n without --local: no --local note" "$ERR" "no approval pause"
 
 # ---- tmux ----
 world tmux 7
@@ -140,7 +142,7 @@ queue tmux --local
 eq "tmux --local: exit 0" 0 "$RC"
 has "tmux --local: the window runs /fixit 7 --local" "$LOG" "claude --model opus -n 'fix repo#7' '/fixit 7 --local'"
 has "tmux --local: ...as one new-window" "$LOG" "tmux new-window -d -n fix-repo#7"
-has "tmux --local: the approval note says tmux window" "$ERR" "in its own tmux window"
+has "tmux --local: the note says tmux window" "$ERR" "in its own tmux window"
 eq "tmux --local: the state records local: true" "True" "$(state_field "acme/repo#7" local)"
 world tmuxplain 7
 queue tmux
@@ -153,7 +155,7 @@ world rex 7
 queue rex --local
 eq "rex --local: exit 0" 0 "$RC"
 has "rex --local: the tab runs /fixit 7 --local" "$LOG" "claude --model opus -n fix repo#7 /fixit 7 --local"
-has "rex --local: the approval note says Rex tab" "$ERR" "in its own Rex tab"
+has "rex --local: the note says Rex tab" "$ERR" "in its own Rex tab"
 eq "rex --local: the state records local: true" "True" "$(state_field "acme/repo#7" local)"
 world rexplain 7
 queue rex

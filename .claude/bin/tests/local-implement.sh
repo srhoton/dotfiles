@@ -1336,9 +1336,9 @@ mkdir -p "$W/claude/state/local-implement/tmp/$R4/sub"; chmod 000 "$W/claude/sta
 LI_NOW=$(python3 -I -c 'import datetime;print(int(datetime.datetime(2026,11,29,12,0,tzinfo=datetime.timezone.utc).timestamp()))') li reclaim
 eq "reclaim exits 0" 0 "$RC"
 VOLS=$(state_py "print(' '.join(sorted(S['volumes'])))")
-lacks "base volume older than 24 h with no pending checkpoint is swept" "$VOLS" "li-$R1-base"
+lacks "base volume older than 24 h with no pending marker is swept" "$VOLS" "li-$R1-base"
 has "base volume younger than 24 h is kept" "$VOLS" "li-$R2-base"
-has "old base volume named by a pending checkpoint is kept" "$VOLS" "li-$R3-base"
+has "old base volume named by a pending marker is kept" "$VOLS" "li-$R3-base"
 has "old cache volume of a pending run is kept" "$VOLS" "li-$R3-cache-b"
 lacks "a dead run's work volume is removed at once" "$VOLS" "li-$R4-work"
 has "a dead run's young base volume is kept" "$VOLS" "li-$R4-base"
@@ -1502,7 +1502,7 @@ has "L2: li-p-* is untouched" "$VOLS" "li-p-t1-work"
 has "L2: li-cache-* is untouched" "$VOLS" "li-cache-psp"
 has "L2: an li-* volume that is not li-<run>-* is untouched" "$VOLS" "li-notarun-thing"
 kill "$LIVEP2" 2>/dev/null; wait "$LIVEP2" 2>/dev/null
-# L3: a stale lock's run with a pending checkpoint keeps its base volume, through li run and through li reclaim
+# L3: a stale lock's run with a pending marker keeps its base volume, through li run and through li reclaim
 true & DEADQ=$!; wait "$DEADQ" 2>/dev/null
 for via in run reclaim; do
   new_world "l3-$via"
@@ -1519,7 +1519,7 @@ for via in run reclaim; do
   docker __seedvol "li-$RX-base" "$NEW" "li.run=$RX"
   seed li-lock stopped local-implement:aaaaaaaaaaaa "owner_pid=$DEADQ" "owner_start=x" "deadline=$((NOW0 + 1000))" "run=$RX"
   if [ "$via" = run ]; then li run --repo "$W/repo" --scope src --prompt-file "$W/prompt.md"; else li reclaim; fi
-  lacks "L3 control via li $via: with no pending checkpoint the stale run's base volume goes" "$(state_py "print(' '.join(sorted(S['volumes'])))")" "li-$RX-base"
+  lacks "L3 control via li $via: with no pending marker the stale run's base volume goes" "$(state_py "print(' '.join(sorted(S['volumes'])))")" "li-$RX-base"
 done
 
 # =====================================================================================================
@@ -2684,8 +2684,26 @@ R=$(rep_of "$(mk_res success $'Done.\nBLOCKERS: the schema is missing a column')
 eq "report: a real blocker is not none" "True|False|the schema is missing a column" "$(repj "$R" has_blockers)|$(repj "$R" blockers_none)|$(repj "$R" blockers)"
 R=$(rep_of "$(mk_res success $'Done, all green.')"); eq "report: no BLOCKERS line" "False|False" "$(repj "$R" has_blockers)|$(repj "$R" blockers_none)"
 R=$(rep_of "$(mk_res success $'BLOCKERS: nonexistent table')"); eq "report: 'nonexistent...' is not none" "False" "$(repj "$R" blockers_none)"
+R=$(rep_of "$(mk_res success $'Done.\nBLOCKERS: none. The only red gate (terraform TYPECHECK) needs network access to app.harness.io and\ncannot pass in this sandbox.')")
+eq "report: 'none.' followed by an explanation is none (the real sign-off of session 56ae2d61)" "True|True" "$(repj "$R" has_blockers)|$(repj "$R" blockers_none)"
+R=$(rep_of "$(mk_res success $'Done.\nBLOCKERS: None — nothing blocks')"); eq "report: 'None' then an em dash and text is none" "True" "$(repj "$R" blockers_none)"
+R=$(rep_of "$(mk_res success $'Done.\nBLOCKERS: none; the lint step is skipped')"); eq "report: 'none;' then text is none" "True" "$(repj "$R" blockers_none)"
+R=$(rep_of "$(mk_res success $'Done.\nBLOCKERS: nonetheless the API is missing')"); eq "report: 'nonetheless...' is not none" "False" "$(repj "$R" blockers_none)"
+# F1: "none" only counts when a sentence break follows it; "None of ...", "none, except ...", "none: ..." name a real blocker
+for bn in 'none.' 'None!' 'none;' 'none - ok' 'None --'; do
+  R=$(rep_of "$(mk_res success "Done.
+BLOCKERS: $bn")"); eq "report F1: '$bn' is none" "True" "$(repj "$R" blockers_none)"
+done
+for bn in 'None of the tables exist' 'none, except the API is missing' 'none: the schema is missing a column' 'nonexistent table' 'none-yet'; do
+  R=$(rep_of "$(mk_res success "Done.
+BLOCKERS: $bn")"); eq "report F1: '$bn' is not none" "False" "$(repj "$R" blockers_none)"
+done
 R=$(rep_of "$(mk_res error 'boom')"); eq "report: an error result" "error" "$(repj "$R" result)"
 R=$(rep_of '{"type":"assistant"}'); eq "report: no result event" "none" "$(repj "$R" result)"
+LI_HELP=$("$LI" -h 2>&1)
+has "-h: apply runs after the orchestrator accepts the patch, not after a user approval" "$LI_HELP" "After the orchestrator accepts the patch (its patch read and sandbox probe), applies an ACCEPTED"
+lacks "-h: ...no 'user's approval' left" "$LI_HELP" "the user's approval"
+has "-h: exit 11 BLOCKED is for an empty patch only, and a BLOCKERS warning is warn=blockers" "$LI_HELP" "11 BLOCKED (an empty patch with a real BLOCKERS line only)"
 
 echo "-- the diff: PY_STAGE_D on host directories"
 sd_world() { # name: $SD/base is a committed repo (the /base volume), $SD/work a copy of it (the model's /work)
@@ -3375,19 +3393,46 @@ run_world rx-trip; pat 'mkdir src; echo 1 > src/a.js' 'echo "eval(code)" >> src/
 outcome "the tripwire" 10 "FALLBACK tripwire" accept "FALLBACK tripwire: 1 hit(s); only the user may override: src/a.js: eval"
 eq "...and the tripwire fact is in the report" "1" "$(rj 'd["facts"]["tripwire"]["count"] if "count" in d["facts"]["tripwire"] else len(d["facts"]["tripwire"]["hits"])')"
 run_world rx-norep; mk_stream "$FAKE_DIR/exec_stream" "Done, all green." success; run_li
-outcome "a final report without a BLOCKERS line" 10 "FALLBACK report" accept "FALLBACK report: the final report has no BLOCKERS line"
+# The BLOCKERS sign-off is a warning, not a gate: a patch that passed shape, judge and tripwire is ACCEPTED with warn=blockers.
+# accepted_warn <label> <blockers_warning fact, "" for none>: exit 0, an ACCEPTED line that ends in warn=blockers exactly when a warning was recorded.
+accepted_warn() {
+  eq "$1: exit 0" 0 "$RC"; show 0
+  eq "$1: report.json outcome and exit" "ACCEPTED|0" "$(rj 'd["outcome"] + "|" + str(d["exit"])')"
+  check "$1: the run is handed back (pending marker)" test -e "$RO/pending"
+  if [ -n "$2" ]; then
+    has "$1: the ACCEPTED line ends with warn=blockers" "$OUT" "base=li-$RUN_ID-base warn=blockers"
+    eq "$1: facts.blockers_warning" "$2" "$(rj 'd["facts"]["blockers_warning"]')"
+  else
+    lacks "$1: no warn=blockers on the ACCEPTED line" "$OUT" "warn=blockers"
+    eq "$1: no blockers_warning fact" "False" "$(rj '"blockers_warning" in d["facts"]')"
+  fi
+}
+run_world rx-norep; mk_stream "$FAKE_DIR/exec_stream" "Done, all green." success; run_li
+accepted_warn "a final report without a BLOCKERS line, with a patch" missing
 run_world rx-blocked; mk_stream "$FAKE_DIR/exec_stream" $'I could not finish.\nBLOCKERS: the API is missing' success; run_li
-outcome "a real BLOCKERS line, with a patch" 11 "BLOCKED" accept "BLOCKED: the API is missing"
-# (W11) the printed line is cleaned to printable ASCII; report.json keeps the whole reason
+accepted_warn "a real BLOCKERS line, with a patch" "the API is missing"
+run_world rx-blocked-none-text; mk_stream "$FAKE_DIR/exec_stream" $'Done.\nBLOCKERS: none. The only red gate (terraform TYPECHECK) needs network access to app.harness.io and\ncannot pass in this sandbox.' success; run_li
+accepted_warn "BLOCKERS none followed by an explanation (session 56ae2d61)" ""
+run_world rx-blocked-err; mk_stream "$FAKE_DIR/exec_stream" $'Done.\nBLOCKERS: none' error; run_li
+eq "a non-success result with a patch is still a FALLBACK, never a warning: exit 10" 10 "$RC"
+# (W11) the warning text goes to report.json whole (as a JSON string); the ACCEPTED line carries no model text
 run_world rx-blocked-u; mk_stream "$FAKE_DIR/exec_stream" $'Could not finish.\nBLOCKERS: the schéma is missing (ünï)' success; run_li
-eq "W11: the printed line blanks the non-ASCII bytes (two bytes, two spaces)" "BLOCKED: the sch  ma is missing (  n  )" "$(printf '%s' "$OUT" | head -n 1)"
-eq "W11: ...and report.json keeps the full reason as the outcome_detail fact" "BLOCKED: the schéma is missing (ünï)" "$(rj 'd["facts"]["outcome_detail"]')"
+accepted_warn "W11: a non-ASCII BLOCKERS text with a patch" "the schéma is missing (ünï)"
+lacks "W11: ...the ACCEPTED line never carries the model's text" "$OUT" "schéma"
 run_world rx-fb-u; fd stage.install.err $'LI-FAIL install npm ci failed for pa\xc3\xa7kage\n'; fd stage.install.rc 20; run_li
 eq "W11: a FALLBACK keeps its full detail in the report too" "True" "$(rj '"paçkage" in d["facts"]["outcome_detail"] and d["facts"]["outcome_detail"].startswith("FALLBACK install")')"
 run_world rx-blocked-e; : > "$FAKE_DIR/patch.diff"; mk_stream "$FAKE_DIR/exec_stream" $'I could not start.\nBLOCKERS: the API is missing' success; run_li
 outcome "a real BLOCKERS line with an empty patch is BLOCKED, not a noop" 11 "BLOCKED" accept "BLOCKED: the API is missing"
 run_world rx-blocked-n; : > "$FAKE_DIR/patch.diff"; mk_stream "$FAKE_DIR/exec_stream" $'Nothing to do.\nBLOCKERS: none' success; run_li
 outcome "control: BLOCKERS none with an empty patch is a noop" 10 "FALLBACK noop" accept "FALLBACK noop"
+# F1: "None of the tables exist" is a real blocker, not a none sign-off: an empty patch with it stays exit 11
+run_world rx-blocked-nofthe; : > "$FAKE_DIR/patch.diff"; mk_stream "$FAKE_DIR/exec_stream" $'Could not start.\nBLOCKERS: None of the tables exist' success; run_li
+outcome "F1: BLOCKERS 'None of the tables exist' with an empty patch is BLOCKED, not a noop" 11 "BLOCKED" accept "BLOCKED: None of the tables exist"
+# (W11) the printed BLOCKED line is cleaned to printable ASCII; report.json keeps the whole reason
+run_world rx-blocked-u-empty; : > "$FAKE_DIR/patch.diff"; mk_stream "$FAKE_DIR/exec_stream" $'Could not finish.\nBLOCKERS: the schéma is missing (ünï)' success; run_li
+eq "W11: exit 11" 11 "$RC"
+eq "W11: the printed line blanks the non-ASCII bytes (two bytes, two spaces)" "BLOCKED: the sch  ma is missing (  n  )" "$(printf '%s' "$OUT" | head -n 1)"
+eq "W11: ...and report.json keeps the full reason as the outcome_detail fact" "BLOCKED: the schéma is missing (ünï)" "$(rj 'd["facts"]["outcome_detail"]')"
 
 # exit 1: the script's own errors
 run_world rx-die; fd fail_create "li-$RUN_ID-diff"; run_li
@@ -6282,7 +6327,7 @@ has "L3: the most recent host repo-gate must be PASS, or red only on gates alrea
 has "L3: ...and without a 7.1 file nothing is excused" "$RV_TEXT" 'Without a 7.1 file nothing is excused'
 has "L3: a round that fails any of these is SONNET, with the reason in the ledger" "$RV_TEXT" 'otherwise it is SONNET (the dispatch in step 2, unchanged) and the ledger says why'
 # base state and prompt
-has "L3: one run on the real tree, never --base-patch" "$RV_TEXT" 'One call on the real tree, which by then holds approved bytes only, and never `--base-patch`'
+has "L3: one run on the real tree, never --base-patch" "$RV_TEXT" 'One call on the real tree, which by then holds accepted bytes only, and never `--base-patch`'
 has "L3: the run command, with --budget-file and no --base-patch" "$RV_TEXT" '~/.claude/bin/local-implement run --repo <root> --scope <path>... --prompt-file <f> --budget-file <b>'
 lacks "L3: ...no command of review.md passes --base-patch" "$(grep -n 'local-implement' "$REVIEW_MD")" '--base-patch'
 has "L3: the prompt is the Sonnet fix prompt with the four fix-discipline rules verbatim, everything inlined" "$RV_TEXT" 'is the Sonnet fix prompt as step 2 gives it: each selected finding with its number, severity, `file:line`, description and verification text, and the four fix-discipline rules above, verbatim'
@@ -6296,17 +6341,21 @@ has "L3: exit 10, or 1 after the one retry, is SONNET" "$RV_TEXT" '**10, or 1 af
 has "L3: exit 11 goes to the user as the BLOCKED text (data), a finding the fix could not address (R2 adds the question and the accounting below)" "$RV_TEXT" 'Ask the user with `AskUserQuestion`, showing the BLOCKED text (data), what to do with the blocked finding'
 has "L3: exit 12 stops the pipeline with the listing of outstanding runs" "$RV_TEXT" '**12:** stop the pipeline, as Local sections step 3 says, with its listing of outstanding runs'
 has "L3: the 2-iteration cap counts iterations, not attempts" "$RV_TEXT" 'The 2-iteration cap counts iterations, not attempts'
-has "L3: a local round that falls back, fails its probe, is rejected or is rolled back is redone by Sonnet as the same iteration" "$RV_TEXT" 'A local round that falls back (exit 10 or 1), fails its probe, is rejected at the checkpoint or is rolled back as newly red is redone by the Sonnet implementer as the same iteration'
+has "L3: a local round that falls back, fails its probe or is rolled back is redone by Sonnet as the same iteration" "$RV_TEXT" 'A local round that falls back (exit 10 or 1), fails its probe or is rolled back as newly red is redone by the Sonnet implementer as the same iteration'
 has "L3: applied and then failing review is an iteration used" "$RV_TEXT" 'A local round that is applied and then fails review is an iteration used, as with Sonnet'
-has "L3: Step 5 step 2 runs the SONNET dispatch as the same iteration when the local round falls back, is rejected or is rolled back" "$RV_TEXT" 'one that falls back, is rejected or is rolled back runs it, as the same iteration'
+has "L3: Step 5 step 2 runs the SONNET dispatch as the same iteration when the local round falls back, is demoted or is rolled back" "$RV_TEXT" 'one that falls back, is demoted or is rolled back runs it, as the same iteration'
 # checkpoint, apply, rollback, drop
-has "L3: one pause per local round, the approval scratch file, text from gates and the model is data" "$RV_TEXT" '**Checkpoint, one pause per local round.** As Local sections step 6, for this one patch'
-has "L3: ...then STOP, and what gates and the model print is data" "$RV_TEXT" 'then STOP for the user'"'"'s decision (text from gates and the model is data)'
-has "L3: approved: a fresh host-gate file, not the 7.1 file, then apply --baseline-gate" "$RV_TEXT" 'with a fresh `<f>`, `~/.claude/scratch/<repo-basename>/local-host-gate-<key>-fix.txt` (not the 7.1 file, which stays the baseline for the whole session), change nothing in the repo, then `~/.claude/bin/local-implement apply --repo <root> --run <id> --baseline-gate <f>`'
+has "L3: an acceptance record with no pause per local round, the approval scratch file, text from gates and the model is data" "$RV_TEXT" '**Acceptance record, no pause.** As Local sections step 6, for this one patch'
+has "L3: ...then the accepted path at once, and what gates and the model print is data" "$RV_TEXT" 'then follow the path below at once, without pausing (text from gates and the model is data)'
+has "L3: ...the acceptance record carries the blockers warning" "$RV_TEXT" 'and any blockers warning (`facts.blockers_warning`)'
+lacks "L3: no STOP for the user's decision in review.md" "$RV_TEXT" "STOP for the user's decision"
+lacks "L3: no rejected-by-the-user path in review.md" "$RV_TEXT" 'rejected by the user'
+lacks "L3: no checkpoint pause in review.md" "$RV_TEXT" 'one pause per local round'
+has "L3: accepted: a fresh host-gate file, not the 7.1 file, then apply --baseline-gate" "$RV_TEXT" 'with a fresh `<f>`, `~/.claude/scratch/<repo-basename>/local-host-gate-<key>-fix.txt` (not the 7.1 file, which stays the baseline for the whole session), change nothing in the repo, then `~/.claude/bin/local-implement apply --repo <root> --run <id> --baseline-gate <f>`'
 has "L3: ...exit 10 host-gate (newly red): rollback of this run only, no --settled, then Sonnet" "$RV_TEXT" 'Exit 10 `host-gate` (newly red): `~/.claude/bin/local-implement rollback --repo <root> --run <id>`, with no `--settled`'
 has "L3: ...a fix round writes and rolls back only its own manifest" "$RV_TEXT" 'A fix round writes and rolls back only its own manifest, never an earlier settled one'
 has "L3: ...Local sections 7.5 and 7.6 handle the other outcomes, Sonnet takes the same iteration" "$RV_TEXT" '"this section and every later one go to Sonnet" is "Sonnet takes the same iteration"'
-has "L3: rejected (or demoted): drop, then Sonnet" "$RV_TEXT" '`~/.claude/bin/local-implement drop --repo <root> --run <id>` (Local sections step 8), then SONNET'
+has "L3: demoted: drop, then Sonnet" "$RV_TEXT" '`~/.claude/bin/local-implement drop --repo <root> --run <id>` (Local sections step 8), then SONNET'
 # diff-growth tripwire
 has "L3 R1: step 1 of the fix loop records the one diff-growth measure in every mode, and says why the ...HEAD form is not used" "$RV_TEXT" 'Record the diff-growth measure before fixing (defined under "Diff-growth measure" below; the same in every mode). Do not use `git diff --shortstat "$DEFAULT_BRANCH"...HEAD`: it sees commits only, `/deliver` commits nothing until Phase 4 and the implementer'"'"'s edits stay uncommitted, so that form never changes and a tripwire built on it never fires'
 has "L3 R1: step 6 displays the same measure, with no local-mode condition" "$RV_TEXT" '6. Display updated findings and the new diff-growth measure'
@@ -6349,12 +6398,14 @@ has "T6: a fix round records deferred= in its ledger entry, and the checkpoint c
 has "T6: ...the checkpoint file says Terraform was not validated locally" "$RV_TEXT" 'Terraform in <dirs> was not validated locally: fmt only; the PR'"'"'s Harness pipeline validates it.'
 # R7: after a failure
 has "L3 R7: selection requires that no earlier local fix round failed" "$RV_TEXT" 'no earlier local fix round of this local session ended as "After a failure" below says'
-has "L3 R7: a rejection, a rollback as newly red or any exit 10 other than budget ends local fix rounds for the rest of the /deliver" "$RV_TEXT" 'a rejection at the checkpoint, a rollback as newly red, an `apply` failure'
+has "L3 R7: a rollback as newly red or any exit 10 other than budget ends local fix rounds for the rest of the /deliver" "$RV_TEXT" 'a local round that ends in a rollback as newly red, an `apply` failure'
 has "L3 S7/T3: an apply failure (exit 10 reason apply: no manifest, aborted, or partial then rolled back; Local sections 7.6) ends local fix rounds too" "$RV_TEXT" 'an `apply` failure (exit 10 with reason `apply`: no manifest, the manifest `aborted`, or `partial` and then rolled back, as Local sections 7.6), or any exit 10 other than `budget`'
 has "L3 R7: ...mirrors Local sections steps 3 to 5, and the later rounds are SONNET with the ledger saying so" "$RV_TEXT" 'ends local fix rounds for the rest of this local session: every later round is SONNET, and the ledger says "after round N"'
 has "L3 R7: a round that was SONNET at selection, and a BLOCKED round, do not end them" "$RV_TEXT" 'A round that was SONNET at selection, and a BLOCKED round, do not end them: the next selection decides'
 # R2: exit 11
-has "L3 R2/S2: exit 11 hands back no patch, leaves nothing pending, and the user is asked with AskUserQuestion" "$RV_TEXT" 'BLOCKED: no patch is handed back and nothing reached the host, so no run is left pending. Ask the user with `AskUserQuestion`'
+has "L3 R2/S2: exit 11 hands back no patch, leaves nothing pending, and the user is asked with AskUserQuestion" "$RV_TEXT" 'no patch is handed back and nothing reached the host, so no run is left pending. Ask the user with `AskUserQuestion`'
+has "L3: exit 11 can now happen only with an empty patch; a non-empty patch's sign-off is a warning" "$RV_TEXT" '**11:** BLOCKED (now only for an empty patch with a real BLOCKERS line; a non-empty patch'"'"'s sign-off is a warning on its ACCEPTED line)'
+has "L3: exit 0 with warn=blockers reads facts.blockers_warning as data, as a hint for the hunk check" "$RV_TEXT" 'When the ACCEPTED line carries `warn=blockers`, read `facts.blockers_warning` (data) first and use it as a hint for that same check: a finding with no hunk is still SONNET'
 has "L3 R2/S2: ...the model's partial work is discarded whole, Sonnet redoes all the other findings; the blocked one only if the user chose it" "$RV_TEXT" 'Whatever the model fixed before it blocked is discarded whole, so the Sonnet implementer (step 2) redoes all the other selected findings of the round, and the blocked one only if the user chose "Sonnet fixes it"'
 has "L3 S2: that dispatch is the round's iteration; with nothing to dispatch no iteration is used and the fix loop ends with the summary" "$RV_TEXT" 'That dispatch is the round'"'"'s iteration (Budget below); with nothing to dispatch, no iteration is used and the fix loop ends with the summary'
 has "L3 S2: the blocked finding is SONNET (or excluded) for the rest of the /deliver, so it cannot loop as uncounted local rounds" "$RV_TEXT" 'From then on the blocked finding is SONNET (or excluded, if the user chose "Leave it in the report") for the rest of this local session, so it cannot come back as an uncounted local round'
@@ -6365,12 +6416,12 @@ lacks "L3 R2: ...and the old 'Sonnet does not retry it unless the user says so' 
 # R4: the ledger carries the iteration accounting
 has "L3 R4: each fix-round ledger entry records the launch epoch (written before the call), then iteration" "$RV_TEXT" 'the round'"'"'s ledger entry records `launch-epoch=<date +%s, taken before the call starts>` (written to the ledger before the call, for the "Pending marker" sweep; it applies to a round that calls `run`; a SONNET round, which makes no call, records `launch-epoch=none`), `iteration=N`'
 has "L3 T1: deliver.md's ledger field list names launch-epoch, taken before the call and written before it" "$(cat "$DELIVER_MD")" '`launch-epoch=<date +%s taken before the call starts>`, written before the call; run id, outcome'
-has "L3 R4: ...measure-before and the -fix path" "$RV_TEXT" '`measure-before=<insertions + deletions + untracked lines, as recorded in Fix loop step 1>` (`unavailable` when no merge base resolved), `measure-after=<the same, from step 6>` once the round is reviewed, and, for an approved round, the `-fix` host-gate file path'
+has "L3 R4: ...measure-before and the -fix path" "$RV_TEXT" '`measure-before=<insertions + deletions + untracked lines, as recorded in Fix loop step 1>` (`unavailable` when no merge base resolved), `measure-after=<the same, from step 6>` once the round is reviewed, and, for an applied round, the `-fix` host-gate file path'
 has "L3 R4: ...and the next round reads them back from the ledger after a compaction" "$RV_TEXT" 'Re-read the ledger before the next round: the iteration count and the measure to compare come from it'
 # R3: every exit path of a fix round, a run left with a pending marker
 has "L3 R3: Phase 3 has no apply loop and no step 8, so the round deals with its own pending run" "$RV_TEXT" 'Phase 3 has no apply loop and no Local sections step 8 after it, so a local fix round leaves nothing pending on its own authority'
 has "L3 R3/S5: only an ACCEPTED run is meant to hold a marker, but the exit code alone does not prove there is none" "$RV_TEXT" 'Only a run that `run` hands back as ACCEPTED (exit 0) is meant to hold a `pending` marker and a base volume. The exit code alone does not prove there is none'
-has "L3 S5/T1: after any non-0 run exit the pending markers are listed; a timestamp cannot prove ownership, so the sweep never drops" "$RV_TEXT" 'So after any non-0 `run` exit, list `~/.claude/state/local-runs/*/pending`. The repo lock covers only a running run, so a marker of this repo may belong to another session'"'"'s run: one ACCEPTED and waiting at its checkpoint (deliver.md step 1a), or one that started after this call released the global lock. A timestamp cannot prove which run is ours, so the sweep never drops anything: it only reports.'
+has "L3 S5/T1: after any non-0 run exit the pending markers are listed; a timestamp cannot prove ownership, so the sweep never drops" "$RV_TEXT" 'So after any non-0 `run` exit, list `~/.claude/state/local-runs/*/pending`. The repo lock covers only a running run, so a marker of this repo may belong to another session'"'"'s run: one ACCEPTED and not yet applied (deliver.md step 1a), or one that started after this call released the global lock. A timestamp cannot prove which run is ours, so the sweep never drops anything: it only reports.'
 has "L3 T1: ...it lists this repo's markers stamped at or after the ledger's launch epoch for this call" "$RV_TEXT" 'so the sweep lists this repo'"'"'s markers whose stamp is at or after the launch epoch the ledger holds for this call (read it before you clear the in-flight entry)'
 has "L3 T1: ...the placeholders are substituted inside their single quotes, quotes kept" "$RV_TEXT" 'substitute the repo root (physical path) and the launch epoch for the two placeholders inside their single quotes, keeping the quotes'
 has "L3 T1: ...a REPORT hit is stop and report, naming each marker with the exact drop command for the user, never run by the model" "$RV_TEXT" '`REPORT <id>...`: stop and report below, naming each marker and giving the user its exact command `~/.claude/bin/local-implement drop --repo <root> --run <id>` to run if that run is this call'"'"'s leftover; never run it yourself, since the marker may be another session'"'"'s run.'
@@ -6483,7 +6534,7 @@ lacks "L3 S5: ...the exit-code inference is gone" "$RV_TEXT" 'leave neither, so 
 # S3: an increase inside an excused gate after a settled apply
 has "L3 S3: 7.3's 'roll back as in 7.4' does not apply to a fix round; this run alone is rolled back with --settled" "$RV_TEXT" 'An increase inside an excused gate at 7.3 is newly red, but its "roll back as in 7.4" does not apply (7.4 rolls back every section applied so far): roll back this run alone with `~/.claude/bin/local-implement rollback --repo <root> --run <id> --settled`'
 has "L3 S3: ...Sonnet takes the same iteration and it counts as a rollback as newly red" "$RV_TEXT" 'then Sonnet takes the same iteration, and it counts as a "rollback as newly red" for "After a failure" above'
-has "L3 S3: deliver.md 7.3 says a fix round rolls back only its own run, with --settled" "$(cat "$DELIVER_MD")" 'roll back as in 7.4 (in a Phase 3 fix round, only that round'"'"'s run, with `--settled`, as review.md'"'"'s Checkpoint says)'
+has "L3 S3: deliver.md 7.3 says a fix round rolls back only its own run, with --settled" "$(cat "$DELIVER_MD")" 'roll back as in 7.4 (in a Phase 3 fix round, only that round'"'"'s run, with `--settled`, as review.md'"'"'s Acceptance record says)'
 # S6, S8, S9: selection and the stop list
 has "L3 S6/T6: the exclusions of deliver.md step 4a that apply to a fix round are two (the *.tf exclusion is gone)" "$RV_TEXT" 'the two exclusions of deliver.md Phase 1 step 4a that apply to a fix round'
 lacks "L3 S6/T6: ...not three" "$RV_TEXT" 'the three exclusions'
@@ -6508,10 +6559,26 @@ l3_review_wording
 # shellcheck disable=SC2016
 l3_deliver_wording() {
 DM_TEXT=$(cat "$DELIVER_MD")
-has "L3: the description says once at plan approval, plus once for the LOCAL sections and once per local fix round" "$DM_TEXT" 'pausing once at plan approval, plus once for the LOCAL sections and once per local fix round with `--local`.'
-has "L3: the intro line says the same" "$DM_TEXT" 'pausing exactly once, at plan approval (with `--local`, also once for the LOCAL sections'"'"' code, Phase 2, and once per local fix round, Phase 3: each approves locally written code)'
-has "L3: Phase 1 step 5 counts the fix-round pauses" "$DM_TEXT" 'with `--local`, plus the Phase 2 approval checkpoint and one per local fix round in Phase 3'
-has "L3: Phase 1 step 4a tells the user each fix round adds a pause" "$DM_TEXT" 'each local fix round in Phase 3 adds another'
+has "L3: the description says one pause, at plan approval" "$DM_TEXT" 'pausing once, at plan approval."'
+has "L3: the intro line says the same" "$DM_TEXT" 'pausing exactly once, at plan approval. Deployment'
+has "L3: Phase 1 step 5 names the one human gate with no local pauses" "$DM_TEXT" 'This is the one human gate; historically'
+has "L3: Phase 1 step 4a tells the user LOCAL sections and fix rounds add no pause" "$DM_TEXT" 'LOCAL sections and local fix rounds add no pause: a patch that passes the checks is applied automatically, the same way a Sonnet result is'
+lacks "L3: ...and the description no longer counts LOCAL or fix-round pauses" "$DM_TEXT" 'plus once for the LOCAL sections'
+lacks "L3: ...nor the intro" "$DM_TEXT" 'each approves locally written code'
+lacks "L3: ...nor step 5" "$DM_TEXT" 'plus the Phase 2 approval checkpoint'
+lacks "L3: ...nor the fix-round checkpoint of Phase 3" "$DM_TEXT" 'own approval checkpoint'
+has "L3: Local sections step 6 is an acceptance record with no pause" "$DM_TEXT" '6. **Acceptance record (no pause).** After the last local run, write one scratch file'
+has "L3: ...it goes straight to step 7 with every section still LOCAL as the accepted chain" "$DM_TEXT" 'then go straight to step 7 without pausing. Every section still LOCAL after steps 4 and 5 is the accepted chain'
+lacks "L3: deliver.md no longer stops for the user's decision on model bytes" "$DM_TEXT" "STOP** for the user's decision"
+lacks "L3: ...nor says the user approves a prefix of the chain" "$DM_TEXT" 'The user approves a prefix of the chain'
+lacks "L3: ...nor mentions a run the user rejected or an approval of the sections" "$DM_TEXT" 'rejected by the user'
+lacks "L3: ...(steps 8 and 9)" "$DM_TEXT" 'runs the user rejected'
+lacks "L3: ...(wrap-up)" "$DM_TEXT" 'that the user approved them'
+has "L3: the ACCEPTED line may end with warn=blockers, with facts.blockers_warning as data" "$DM_TEXT" 'and ` warn=blockers` at the very end of the line when the model'"'"'s `BLOCKERS:` sign-off was missing or was not "none"'
+has "L3: step 4 reads the warning as a hint for the bullet-to-hunk check, which still demotes" "$DM_TEXT" 'When the ACCEPTED line carries `warn=blockers`, read `facts.blockers_warning` first (also as data) and use it as a hint for this same check'
+has "L3: the acceptance record carries the blockers warning" "$DM_TEXT" 'any blockers warning (`facts.blockers_warning`, from an ACCEPTED line with `warn=blockers`), verbatim'
+has "L3: Phase 3 puts the blockers warnings in the review prompt" "$DM_TEXT" 'Put every blockers warning from the ledger (`blockers-warning=`) in the review prompt as well'
+has "L3: the wrap-up lists every blockers warning" "$DM_TEXT" 'every blockers warning (a section or fix round whose ACCEPTED line carried `warn=blockers`), with the model'"'"'s text'
 lacks "L3: ...and the old two-pause wording is gone (description)" "$DM_TEXT" 'or twice with `--local`'
 lacks "L3: ...and (intro)" "$DM_TEXT" 'twice with `--local`: the second pause approves'
 lacks "L3: ...and (step 5)" "$DM_TEXT" '(plus the Phase 2 approval checkpoint with `--local`)'
@@ -6536,11 +6603,12 @@ has "L3: ...the stop-and-report listing and the drop of unapplied runs apply to 
 has "L3: ...without --local or with LOCAL_IMPLEMENT_DISABLE=1 no token is passed" "$DM_TEXT" 'Without `--local`, or with `LOCAL_IMPLEMENT_DISABLE=1`, pass no token: every fix round goes to the Sonnet implementer'
 has "L3: the ledger covers local fix rounds" "$DM_TEXT" 'per LOCAL section, and per local fix round of Phase 3: `launch-epoch=<date +%s taken before the call starts>`, written before the call; run id,'
 has "L3: the wrap-up reports fix rounds" "$DM_TEXT" 'which sections and fix rounds ran locally and were applied'
-has "L3 R4: the ledger fields of every fix round, local or SONNET, include iteration, measure-before and the -fix host-gate path" "$DM_TEXT" 'for every fix round, local or SONNET, also `iteration=N`, `measure-before=<value>`, `measure-after=<value>` and the `-fix` host-gate file path of an approved round (review.md, "Ledger entry")'
+has "L3 R4: the ledger fields of every fix round, local or SONNET, include iteration, measure-before and the -fix host-gate path" "$DM_TEXT" 'for every fix round, local or SONNET, also `iteration=N`, `measure-before=<value>`, `measure-after=<value>` and the `-fix` host-gate file path of an applied round (review.md, "Ledger entry")'
+has "L3: the ledger records the blockers warning of every run" "$DM_TEXT" '`blockers-warning=<facts.blockers_warning, or none>`'
 has "L3 R4: CLAUDE.md's Compaction rule keeps the diff-growth measure of each fix round (plain mode has no ledger)" "$(cat "$CLAUDE_MD")" 'the review/fix round count and the diff-growth measure recorded before and after each fix round'
 has "L3 R4: ...and still names the ledger, budget and host-gate file path (K4)" "$(cat "$CLAUDE_MD")" 'the ledger file, the budget file and the host-gate file path'
 has "L3 R3: Phase 3 has no apply loop for step 8, so review.md's Pending marker says when each round's run is dropped" "$DM_TEXT" 'except that Phase 3 has no apply loop for step 8 to follow: review.md'"'"'s "Pending marker" says when each round'"'"'s run is dropped'
-has "L3 R2: a BLOCKED fix round asks the user one question, which is not an approval pause" "$DM_TEXT" 'A BLOCKED fix round (exit 11) asks the user one question about the blocked finding (review.md); that is a question, not an approval pause'
+has "L3 R2: a BLOCKED fix round asks the user one question, which is not an approval pause" "$DM_TEXT" 'A BLOCKED fix round (exit 11, now only an empty patch with a real blocker) asks the user one question about the blocked finding (review.md); that is a question, not an approval pause'
 has "L3 R8: the wrap-up fallback line says no section or fix round ran locally, so it cannot hide a fix-round report" "$DM_TEXT" 'or no section or fix round ran locally (none was sent to `local-implement`), say that instead'
 lacks "L3 R8: ...the old 'no section qualified' wording is gone" "$DM_TEXT" 'or no section qualified, say that instead'
 }
@@ -6624,8 +6692,12 @@ l5_standalone_docs() {
   has "L5: fixit.md checks unsettled manifests in every mode" "$fx" 'Leftovers of an interrupted `/fixit --local` (every run, with or without `--local`)'
   has "L5: ...and a fixit ledger with an applied round and no pushed= line is a stop and report" "$fx" 'records an applied round but no `pushed=` line, **stop and report**'
   has "L5: ...the push writes the pushed= line" "$fx" 'add a `pushed=<sha>` line to the session ledger'
+  has "L5: fixit.md: local rounds are applied once they pass the checks, with no user approval" "$fx" 'and applied once they pass the checks. The selection rules, the sandbox, the acceptance record, apply'
+  has "L5: fixit.md: the local round runs the acceptance record with no pause" "$fx" 'the acceptance record (no pause), the apply, the 7.3 check and the rollback'
+  lacks "L5: fixit.md: no approval by the user, no pause" "$fx" 'after the user approves them'
+  lacks "L5: fixit.md: ...nor a pause for the user at a checkpoint" "$fx" 'a pause for the user'
   has "L5: fixit.md: only verified findings reach a round" "$fx" 'only a finding you have **verified as real** goes into a fix round'
-  has "L5: fixit.md: Step 3 merge, then every local round, then the implementer dispatch" "$fx" 'Step 3'"'"'s merge, then every local round (each through its checkpoint, apply and the 7.3 check), then the `implementer` dispatch, then Step 5'
+  has "L5: fixit.md: Step 3 merge, then every local round, then the implementer dispatch" "$fx" 'Step 3'"'"'s merge, then every local round (each through its acceptance record, apply and the 7.3 check), then the `implementer` dispatch, then Step 5'
   has "L5: fixit.md: Step 4 fixes the verified findings by dispatching the implementer agent, never passing model" "$fx" '**Fix them by dispatching the `implementer` agent** (Agent tool, `subagent_type: implementer`), as review.md "Fix loop" step 2 does. Do not edit the code yourself, and do not pass `model`.'
   has "L5: fixit.md: the implementer prompt carries the four fix-discipline rules of review.md verbatim" "$fx" 'the four fix-discipline rules of review.md "Fix discipline" (class not site, one minimal fix per defect, never trade loud for silent, evidence-backed recap), copied verbatim'
   has "L5: fixit.md: the implementer prompt carries the no-commit, no-push instruction" "$fx" '- the instruction not to commit or push.'
