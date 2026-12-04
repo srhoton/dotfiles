@@ -3,7 +3,8 @@
 # local-implement - run the local model as an implementer inside a Docker sandbox.
 #
 # Design: plans/deliver-local-option.md (rev 4.3). Any process that executes bytes the local model wrote runs
-# in a container with no credentials and no network, until the user has approved those bytes. This file is the
+# in a container with no credentials and no network, until the orchestrator has accepted those bytes (its patch read
+# and sandbox probe, then `apply`). This file is the
 # sandbox, proxies, lock, preflight, reclaim and probes (L1a), `run` steps 3-12, `gate` and `--probe p1` (L1b), and
 # `apply`, `finish` and `rollback` (L1c).
 #
@@ -37,7 +38,7 @@
 #              sections a probe's revert to HEAD therefore removes only Lk's change. A red gate is judged against the
 #              baseline gate of the real tree as `run` does. --probe <cmd> runs a command (a mutation-probe, which
 #              reverts a file to HEAD) in the gate container after repo-gate.
-#   apply      After the user's approval, applies an ACCEPTED run's patch.diff to the repo (no --index). Refuses (exit 1)
+#   apply      After the orchestrator accepts the patch (its patch read and sandbox probe), applies an ACCEPTED run's patch.diff to the repo (no --index). Refuses (exit 1)
 #              unless report.json says ACCEPTED, the pending marker exists, the patch's sha256 and the repo root and
 #              branch are the ones recorded at hand-back, and the run has no manifest yet. (An `aborted` manifest, an
 #              earlier apply that was refused before it changed the tree, does not refuse: the run may be applied again,
@@ -46,7 +47,7 @@
 #              the hashes of the whole tracked and untracked non-ignored tree) BEFORE it touches the tree; then
 #              `git apply --check` (a failure is FALLBACK apply, tree untouched, manifest aborted), a last check that no
 #              file of the patch moved since the manifest recorded it (else aborted, FALLBACK apply), `git apply`, the
-#              post-apply hashes, and the host's repo-gate (the one place approved model bytes run on the host, I1).
+#              post-apply hashes, and the host's repo-gate (the one place accepted model bytes run on the host, I1).
 #              The manifest also holds the EXPECTED state of every file after the patch (worked out in a scratch tree
 #              before `git apply`; the scratch tree is a git repo with the repo's core.autocrlf/core.eol/core.safecrlf,
 #              core.whitespace/apply.whitespace/apply.ignorewhitespace and its .gitattributes, so a CRLF checkout and
@@ -98,7 +99,7 @@
 #   drop       `--repo <root> --run <id>`: (a) for a `red` or `rollback-incomplete` manifest the user will settle by hand. Prints
 #              every difference to the pre-apply tree, marks the manifest `dropped` (not protected any more: reclaim may take
 #              the base volume), removes the pending marker and the base volume. (b) For an ACCEPTED run that was never
-#              applied (no apply.json: rejected at a checkpoint, demoted, superseded): the repo root recorded at hand-back
+#              applied (no apply.json: refused by the orchestrator's patch read or probe, demoted, superseded): the repo root recorded at hand-back
 #              must be --repo; removes the pending marker and the base volume and writes a `dropped` record in the run
 #              directory, which `apply` refuses afterwards. (c) For an `aborted` manifest (an apply that was refused, the tree
 #              untouched; the pending marker and the base volume stay): the repo root recorded in the manifest must be --repo
@@ -113,7 +114,7 @@
 #              run twice. A complete rollback removes the pending marker and the li-<run>-base volume. A manifest state it
 #              does not know is refused.
 #   reclaim    No argument: clear a stale lock and its run, remove orphaned containers and volumes of dead
-#              runs, and sweep run base/cache volumes older than 24 h that no pending checkpoint names.
+#              runs, and sweep run base/cache volumes older than 24 h that no pending marker names.
 #              With a run id: remove that run's containers, volumes, host temp dir and lock (refuses a live run).
 #              With --cache <repo root>: remove that repo's shared li-cache-* volume (refuses while any run is live).
 #   --build    Build local-implement:<digest> from ~/.claude/sandbox/local-implement/ plus fresh copies of
@@ -125,7 +126,9 @@
 #              p3 `claude -p` and --resume through li-mproxy, with the real key in no file and no env;
 #              p3b context probe (opt-in, about 30 min of model time). Default: p0 p3.
 #
-# Exit codes: 0 accepted/ok, 10 FALLBACK <reason>, 11 BLOCKED, 12 HARD STOP <reason>, 1 wrapper error (the
+# Exit codes: 0 accepted/ok (a BLOCKERS sign-off that is missing or is not "none" is a warning on the ACCEPTED line:
+# warn=blockers), 10 FALLBACK <reason>, 11 BLOCKED (an empty patch with a real BLOCKERS line only), 12 HARD STOP <reason>,
+# 1 wrapper error (the
 # caller treats it as FALLBACK). The local model key is only ever read from its file by this script's own curl
 # header file (mode 0600, removed at once), by `docker cp` into the li-mproxy-key volume, and by the probes' host-side
 # scan pattern file (mode 0600, removed at once, read by a python scanner that drains every stream it is given);
@@ -960,7 +963,7 @@ li_remove_run_objects() { # run keep_base
 
 # li_reclaim_run <run> <lock id>: a dead run's containers and volumes, then the lock by the ID the caller read (H1).
 # <run> may be empty (a lock whose run label was malformed): then only the lock goes. A run that a pending
-# checkpoint still names keeps its base volume (L3); the explicit `reclaim <run>` is the user dropping it.
+# marker still names keeps its base volume (L3); the explicit `reclaim <run>` is the user dropping it.
 li_reclaim_run() {
   local run=${1:-} lid=${2:-} keep=0
   if [ -n "$run" ] && { [ -e "$RUNS_DIR/$run/pending" ] || li_manifest_unsettled "$run"; }; then keep=1; fi
@@ -3135,7 +3138,7 @@ for i, ln in enumerate(lines):
         blockers = v.strip(" *_`\"'.") and v.strip() or ""
 print(json.dumps({"result": res, "text": text[:8000], "session": sid, "blockers": blockers,
                   "has_blockers": blockers is not None,
-                  "blockers_none": blockers is not None and re.fullmatch(r"none[.!]?", blockers.strip(" *_`\"'").lower()) is not None}))
+                  "blockers_none": blockers is not None and re.match(r"none(?:\s*(?:[.!;]|—|--?(?:\s|$))|\s*$)", blockers.strip(" *_`\"'").lower()) is not None}))
 PY
 
 # PY_CFGREFS <root>: files the test-runner configuration and package.json scripts name (H3), resolved from BASELINE's own
@@ -3209,7 +3212,7 @@ PY
 # the payload (a gate's text, a hash list); stderr carries "LI-STEP", "LI-FAIL <reason> <detail>", "LI-WARN",
 # "LI-BASELINE <sha>", "LI-DRIFT <path>" and "LI-GATE-RC <n>" lines. A script that decided a FALLBACK exits 20.
 
-# Stage A: fetch only. Network via li-pproxy, real tokens in the environment (I1: everything here is approved code).
+# Stage A: fetch only. Network via li-pproxy, real tokens in the environment (I1: everything here is the script's own code, no model bytes).
 read -r -d '' SH_INSTALL <<'SH' || true
 #li-stage: install
 set -u
@@ -4239,7 +4242,7 @@ li_stage_A() {
 
 # ---- step 5: stage A', the baseline ----------------------------------------------------------------------------------------
 # li_baseline_gate: the baseline gate, in a container of its own (F1). The container that applies the patches and writes /base
-# never runs patch code. The baseline gate runs bytes of the --base-patch files (earlier, unapproved sections), so it gets a
+# never runs patch code. The baseline gate runs bytes of the --base-patch files (earlier LOCAL sections not yet applied), so it gets a
 # second container with /work read-only (it gates a copy in /scratch) and no /base at all. Otherwise a uid-1000 process could
 # rewrite /base after the snapshot, and stage D's configuration lookup, its ignore and attribute checks and stage G's
 # workspace would all trust it. Writes $LI_RUN_OUT/baseline-gate.txt (capped inside the container, F4).
@@ -4695,6 +4698,16 @@ d = json.loads(sys.argv[1])
 print("\n".join(p for f in d.get("files", []) for p in (f.get("path"), f.get("old")) if p))' "$1"
 }
 
+# li_blockers_warn <text>: record a BLOCKERS sign-off warning (the fact, as a JSON string, and LI_BLOCKERS_WARN for the ACCEPTED
+# line). Text, not a gate: see li_accept.
+LI_BLOCKERS_WARN=""
+li_blockers_warn() {
+  local j
+  j=$(python3 -I -c 'import json,sys;print(json.dumps(sys.argv[1]))' "$1") || die "cannot record the BLOCKERS warning"
+  li_fact blockers_warning "$j"
+  LI_BLOCKERS_WARN=1
+}
+
 li_accept() {
   local patch="$LI_RUN_OUT/patch.diff" gate="$LI_RUN_OUT/gate.txt" basegate="$LI_RUN_OUT/baseline-gate.txt"
   local ns="$LI_RUN_TMP/numstat.z" emp="$LI_RUN_TMP/empty" scopef="$LI_RUN_TMP/scope.txt" refs="$LI_RUN_TMP/cfgrefs.txt"
@@ -4739,8 +4752,13 @@ li_accept() {
     fallback tripwire "$nh hit(s); only the user may override: $(python3 -I -c 'import json,sys;h=json.loads(sys.argv[1])["hits"][0];print("%s: %s (%s)" % (h["path"], h["rule"], h["line"]))' "$tw")"
   fi
   [ "$(li_jget "$rep" result)" = success ] || fallback report "the model's final report is missing"
-  [ "$(li_jget "$rep" has_blockers)" = True ] || fallback report "the final report has no BLOCKERS line"
-  [ "$bnone" = True ] || blocked "$(li_jget "$rep" blockers)"
+  # The BLOCKERS sign-off is a warning, not a gate: the patch already passed shape, judge and tripwire, so a missing line or
+  # a non-none value is recorded (facts.blockers_warning, ACCEPTED ... warn=blockers) and the orchestrator reads it as a hint.
+  if [ "$(li_jget "$rep" has_blockers)" != True ]; then
+    li_blockers_warn missing
+  elif [ "$bnone" != True ]; then
+    li_blockers_warn "$(li_jget "$rep" blockers)"
+  fi
   li_stage_end
 }
 
@@ -4757,7 +4775,7 @@ with open(dst, "w", encoding="utf-8") as fh:
     fh.write("\n")' "$LI_RUN" "$LI_REPO_ROOT" "$LI_BASELINE" "$sum" "$LI_RUN_OUT/pending" "$LI_SEED_BRANCH" "$LI_SEED_HEAD" || die "cannot write the pending marker"
   LI_KEEP_BASE=1
   LI_OUTCOME="ACCEPTED"
-  printf 'ACCEPTED run=%s patch=%s gate=%s report=%s base=li-%s-base%s\n' "$LI_RUN" "$LI_RUN_OUT/patch.diff" "$LI_RUN_OUT/gate.txt" "$LI_RUN_OUT/report.json" "$LI_RUN" "${LI_DEFERRED:+ deferred-gates=$LI_DEFERRED}"
+  printf 'ACCEPTED run=%s patch=%s gate=%s report=%s base=li-%s-base%s%s\n' "$LI_RUN" "$LI_RUN_OUT/patch.diff" "$LI_RUN_OUT/gate.txt" "$LI_RUN_OUT/report.json" "$LI_RUN" "${LI_DEFERRED:+ deferred-gates=$LI_DEFERRED}" "${LI_BLOCKERS_WARN:+ warn=blockers}"
 }
 
 # li_run_stages: steps 3-12 of `run`.
@@ -5716,8 +5734,8 @@ li_apply_gate() {
   local run=$1 m=$2 rd="$RUNS_DIR/$1" rc=0 base="$RUNS_DIR/$1/apply-baseline-gate.txt" why
   LI_APPLY_EXCUSED=""; LI_APPLY_FOREIGN=""
   LI_APPLY_DEFERRED=$(li_apply_deferred "$rd")
-  # I1: this is the ONE place bytes the local model wrote run on the host, and only because the user approved them (`apply`
-  # runs after approval, and `git apply --check` has passed). Everything before it ran in a container with no credentials.
+  # I1: this is the ONE place bytes the local model wrote run on the host, and only because the orchestrator accepted them (`apply`
+  # runs after its patch read and sandbox probe, and `git apply --check` has passed). Everything before it ran in a container with no credentials.
   li_host_gate "$LI_REPO_ROOT" "$rd/apply-gate.txt" apply || rc=$?
   chmod 600 "$rd/apply-gate.txt" 2>/dev/null || true
   if [ "$rc" -eq 0 ]; then
@@ -5779,8 +5797,8 @@ li_apply_settle() {
   li_drop_base "$run"
 }
 
-# li_rolled_back_cleanup <run>: a complete rollback spends the section (C6): the pending marker no longer reads as "awaiting
-# approval" and the base volume has no use.
+# li_rolled_back_cleanup <run>: a complete rollback spends the section (C6): the pending marker no longer reads as a run
+# still to be applied and the base volume has no use.
 li_rolled_back_cleanup() {
   rm -f "$RUNS_DIR/$1/pending"
   li_drop_base "$1"
@@ -5911,7 +5929,7 @@ print(json.dumps({"run": sys.argv[1], "repo": sys.argv[2], "branch": sys.argv[3]
   # It fires only under the test harness (LI_UNDER_TEST is set there and nowhere else): a stray LI_APPLY_CRASH_AFTER in an
   # operator's environment does nothing (C13).
   if [ "${LI_APPLY_CRASH_AFTER:-}" = apply ] && [ -n "${LI_UNDER_TEST:-}" ]; then kill -KILL $$; fi
-  # (F4) the host gate runs the approved bytes and writes into the tree: not without the lock
+  # (F4) the host gate runs the accepted bytes and writes into the tree: not without the lock
   li_apply_holder_check "running the host gate on the patched tree"
   li_apply_gate "$run" "$m"
   printf 'APPLIED run=%s settled files=%s gate=%s manifest=%s%s%s%s\n' "$run" "$(li_jget "$(li_apply_py status "$m")" files)" "$rd/apply-gate.txt" "$m" "${LI_APPLY_EXCUSED:+ excused-gates=$LI_APPLY_EXCUSED}" "${LI_APPLY_DEFERRED:+ deferred-gates=$LI_APPLY_DEFERRED}" "${LI_APPLY_FOREIGN:+ foreign-files=$LI_APPLY_FOREIGN}"
@@ -5973,7 +5991,7 @@ cmd_finish() {
 # touched. (F1) An `aborted` manifest (the apply was refused before it changed the tree, and its marker and base volume stayed)
 # is dropped the same way, with no differences to list, and no branch comparison: the repo root recorded in it must be --repo.
 #
-# (G2) An ACCEPTED run that was never applied (rejected at the checkpoint, demoted, superseded by a re-plan) has no manifest and
+# (G2) An ACCEPTED run that was never applied (demoted, superseded by a re-plan) has no manifest and
 # keeps its pending marker and its base volume for good: drop on it records `dropped` in the run directory (no manifest to
 # hold it), which `apply` refuses, then removes the marker and the volume. The record comes first, so a drop interrupted
 # after it is finished by the next one (as E3); the repo root of the hand-back must be --repo.

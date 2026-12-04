@@ -73,13 +73,15 @@
 #   --clean         remove fix worktrees whose PR is no longer open (only when
 #                   clean and with nothing unpushed) and drop their state
 #   --local         launch `/fixit <N> --local`: eligible fix rounds are written by
-#                   the local model through local-implement and applied only after
-#                   you approve them, so each session STOPS for your approval in
-#                   its own window (tmux), tab (Rex) or this terminal, and waits
-#                   there. Defaults -m to 1 so that few windows wait on you at
-#                   once. Such a launch is recorded in the state file with
-#                   local: true and counts as in flight for 6 hours instead of 2,
-#                   since a session waiting at a checkpoint is not stuck.
+#                   the local model through local-implement and applied
+#                   automatically once they pass the orchestrator's patch read and
+#                   sandbox probe, so a session does not pause for approval. It
+#                   runs in its own window (tmux), tab (Rex) or this terminal.
+#                   Defaults -m to 1 because local-implement holds one run at a
+#                   time (a second concurrent run falls back as busy). Such a
+#                   launch is recorded in the state file with local: true and
+#                   counts as in flight for 6 hours instead of 2, since the local
+#                   rounds are slow and a BLOCKED round asks you a question.
 #                   LOCAL_IMPLEMENT_DISABLE, when set here, is passed to the tmux
 #                   and Rex sessions explicitly (they do not inherit this shell's
 #                   environment); /fixit then runs every round the ordinary way.
@@ -119,8 +121,8 @@ while [ $# -gt 0 ]; do
   shift
 done
 case "$MAX" in ''|*[!0-9]*) echo "pr-fix-queue: -m needs a number" >&2; exit 1 ;; esac
-# Every --local session pauses for the user's approval of the model's patch, so
-# fewer of them run at once unless -m says otherwise.
+# local-implement holds one run at a time (a second concurrent run falls back as
+# busy), so fewer --local sessions run at once unless -m says otherwise.
 if [ "$LOCAL" = 1 ] && [ "$MAX_SET" = 0 ]; then MAX=1; fi
 # The prompt each launched session gets, and the env a tmux or Rex session needs
 # (it starts from that multiplexer's environment, not this shell's).
@@ -172,7 +174,7 @@ try:
     rec = json.load(open(path)).get(key) or {}
 except (OSError, ValueError):
     rec = {}
-# a --local launch waits for the user's approval, so it stays in flight longer
+# a --local launch runs slow local rounds and may ask the user about a BLOCKED round, so it stays in flight longer
 if isinstance(rec, dict) and rec.get("local") is True:
     hours = max(hours, local_hours)
 fp = rec.get("fingerprint", "")
@@ -543,9 +545,10 @@ if [ "$LOCAL" = 1 ]; then
     *) where="in this terminal, one after another" ;;
   esac
   {
-    echo "note: --local: each session writes eligible fix rounds with the local model and then"
-    echo "      STOPS for your approval of the patch $where. It waits there until you answer;"
-    echo "      nothing is applied or pushed before then. Up to $MAX session(s) this run."
+    echo "note: --local: each session writes eligible fix rounds with the local model $where"
+    echo "      and applies them once they pass the orchestrator's patch read and sandbox probe."
+    echo "      There is no approval pause; a BLOCKED round still asks you one question."
+    echo "      Up to $MAX session(s) this run."
     echo
   } >&2
 fi
