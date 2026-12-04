@@ -1,3 +1,8 @@
 Session prompt: make the local implementer's BLOCKERS sign-off syntax a warn, not a fail (judge on: result returned, gates pass, review loop passes); and stop requiring user approval of the local implementer's result - if it passes standard verification and gates, accept it like Sonnet.
 Plan: ~/.claude/plans/i-want-to-work-temporal-riddle.md
 Gates: tests/local-implement.sh 4029 pass / 0 fail; all other bin/tests/*.sh exit 0; bash -n and shellcheck clean. Review: 2 fanout rounds, round 2 clean (0 actionable).
+
+Session prompts (verbatim):
+1. "I want to work through a change to our local model harness. 1) in session 56ae2d61-6982-4198-bb87-c80e4d70b07f, we saw a condition where even though the local implementers implementation was correct, it was rejected because the syntax it responded with started with BLOCKED. What I'm more concerned with is a) did it return a result for the requested work, b) does the result pass the expected gates upon return, and c) does it pass the review loop at the end of the deliver session. Could we make the syntax condition a warn, not a fail? 2) I think based on the results we've seen, I don't need to approve the implementers' result. If deliver gets it back, and it passes the standard verification and gates, accept it and move forward, just like you would with sonnet."
+2. /review
+3. /trueup
