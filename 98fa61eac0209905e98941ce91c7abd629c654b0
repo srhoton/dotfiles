@@ -1,0 +1,6 @@
+Session prompts (verbatim):
+1. "Ok now, can you review my session history, and suggest processes or prompts that could be converted to a script?"
+2. "Plan out building repo-peek, and the two commands"
+3. Plan approved (ExitPlanMode).
+
+Plan: ~/.claude/plans/i-want-to-work-temporal-riddle.md. Source patterns: the orchestration-sch session's five gap/adversarial/revise cycles and ~8 doc-status sweep prompts (svo, psp-prospects-svc, fga).
