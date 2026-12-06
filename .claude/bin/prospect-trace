@@ -1,0 +1,1375 @@
+#!/usr/bin/env -S uv run --quiet --script
+# /// script
+# requires-python = ">=3.12"
+# dependencies = ["boto3"]
+# ///
+"""Trace one Grow (Prospects) signup from the legacy data lake to the Next accounts.
+
+Usage: prospect-trace (--entity-id N | --name "Shop Title") [--location-id L]
+                      [--integration-id 32] [--since 24h|ISO]
+                      [--envs dev,qa,stage,prod,demo] [--watch [SECONDS]] [--json] [-v]
+
+Stages: 1 data lake (entity, locations, integration trigger), 2 lake poller
+(psp-prospect-signup routing, psp-signups ledger, poller log), 3 int-create-account-fun
+(per routed env), 4 migration, 5 account, 6 psp services, 7 int account index.
+
+Profiles are a fixed map (dev Admin, qa/stage/prod/demo ReadOnly, datalake Admin) and
+are verified with `aws-target <env> --check` first; an expired SSO session marks that
+env SKIP and prints the `aws sso login` command. Personal data (email, phone,
+first/last name) is never printed or put in --json.
+
+Exit: 0 every routed env DONE, 1 any FAILED, 2 an AWS auth problem blocked a required
+check, 3 usage, 4 still waiting or incomplete.
+
+--watch SECONDS (default 60, min 30) re-runs and prints only the lines that changed,
+each prefixed with its time. It stops once every routed env has been DONE or FAILED
+and no check has been WAITING for 10 minutes, or on Ctrl-C. Athena queries run on
+every 3rd cycle at most; locations are read once.
+
+Read-only: sts GetCallerIdentity; dynamodb GetItem/Query/Scan(psp-signups, the psp act
+projection)/DescribeTable; logs StartQuery/GetQueryResults; states GetExecutionHistory;
+events DescribeRule; cloudwatch GetMetricStatistics; sqs GetQueueAttributes; lambda
+GetFunctionConfiguration/GetAlias/GetFunctionEventInvokeConfig. Athena goes through
+athena-q and migration status through mig-entity-status (both subprocesses).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+import boto3
+from boto3.dynamodb.types import TypeDeserializer
+from botocore.config import Config
+from botocore.exceptions import (
+    ClientError,
+    NoCredentialsError,
+    ProfileNotFound,
+    SSOError,
+    SSOTokenLoadError,
+    TokenRetrievalError,
+    UnauthorizedSSOTokenError,
+)
+
+PROG = "prospect-trace"
+REGION = "us-west-2"
+BIN = os.path.dirname(os.path.realpath(__file__))
+
+ENV_ORDER = ["dev", "qa", "stage", "prod", "demo"]
+# Mirrors aws-target and the CLAUDE.md profile table. Never taken from the user.
+PROFILES = {
+    "dev": ("fb-dev-non-prod/Admin", "147997133155"),
+    "qa": ("fb-qa-non-prod/ReadOnly", "343218192518"),
+    "stage": ("fb-stage-non-prod/ReadOnly", "528757793739"),
+    "prod": ("fb-live-us-prod/ReadOnly", "211125509520"),
+    "demo": ("fb-demo-us-prod/ReadOnly", "979667334065"),
+    "datalake": ("fb-datalake-prod/Admin", "230514136789"),
+}
+
+ATHENA_WORKGROUP = "isoform"
+ATHENA_DATABASE = "development_dms_data"
+POLLER_FUNCTION = "psp-prospect-signup"
+POLLER_LOG_GROUP = "/aws/lambda/psp-prospect-signup"
+LEDGER_TABLE = "psp-signups"
+CREATE_FUNCTION = "int-create-account-fun"
+CREATE_LOG_GROUP = "/aws/lambda/int-create-account-fun"
+ACCOUNT_TABLE = "act-account-svc"
+PSP_ACT_TABLE = "psp-prospects-svc-act-accounts"
+PSP_USR_TABLE = "psp-prospects-svc-usr-prospects"
+PSP_WORK_TABLE = "psp-prospects-svc"
+PSP_LOG_GROUP = "/aws/lambda/psp-main-fun"
+OUTBOX_BUS = "psp-external"
+OUTBOX_RULE = "Events-Archive-psp-external-archive"
+OUTBOX_DLQ = "psp-prospects-outbox-pipe-dlq"
+INDEX_TABLE = "int-create-account-fun-prospect-accounts"
+INDEX_RULE = "int-create-account-fun-from-act-account-events"
+INDEX_BUS = "act-external"
+MIG_OFFSET = 300_000_000
+MAX_ACT_SCAN_ITEMS = 20_000
+
+DEFAULT_DEMO_ENVS = ["dev", "qa", "stage", "demo"]
+DEFAULT_OTHER_ENVS = ["prod"]
+
+STAGES = [
+    ("lake", "1 DATA LAKE"),
+    ("poller", "2 LAKE POLLER (psp-prospect-signup, psp-signups ledger)"),
+    ("create", "3 int-create-account-fun"),
+    ("migration", "4 MIGRATION"),
+    ("account", "5 ACCOUNT (act-account-svc)"),
+    ("psp", "6 PSP SERVICES"),
+    ("index", "7 INT ACCOUNT INDEX"),
+]
+ENV_STAGES = ["create", "migration", "account", "psp", "index"]
+# Stages whose rows decide whether an env is DONE (the index is a WARN-only check).
+REQUIRED_STAGES = {"poller", "create", "migration", "account", "psp"}
+
+SETTLE_SECONDS = 600
+MIN_WATCH = 30
+ATHENA_EVERY = 3
+
+CRED_VARS = ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN", "AWS_PROFILE")
+AUTH_ERRORS = (
+    UnauthorizedSSOTokenError, SSOTokenLoadError, TokenRetrievalError, SSOError,
+    NoCredentialsError,
+)
+EXPIRED_TOKEN_CODES = {"ExpiredToken", "ExpiredTokenException", "UnrecognizedClientException"}
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}$")
+PII_KEY_RE = re.compile(r"email|phone|firstname|lastname", re.IGNORECASE)
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+PII_JSON_RE = re.compile(r'"([A-Za-z_]*(?:email|phone|firstname|lastname)[A-Za-z_]*)"\s*:\s*"[^"]*"',
+                         re.IGNORECASE)
+
+_deser = TypeDeserializer()
+
+
+class Fatal(Exception):
+    def __init__(self, message: str, code: int) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+# ---- personal data -------------------------------------------------------------
+
+def scrub(obj: Any) -> Any:
+    """Drop every mapping key that names email, phone, first or last name."""
+    if isinstance(obj, dict):
+        return {k: scrub(v) for k, v in obj.items() if not PII_KEY_RE.search(str(k))}
+    if isinstance(obj, (list, tuple, set)):
+        return [scrub(v) for v in obj]
+    return obj
+
+
+def redact_text(text: str) -> str:
+    """Remove email addresses and JSON PII fields from free text before it is printed."""
+    text = PII_JSON_RE.sub(lambda m: f'"{m.group(1)}":"<redacted>"', text)
+    return EMAIL_RE.sub("<redacted-email>", text)
+
+
+def trunc(text: str, n: int = 300) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= n else text[: n - 3] + "..."
+
+
+def clean(text: Any, n: int = 300) -> str:
+    return trunc(redact_text(str(text)), n)
+
+
+# ---- small helpers -------------------------------------------------------------
+
+def utcnow() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def parse_dms(s: str | None) -> datetime | None:
+    """Athena/DMS timestamps are UTC, 'YYYY-MM-DD HH:MM:SS[.ffffff]'."""
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s[:19], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def parse_iso(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    try:
+        d = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return d if d.tzinfo else d.replace(tzinfo=timezone.utc)
+
+
+def parse_insights_ts(s: str | None) -> datetime | None:
+    if not s:
+        return None
+    try:
+        return datetime.strptime(s[:23], "%Y-%m-%d %H:%M:%S.%f").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return parse_dms(s)
+
+
+def from_epoch(v: Any) -> datetime | None:
+    try:
+        return datetime.fromtimestamp(int(v), tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return None
+
+
+def fmt_when(d: datetime | None) -> str:
+    return d.astimezone(timezone.utc).strftime("%m-%d %H:%M:%SZ") if d else "-"
+
+
+def parse_since(text: str, now: datetime) -> datetime:
+    m = re.fullmatch(r"(\d+)([smhd])", text.strip())
+    if m:
+        unit = {"s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+        secs = int(m.group(1)) * unit
+        if secs <= 0:
+            raise ValueError("--since must be positive")
+        return now - timedelta(seconds=secs)
+    d = parse_iso(text.strip())
+    if d is None:
+        raise ValueError(f"--since '{text}' is neither 24h/90m/2d nor an ISO timestamp")
+    if d > now:
+        raise ValueError("--since is in the future")
+    return d
+
+
+def sql_quote(s: str) -> str:
+    return s.replace("'", "''")
+
+
+def plain(v: Any) -> Any:
+    if isinstance(v, Decimal):
+        return int(v) if v == v.to_integral_value() else float(v)
+    if isinstance(v, dict):
+        return {k: plain(x) for k, x in v.items()}
+    if isinstance(v, (list, set, tuple)):
+        return [plain(x) for x in v]
+    return v
+
+
+def unmarshal(item: dict[str, Any]) -> dict[str, Any]:
+    return {k: plain(_deser.deserialize(v)) for k, v in item.items()}
+
+
+def clean_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in CRED_VARS}
+
+
+def vlog(ctx: Any, msg: str) -> None:
+    if ctx is not None and ctx.args.verbose:
+        print(f"  [v] {msg}", file=sys.stderr, flush=True)
+
+
+# ---- report model --------------------------------------------------------------
+
+@dataclass
+class Row:
+    stage: str
+    label: str
+    status: str                       # OK WAIT FAIL SKIP N-A INFO WARN
+    when: datetime | None = None
+    evidence: str = ""
+    env: str | None = None
+    details: list[str] = field(default_factory=list)   # a leading "! " marks a problem
+    # (detail prefix, value): --watch compares such a detail by the value, not its text
+    volatile: tuple[str, str] | None = None
+    known: str | None = None          # explanation when a known signature matches
+
+    def view(self) -> dict[str, Any]:
+        return scrub({
+            "stage": self.stage, "label": self.label, "env": self.env, "status": self.status,
+            "time": self.when.strftime("%Y-%m-%dT%H:%M:%SZ") if self.when else None,
+            "evidence": self.evidence, "details": self.details, "known": self.known,
+        })
+
+
+@dataclass
+class Sig:
+    key: str
+    pattern: re.Pattern[str]
+    explanation: str
+
+
+SIGNATURES = [
+    Sig("real-seed", re.compile(r'"Reason":"real-seed"|already holds .* from a real migration', re.S),
+        "expected skip in dev for entity 1 and other real shops"),
+    Sig("mig-copy-iam",
+        re.compile(r"AccessDeniedException.*mig-copy-mg-fun.*dynamodb:GetItem.*mig-migration-common-iac", re.S),
+        "mig-copy-mg-fun role lacks inline policy mig-copy-mg-fun-migration-table-read in this env "
+        "(only hit when inbound data already exists, i.e. re-seeds); apply mig-copy-mg-fun Terraform"),
+]
+INDEX_RULE_SIGNATURE = (
+    "second locations for this prospect will fail (ProspectAccountNotReadyError no-account): "
+    "the index rule filters source 'act' but act-account-svc publishes 'com.fullbay.act'")
+NOT_ROUTED_NOTE = "expected: the entity routes elsewhere"
+
+
+def known_signature(text: str) -> str | None:
+    for sig in SIGNATURES:
+        if sig.pattern.search(text):
+            return sig.explanation
+    return None
+
+
+# ---- pure classifiers ----------------------------------------------------------
+
+def routing_for(entity_id: int, env_vars: dict[str, str]) -> tuple[list[str], str]:
+    """Entities in DEMO_ENTITY_IDS go to the demo envs; every other entity to prod only."""
+    demo_ids = {int(x) for x in re.findall(r"\d+", env_vars.get("DEMO_ENTITY_IDS", ""))}
+    demo_envs = [e.strip() for e in env_vars.get("DEMO_ENTITY_ENVIRONMENTS", "").split(",") if e.strip()] \
+        or DEFAULT_DEMO_ENVS
+    other_envs = [e.strip() for e in env_vars.get("OTHER_ENTITY_ENVIRONMENTS", "").split(",") if e.strip()] \
+        or DEFAULT_OTHER_ENVS
+    if entity_id in demo_ids:
+        envs, why = demo_envs, "entity is in DEMO_ENTITY_IDS"
+    else:
+        envs, why = other_envs, "entity is not in DEMO_ENTITY_IDS"
+    return [e for e in ENV_ORDER if e in envs], why
+
+
+def classify_ledger(item: dict[str, Any] | None, routed: bool, failed: list[Any] | None) -> tuple[str, str]:
+    """(status, evidence) for one (location, env) psp-signups row."""
+    if failed:
+        return "FAIL", f"poller run-complete reported failed: {clean(json.dumps(failed))}"
+    if item is None:
+        if routed:
+            return "WAIT", "no ledger row yet"
+        return "N-A", f"not routed ({NOT_ROUTED_NOTE})"
+    status = str(item.get("status") or "")
+    reason = item.get("reason")
+    if status == "REQUESTED":
+        if not routed:
+            return "FAIL", "REQUESTED but routing says this env must not receive it (demo-list rule contradicted)"
+        if not item.get("eventId"):
+            return "FAIL", "REQUESTED row has no eventId"
+        return "OK", f"REQUESTED eventId={item['eventId']}"
+    if status == "NOT_ROUTED":
+        if routed:
+            return "FAIL", f"NOT_ROUTED but routing says this env must receive it ({reason or 'no reason'})"
+        return "N-A", f"NOT_ROUTED ({reason or NOT_ROUTED_NOTE}); {NOT_ROUTED_NOTE}"
+    if "FAIL" in status.upper() or "ERROR" in status.upper():
+        return "FAIL", f"status={status}" + (f" reason={reason}" if reason else "")
+    return "WAIT", f"status={status or '?'}" + (f" reason={reason}" if reason else "")
+
+
+def parse_poller_lines(messages: list[tuple[datetime | None, str]], loc: int, env: str) \
+        -> tuple[datetime | None, list[Any]]:
+    """First time [loc, env] was in a run-complete `published` array, and its `failed` entries."""
+    first: datetime | None = None
+    failed: list[Any] = []
+    for ts, msg in messages:
+        if "run-complete" not in msg:
+            continue
+        try:
+            body = json.loads(msg.split("run-complete", 1)[1].strip())
+        except (ValueError, IndexError):
+            continue
+        for entry in body.get("published") or []:
+            if isinstance(entry, list) and len(entry) >= 2 and entry[0] == loc and entry[1] == env:
+                if first is None or (ts and ts < first):
+                    first = ts
+        for entry in body.get("failed") or []:
+            if isinstance(entry, list) and len(entry) >= 2 and entry[0] == loc and entry[1] == env:
+                failed.append(entry)
+    return first, failed
+
+
+_ERR_JSON = re.compile(r'"errorType":"([^"]+)","errorMessage":"((?:[^"\\]|\\.)*)"')
+_NOT_READY = re.compile(r"not ready \(([^)]+)\)")
+_BUCKET_KEY = re.compile(r'"bucket":"([^"]+)","key":"([^"]+)"')
+
+
+def classify_create(lines: list[tuple[datetime | None, str]]) -> dict[str, Any]:
+    """First match wins: started, real-seed, not-ready (WAIT/FAIL by attempts), other error, none."""
+    text = [m for _, m in lines]
+    starts = sum(1 for m in text if m.startswith("START RequestId:"))
+
+    for ts, m in lines:
+        if "EntityMigrationStarted.v1 published" in m:
+            loc = next((_BUCKET_KEY.search(x) for x in text if "entity.json written" in x and _BUCKET_KEY.search(x)),
+                       None)
+            where = f"; entity.json s3://{loc.group(1)}/{loc.group(2)}" if loc else ""
+            return {"status": "OK", "when": ts, "evidence": f"seeded + migration started{where}",
+                    "attempts": starts}
+    for ts, m in lines:
+        if SIGNATURES[0].pattern.search(m):
+            return {"status": "N-A", "when": ts, "attempts": starts,
+                    "evidence": "skipped: entity already has a real migration seed (real-seed)"}
+    not_ready = [(ts, m) for ts, m in lines if "ProspectAccountNotReadyError" in m]
+    if not_ready:
+        ts, m = not_ready[-1]
+        reason = next((r.group(1) for _, x in not_ready if (r := _NOT_READY.search(x))), "unknown")
+        attempts = max(starts, 1)
+        if attempts >= 3:
+            return {"status": "FAIL", "when": ts, "attempts": attempts, "reason": reason, "gave_up": True,
+                    "evidence": f"ProspectAccountNotReadyError ({reason}), {attempts} attempts, given up"}
+        return {"status": "WAIT", "when": ts, "attempts": attempts, "reason": reason, "gave_up": False,
+                "evidence": f"ProspectAccountNotReadyError ({reason}), attempt {attempts}/3"}
+    for ts, m in lines:
+        if "\tERROR\t" in m or "Invoke Error" in m:
+            e = _ERR_JSON.search(m)
+            detail = f"{e.group(1)}: {e.group(2)}" if e else m.split("\t")[-1]
+            return {"status": "FAIL", "when": ts, "attempts": starts, "evidence": clean(detail)}
+    return {"status": "WAIT", "when": None, "attempts": starts, "evidence": "no log lines for the eventId yet"}
+
+
+def classify_migration(runs: list[dict[str, Any]], since: datetime | None, history: Any) -> dict[str, Any]:
+    """Latest run decides: COMPLETED OK, FAILED FAIL, otherwise WAIT. `history(run)` -> error text|None."""
+    runs = [r for r in runs
+            if since is None or (parse_iso(r.get("startTime")) or datetime.max.replace(tzinfo=timezone.utc)) >= since]
+    if not runs:
+        return {"status": "WAIT", "when": None, "evidence": "no migration run in the window", "earlier": []}
+    latest = runs[0]
+    status = latest.get("status") or ""
+    when = parse_iso(latest.get("endTime") or latest.get("startTime"))
+    failures = [r for r in runs if (r.get("status") or "") in ("FAILED", "UNDO_FAILED")]
+
+    def failure_text(run: dict[str, Any]) -> str:
+        got = history(run)
+        if not got and run.get("errorMessage"):
+            try:
+                em = json.loads(run["errorMessage"])
+                got = f"{em.get('errorType')}: {em.get('errorMessage')}"
+            except (ValueError, AttributeError):
+                got = str(run["errorMessage"])
+        return clean(got or run.get("message") or "no error detail", 300)
+
+    if status == "COMPLETED":
+        earlier = [{"when": parse_iso(r.get("startTime")), "error": failure_text(r)} for r in failures
+                   if (r.get("startTime") or "") < (latest.get("startTime") or "")]
+        note = f"; earlier run FAILED {fmt_when(earlier[0]['when'])}" if earlier else ""
+        return {"status": "OK", "when": when, "earlier": earlier,
+                "evidence": f"COMPLETED ({latest.get('message') or 'no message'}){note}"}
+    if status in ("FAILED", "UNDO_FAILED"):
+        return {"status": "FAIL", "when": when, "earlier": [],
+                "evidence": f"{status} at '{latest.get('message') or '?'}': {failure_text(latest)}"}
+    if status == "UNDO_COMPLETED":
+        return {"status": "FAIL", "when": when, "earlier": [],
+                "evidence": "latest run UNDO_COMPLETED: the migrated data was removed"}
+    return {"status": "WAIT", "when": when, "earlier": [],
+            "evidence": f"{status or 'run'} sfn={latest.get('sfnStatus') or '-'} ({latest.get('message') or '-'})"}
+
+
+def env_state(rows: list[Row]) -> str:
+    """FAILED | SKIPPED | WAITING | DONE for the required-stage rows of one env."""
+    req = [r for r in rows if r.stage in REQUIRED_STAGES]
+    if any(r.status == "FAIL" for r in req):
+        return "FAILED"
+    if any(r.status == "SKIP" for r in req):
+        return "SKIPPED"
+    if any(r.status == "WAIT" for r in req) or not req:
+        return "WAITING"
+    return "DONE"
+
+
+def exit_code(states: dict[str, str], lake_rows: list[Row]) -> int:
+    if any(s == "FAILED" for s in states.values()) or any(r.status == "FAIL" for r in lake_rows):
+        return 1
+    if any(s == "SKIPPED" for s in states.values()) or any(r.status == "SKIP" for r in lake_rows):
+        return 2
+    if any(s == "WAITING" for s in states.values()) or any(r.status == "WAIT" for r in lake_rows):
+        return 4
+    return 0
+
+
+def watch_lines(rows: list[Row], states: dict[str, str]) -> dict[str, tuple[str, str]]:
+    """key -> (compare value, display text) for --watch change detection."""
+    out: dict[str, tuple[str, str]] = {}
+    for r in rows:
+        key = f"{r.stage}|{r.env or ''}|{r.label}"
+        out[key] = (f"{r.status} {r.evidence}", f"{r.status:<4} {r.evidence}")
+        for i, d in enumerate(r.details):
+            value = r.volatile[1] if r.volatile and d.startswith(r.volatile[0]) else d
+            out[f"{key}|d{i}"] = (value, f"      {d}")
+    for env, st in states.items():
+        out[f"state|{env}"] = (st, f"env {env}: {st}")
+    return out
+
+
+# ---- subprocess tools ----------------------------------------------------------
+
+def run_tool(argv: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, capture_output=True, text=True, env=clean_env(), timeout=timeout,
+                          stdin=subprocess.DEVNULL, check=False)
+
+
+def aws_target_check(env: str) -> tuple[int, str]:
+    proc = run_tool([os.path.join(BIN, "aws-target"), env, "--check"], timeout=120)
+    return proc.returncode, proc.stderr.strip()
+
+
+def parse_athena_output(stdout: str) -> list[dict[str, Any]]:
+    """athena-q prints a status line, then (with --json) a JSON list of objects."""
+    body = stdout.split("\n", 1)[1] if "\n" in stdout else ""
+    rows = json.loads(body) if body.strip() else []
+    return rows if isinstance(rows, list) else []
+
+
+def athena(ctx: Any, sql: str) -> list[dict[str, Any]]:
+    profile = PROFILES["datalake"][0]
+    vlog(ctx, f"athena: {sql}")
+    proc = run_tool([os.path.join(BIN, "athena-q"), "--profile", profile, "--workgroup", ATHENA_WORKGROUP,
+                     "--database", ATHENA_DATABASE, "--json", "--timeout", "180", "-e", sql])
+    if proc.returncode == 4 or "sso login" in proc.stderr:
+        raise AuthProblem(f"SSO session for '{profile}' is missing or expired. run: aws sso login --profile {profile}")
+    if proc.returncode != 0:
+        raise RuntimeError(f"athena-q exit {proc.returncode}: {clean(proc.stderr, 200)}")
+    return parse_athena_output(proc.stdout)
+
+
+# ---- AWS access ----------------------------------------------------------------
+
+class AuthProblem(Exception):
+    pass
+
+
+def classify_aws_error(e: Exception, profile: str) -> tuple[str, str]:
+    """('auth'|'aws', message)."""
+    hint = f"SSO session for '{profile}' is missing or expired. run: aws sso login --profile {profile}"
+    if isinstance(e, AuthProblem):
+        return "auth", str(e)
+    if isinstance(e, AUTH_ERRORS):
+        return "auth", hint
+    if isinstance(e, ClientError):
+        code = e.response["Error"]["Code"]
+        if code in EXPIRED_TOKEN_CODES:
+            return "auth", hint
+        return "aws", f"AWS {code}: {clean(e.response['Error'].get('Message', ''), 160)}"
+    return "aws", clean(f"{type(e).__name__}: {e}", 200)
+
+
+def make_session(profile: str) -> boto3.Session:
+    try:
+        return boto3.Session(profile_name=profile, region_name=REGION)
+    except ProfileNotFound:
+        raise Fatal(f"AWS profile '{profile}' is not configured on this machine", 2) from None
+
+
+def client(session: boto3.Session, service: str) -> Any:
+    return session.client(service, config=Config(retries={"mode": "adaptive", "max_attempts": 6}))
+
+
+def insights(session: boto3.Session, group: str, query: str, start: datetime, end: datetime,
+             limit: int = 1000, timeout: float = 120) -> list[dict[str, str]]:
+    logs = client(session, "logs")
+    qid = logs.start_query(logGroupName=group, startTime=int(start.timestamp()),
+                           endTime=int(end.timestamp()) + 1, queryString=query, limit=limit)["queryId"]
+    deadline = time.monotonic() + timeout
+    while True:
+        r = logs.get_query_results(queryId=qid)
+        if r["status"] == "Complete":
+            return [{f["field"]: f["value"] for f in row if f["field"] != "@ptr"} for row in r["results"]]
+        if r["status"] in ("Failed", "Cancelled", "Timeout", "Unknown"):
+            raise RuntimeError(f"Logs Insights query on {group} ended {r['status']}")
+        if time.monotonic() > deadline:
+            raise TimeoutError(f"Logs Insights query on {group} still {r['status']} after {int(timeout)}s")
+        time.sleep(1.5)
+
+
+def ddb_query_all(ddb: Any, **params: Any) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    for page in ddb.get_paginator("query").paginate(**params):
+        items.extend(unmarshal(i) for i in page.get("Items", []))
+    return items
+
+
+# ---- context -------------------------------------------------------------------
+
+class Ctx:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.cycle = 0
+        self.entity_id: int | None = args.entity_id
+        self.title: str | None = None
+        self.sessions: dict[str, boto3.Session] = {}
+        self.env_check: dict[str, str] = {}      # env -> "ok" | hint text
+        self.poller_cfg: dict[str, str] | None = None
+        self.entity_rows: list[dict[str, Any]] | None = None
+        self.locations: list[dict[str, Any]] | None = None
+        self.triggers: dict[int, list[dict[str, Any]]] = {}
+        self.since_arg: datetime | None = None
+
+    def session(self, env: str) -> boto3.Session:
+        if env not in self.sessions:
+            self.sessions[env] = make_session(PROFILES[env][0])
+        return self.sessions[env]
+
+
+# ---- stage 1: data lake --------------------------------------------------------
+
+def resolve_name(ctx: Ctx, name: str) -> int:
+    q = sql_quote(name)
+    rows = athena(ctx, "SELECT entityid, min(dms_timestamp) AS first_seen, max(title) AS title "
+                       "FROM fullbay_entity "
+                       f"WHERE lower(title) = lower('{q}') OR lower(legalname) = lower('{q}') "
+                       "GROUP BY entityid ORDER BY entityid LIMIT 50")
+    ids = sorted({int(r["entityid"]) for r in rows})
+    if not ids:
+        raise Fatal(f"no entity titled '{name}' in the lake (fullbay_entity); try --entity-id", 3)
+    if len(ids) > 1:
+        listing = "\n".join(f"    --entity-id {r['entityid']}   {r.get('title')}  (first row {r.get('first_seen')})"
+                            for r in rows)
+        raise Fatal(f"'{name}' matches {len(ids)} entities; pick one:\n{listing}", 3)
+    return ids[0]
+
+
+def lake_stage(ctx: Ctx, now: datetime) -> list[Row]:
+    rows: list[Row] = []
+    refresh = ctx.cycle % ATHENA_EVERY == 0
+    n = ctx.entity_id
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_ent = pool.submit(
+            athena, ctx, "SELECT op, dms_timestamp, entityid, status, title, legalname FROM fullbay_entity "
+                         f"WHERE entityid = {int(n)} ORDER BY dms_timestamp") \
+            if ctx.entity_rows is None or refresh else None
+        # The locations scan reads ~350 MB: once per run, cached for --watch.
+        f_loc = pool.submit(
+            athena, ctx, "SELECT entitylocationid, entityid, title, created FROM fullbay_entitylocation_current "
+                         f"WHERE entityid = {int(n)}") if ctx.locations is None else None
+        if f_ent:
+            ctx.entity_rows = f_ent.result()
+        if f_loc:
+            ctx.locations = f_loc.result()
+    ents = ctx.entity_rows or []
+    if ents:
+        first = parse_dms(ents[0]["dms_timestamp"])
+        last = ents[-1]
+        ctx.title = last.get("title") or last.get("legalname")
+        rows.append(Row("lake", "entity", "OK", first,
+                        clean(f"{len(ents)} rows, first op={ents[0]['op']}; status={last.get('status')} "
+                              f"title=\"{ctx.title}\"")))
+    else:
+        rows.append(Row("lake", "entity", "WAIT", None, "no rows for this entityid in fullbay_entity yet"))
+
+    locs = scope_locations(ctx)
+    wanted = [i for i in locs if i not in ctx.triggers or (refresh and not trigger_ok(ctx.triggers[i]))]
+    if wanted:
+        trig = athena(
+            ctx, "SELECT op, dms_timestamp, integrationhistoryid, entitylocationid, entityemployeeid, "
+                 "integrationid, event FROM fullbay_integrationhistory "
+                 f"WHERE entitylocationid IN ({', '.join(str(i) for i in wanted)}) "
+                 f"AND integrationid = {int(ctx.args.integration_id)} ORDER BY dms_timestamp")
+        for i in wanted:
+            ctx.triggers[i] = [t for t in trig if int(t["entitylocationid"]) == i]
+    if not locs:
+        rows.append(Row("lake", "locations", "WAIT", None, "no locations in fullbay_entitylocation_current"))
+    known = {int(r["entitylocationid"]): r for r in ctx.locations}
+    signup = signup_locations(ctx)
+    for i in locs:
+        t = ctx.triggers.get(i, [])
+        on = [x for x in t if str(x.get("event")) == "1"]
+        meta = known.get(i)
+        where = f"{meta.get('title')}, created {meta.get('created')} (lake local)" if meta \
+            else "not in the entity's lake locations"
+        if on:
+            x = on[0]
+            rows.append(Row("lake", f"loc {i}", "OK", parse_dms(x["dms_timestamp"]),
+                            clean(f"{where}; trigger integrationhistoryid={x['integrationhistoryid']} event=1 "
+                                  f"integration={x['integrationid']} employee={x.get('entityemployeeid')}")))
+        elif i not in signup:
+            rows.append(Row("lake", f"loc {i}", "N-A", None,
+                            clean(f"{where}; no integration {ctx.args.integration_id} trigger (not a signup location)")))
+        elif t:
+            rows.append(Row("lake", f"loc {i}", "WAIT", parse_dms(t[-1]["dms_timestamp"]),
+                            clean(f"{where}; integration rows exist but none has event=1 (disabled)")))
+        else:
+            rows.append(Row("lake", f"loc {i}", "WAIT", None,
+                            clean(f"{where}; no integration {ctx.args.integration_id} trigger row yet")))
+    return rows
+
+
+def trigger_ok(rows: list[dict[str, Any]]) -> bool:
+    return any(str(r.get("event")) == "1" for r in rows)
+
+
+def scope_locations(ctx: Ctx) -> list[int]:
+    lake = [int(r["entitylocationid"]) for r in (ctx.locations or [])]
+    if ctx.args.location_id is not None:
+        return [ctx.args.location_id]
+    return sorted(set(lake))
+
+
+def signup_locations(ctx: Ctx) -> list[int]:
+    """Locations to trace: the given one, else those with an enabled trigger, else all (still waiting)."""
+    locs = scope_locations(ctx)
+    if ctx.args.location_id is not None:
+        return locs
+    enabled = [i for i in locs if trigger_ok(ctx.triggers.get(i, []))]
+    return enabled or locs
+
+
+# ---- stage 2: lake poller ------------------------------------------------------
+
+def scan_ledger(ddb: Any, entity_id: int) -> list[dict[str, Any]]:
+    proj = {"ProjectionExpression": "entityLocationId, targetEnv, #s, eventId, publishedAt, reason, "
+                                    "dmsTimestamp, legacyEntityId, onLocations, updatedAt",
+            "ExpressionAttributeNames": {"#s": "status"}}
+    items: list[dict[str, Any]] = []
+    for page in ddb.get_paginator("scan").paginate(
+            TableName=LEDGER_TABLE, FilterExpression="legacyEntityId = :e OR entityLocationId = :k",
+            ExpressionAttributeValues={":e": {"S": str(entity_id)}, ":k": {"S": f"#entity#{entity_id}"}}, **proj):
+        items.extend(unmarshal(i) for i in page.get("Items", []))
+    return items
+
+
+def poller_stage(ctx: Ctx, now: datetime, since: datetime, locs: list[int]) \
+        -> tuple[list[Row], list[str], dict, list[int]]:
+    """Returns (rows, routed envs, ledger rows by (loc, env), locations traced)."""
+    session = ctx.session("datalake")
+    if ctx.poller_cfg is None:
+        cfg = client(session, "lambda").get_function_configuration(FunctionName=POLLER_FUNCTION)
+        ctx.poller_cfg = (cfg.get("Environment") or {}).get("Variables") or {}
+    routed, why = routing_for(ctx.entity_id, ctx.poller_cfg)
+    ledger = scan_ledger(client(session, "dynamodb"), ctx.entity_id)
+
+    by_key: dict[tuple[int, str], dict[str, Any]] = {}
+    marks: list[dict[str, Any]] = []
+    for item in ledger:
+        lid = str(item.get("entityLocationId", ""))
+        if lid.startswith("#entity#"):
+            marks.append(item)
+        elif lid.startswith("#"):
+            continue
+        elif lid.isdigit():
+            by_key[(int(lid), item.get("targetEnv", ""))] = item
+
+    envs_shown = [e for e in ENV_ORDER if e in ctx.args.envs]
+    ledger_locs = sorted({k[0] for k in by_key})
+    all_locs = locs if ctx.args.location_id is not None else sorted(set(locs) | set(ledger_locs))
+
+    loc_re = "|".join(str(i) for i in all_locs) or "0"
+    q_notrouted = f'fields @timestamp, @message | filter @message like /entityLocationId=({loc_re}) / ' \
+                  "| sort @timestamp asc | limit 500"
+    q_runs = 'fields @timestamp, @message | filter @message like /run-complete/ ' \
+             f'and @message like /\\[({loc_re}), "/ | sort @timestamp asc | limit 1000'
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_runs = pool.submit(insights, session, POLLER_LOG_GROUP, q_runs, since, now)
+        f_nr = pool.submit(insights, session, POLLER_LOG_GROUP, q_notrouted, since, now)
+        runs, notrouted = f_runs.result(), f_nr.result()
+    run_msgs = [(parse_insights_ts(r.get("@timestamp")), r.get("@message", "")) for r in runs]
+    nr_msgs = [(parse_insights_ts(r.get("@timestamp")), r.get("@message", "")) for r in notrouted]
+
+    rows = [Row("poller", "routing", "INFO", None,
+                f"{why} -> {','.join(routed)} (others are N-A)"
+                + ("" if all(e in ctx.args.envs for e in routed) else f"; --envs limits to {','.join(envs_shown)}"),
+                details=[f"ledger #entity#{ctx.entity_id} [{m.get('targetEnv')}]: onLocations "
+                         f"{','.join(sorted(m.get('onLocations') or []))}" for m in marks])]
+    for loc in all_locs:
+        for env in envs_shown:
+            item = by_key.get((loc, env))
+            first, failed = parse_poller_lines(run_msgs, loc, env)
+            status, ev = classify_ledger(item, env in routed, failed)
+            when = parse_iso(item.get("publishedAt")) if item and status == "OK" else None
+            if status == "OK" and first:
+                ev += f"; poller run-complete published {fmt_when(first)}"
+            if status == "N-A" and any(f"entityLocationId={loc} targetEnv={env} " in m for _, m in nr_msgs):
+                ev += "; poller log: not-routed"
+            label = env if len(all_locs) == 1 else f"{env} loc {loc}"
+            rows.append(Row("poller", label, status, when, clean(ev, 400), env=env))
+    return rows, routed, by_key, all_locs
+
+
+# ---- stage 3: int-create-account-fun -------------------------------------------
+
+def event_invoke_note(session: boto3.Session) -> str:
+    lam = client(session, "lambda")
+    qualifier: str | None = "live"
+    try:
+        lam.get_alias(FunctionName=CREATE_FUNCTION, Name="live")
+    except ClientError as e:
+        if e.response["Error"]["Code"] != "ResourceNotFoundException":
+            raise
+        qualifier = None
+    try:
+        kw = {"Qualifier": qualifier} if qualifier else {}
+        cfg = lam.get_function_event_invoke_config(FunctionName=CREATE_FUNCTION, **kw)
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ResourceNotFoundException":
+            return "dropped: no on-failure destination"
+        raise
+    dest = ((cfg.get("DestinationConfig") or {}).get("OnFailure") or {}).get("Destination")
+    return f"on-failure destination: {dest}" if dest else "dropped: no on-failure destination"
+
+
+def create_rows(ctx: Ctx, env: str, session: boto3.Session, ledger: dict, locs: list[int],
+                now: datetime, since: datetime) -> list[Row]:
+    rows: list[Row] = []
+    for loc in locs:
+        item = ledger.get((loc, env))
+        label = env if len(locs) == 1 else f"{env} loc {loc}"
+        eid = (item or {}).get("eventId")
+        if not item or item.get("status") != "REQUESTED" or not eid:
+            rows.append(Row("create", label, "WAIT", None, "waiting for the poller to publish", env=env))
+            continue
+        if not UUID_RE.match(str(eid)):
+            rows.append(Row("create", label, "FAIL", None, f"ledger eventId is not a UUID: {clean(eid, 60)}", env=env))
+            continue
+        # The event is identified by id, so the lookup starts at its publish time, not at --since.
+        published = parse_iso(item.get("publishedAt")) or since
+        start = published - timedelta(minutes=5)
+        found = insights(session, CREATE_LOG_GROUP,
+                         f"fields @timestamp, @requestId | filter @message like /{eid}/ "
+                         "| sort @timestamp asc | limit 100", start, now)
+        rids = list(dict.fromkeys(r["@requestId"] for r in found if r.get("@requestId")))
+        if not rids:
+            old = " (published over 24h ago: the log lines may be past retention)" \
+                if published < now - timedelta(hours=24) else ""
+            rows.append(Row("create", label, "WAIT", None, f"no log lines for eventId {eid[:8]} yet{old}", env=env))
+            continue
+        quoted = ", ".join(f'"{r}"' for r in rids if UUID_RE.match(r))
+        lines = insights(session, CREATE_LOG_GROUP,
+                         f"fields @timestamp, @message | filter @requestId in [{quoted}] "
+                         "| sort @timestamp asc | limit 1000", start, now)
+        parsed = [(parse_insights_ts(r.get("@timestamp")), r.get("@message", "")) for r in lines]
+        res = classify_create(parsed)
+        ev = res["evidence"]
+        if res["status"] == "FAIL" and res.get("gave_up"):
+            ev += f"; {event_invoke_note(session)}"
+        rows.append(Row("create", label, res["status"], res["when"], clean(ev, 400), env=env,
+                        known=SIGNATURES[0].explanation if res["status"] == "N-A" else None))
+    return rows
+
+
+# ---- stage 4: migration --------------------------------------------------------
+
+def mig_status(ctx: Ctx, env: str, days: int) -> dict[str, Any] | None:
+    profile = PROFILES[env][0]
+    proc = run_tool([os.path.join(BIN, "mig-entity-status"), str(MIG_OFFSET + ctx.entity_id), "--profile", profile,
+                     "--json", "--days", str(days)])
+    if proc.returncode == 0:
+        return json.loads(proc.stdout)
+    if proc.returncode == 1 and "has no mapping" in proc.stderr:
+        return None
+    if proc.returncode == 2:
+        raise AuthProblem(f"SSO session for '{profile}' is missing or expired. run: aws sso login --profile {profile}")
+    raise RuntimeError(f"mig-entity-status exit {proc.returncode}: {clean(proc.stderr, 200)}")
+
+
+def history_lookup(session: boto3.Session) -> Any:
+    sfn = client(session, "stepfunctions")
+
+    def lookup(run: dict[str, Any]) -> str | None:
+        arn = run.get("executionArn")
+        if not arn:
+            return None
+        try:
+            events = sfn.get_execution_history(executionArn=arn, reverseOrder=True, maxResults=100)["events"]
+        except ClientError as e:
+            if e.response["Error"]["Code"] == "ExecutionDoesNotExist":
+                return None
+            raise
+        for want in (("TaskFailed", "LambdaFunctionFailed"), ("ExecutionFailed",)):
+            for ev in events:
+                if ev["type"] in want:
+                    det = next((v for k, v in ev.items() if k.endswith("EventDetails") and isinstance(v, dict)
+                                and "error" in v), None)
+                    if det:
+                        cause = str(det.get("cause", ""))
+                        try:  # Lambda causes are JSON; the human part is errorMessage
+                            cause = json.loads(cause).get("errorMessage") or cause
+                        except (ValueError, AttributeError):
+                            pass
+                        return f"{det.get('error')}: {trunc(cause, 300)}"
+        return None
+    return lookup
+
+
+def migration_row(ctx: Ctx, env: str, session: boto3.Session, since: datetime, now: datetime) \
+        -> tuple[Row, dict[str, Any] | None]:
+    days = min(3650, max(1, math.ceil((now - since).total_seconds() / 86400)))
+    data = mig_status(ctx, env, days)
+    if data is None:
+        return Row("migration", env, "WAIT", None, f"no mapping or runs for {MIG_OFFSET + ctx.entity_id} yet",
+                   env=env), None
+    res = classify_migration(data.get("migrationRuns") or [], since, history_lookup(session))
+    mapping = data.get("mapping") or {}
+    ev = res["evidence"]
+    if mapping.get("accountId"):
+        ev += f"; account {mapping['accountId']} tenant {mapping.get('tenantId')}"
+    row = Row("migration", env, res["status"], res["when"], clean(ev, 700), env=env,
+              known=known_signature(ev))
+    for early in res["earlier"]:
+        sig = known_signature(early["error"])
+        row.details.append(f"! earlier migration run FAILED {fmt_when(early['when'])}: {early['error']}"
+                           + (f" [known: {sig}]" if sig else ""))
+    return row, mapping
+
+
+# ---- stage 5: account ----------------------------------------------------------
+
+def account_row(ctx: Ctx, env: str, session: boto3.Session, account_id: str | None, mig_ok: bool) \
+        -> tuple[Row, datetime | None]:
+    if not account_id:
+        return Row("account", env, "WAIT", None, "no accountId mapped yet", env=env), None
+    ddb = client(session, "dynamodb")
+    r = ddb.get_item(TableName=ACCOUNT_TABLE, Key={"PK": {"S": account_id}},
+                     ProjectionExpression="#n, accountType, #s, createdAt, extendedAttributes",
+                     ExpressionAttributeNames={"#n": "name", "#s": "status"})
+    if "Item" not in r:
+        if mig_ok:
+            return Row("account", env, "FAIL", None, f"{account_id} missing in {ACCOUNT_TABLE} after migration OK",
+                       env=env), None
+        return Row("account", env, "WAIT", None, f"{account_id} not in {ACCOUNT_TABLE} yet", env=env), None
+    item = unmarshal(r["Item"])
+    created = from_epoch(item.get("createdAt"))
+    attrs = {a.get("name"): a.get("value") for a in item.get("extendedAttributes") or [] if isinstance(a, dict)}
+    legacy = attrs.get("legacyEntityId")
+    notes = []
+    status = "OK"
+    if item.get("accountType") != "PROSPECT":
+        status = "WARN"
+        notes.append(f"accountType={item.get('accountType')} (expected PROSPECT)")
+    if str(legacy) != str(ctx.entity_id):
+        status = "WARN"
+        notes.append(f"extendedAttributes legacyEntityId={legacy} (expected {ctx.entity_id})")
+    ev = (f"{account_id} name=\"{item.get('name')}\" accountType={item.get('accountType')} "
+          f"status={item.get('status')} legacyEntityId={legacy}" + ("; " + "; ".join(notes) if notes else ""))
+    return Row("account", env, status, created, clean(ev, 400), env=env), created
+
+
+# ---- stage 6: psp services -----------------------------------------------------
+
+def psp_row(ctx: Ctx, env: str, session: boto3.Session, account_id: str | None, created: datetime | None,
+            since: datetime, now: datetime) -> Row:
+    ddb = client(session, "dynamodb")
+    try:
+        table = ddb.describe_table(TableName=PSP_ACT_TABLE)["Table"]
+    except ClientError as e:
+        if e.response["Error"]["Code"] == "ResourceNotFoundException":
+            return Row("psp", env, "N-A", None, f"{PSP_ACT_TABLE} does not exist here (psp services not deployed)",
+                       env=env)
+        raise
+    if not account_id:
+        return Row("psp", env, "WAIT", None, "no accountId mapped yet", env=env)
+    r = ddb.get_item(TableName=PSP_ACT_TABLE, Key={"PK": {"S": f"ACCOUNT#{account_id}"}},
+                     ProjectionExpression="accountType, #s, updatedAt", ExpressionAttributeNames={"#s": "status"})
+    if "Item" not in r:
+        return Row("psp", env, "WAIT", None, f"no act projection row ACCOUNT#{account_id}", env=env)
+    proj = unmarshal(r["Item"])
+    row = Row("psp", env, "OK", from_epoch(proj.get("updatedAt")),
+              f"act projection accountType={proj.get('accountType')} status={proj.get('status')}", env=env)
+    shop = f"SHOP#{account_id}"
+
+    def detail(fn: Any, what: str) -> None:
+        try:
+            out = fn()
+        except Exception as e:  # noqa: BLE001 - each probe reports its own failure
+            kind, msg = classify_aws_error(e, PROFILES[env][0])
+            row.details.append(f"! {what}: unavailable ({msg})")
+            return
+        if out:
+            row.details.extend(out if isinstance(out, list) else [out])
+
+    def marked() -> list[str]:
+        items = ddb_query_all(
+            ddb, TableName=PSP_USR_TABLE, KeyConditionExpression="PK = :p",
+            ExpressionAttributeValues={":p": {"S": shop}},
+            ProjectionExpression="SK, dot, claimStatus, #st, usrCount, lastFullSeedAt",
+            ExpressionAttributeNames={"#st": "state"})
+        pro = [i for i in items if str(i.get("SK", "")).startswith("PRO#")]
+        seed = next((i for i in items if i.get("SK") == "SEED"), None)
+        out = [f"prospect carriers marked by the shop (not the shop's users): {len(pro)}"
+               + (" - none marked yet" if not pro else "; " + ", ".join(
+                   f"DOT {i.get('dot')} ({i.get('claimStatus')})" for i in pro))]
+        if seed:
+            out.append(f"user seed: state={seed.get('state')} usrCount={seed.get('usrCount')} "
+                       f"lastFullSeedAt={fmt_when(from_epoch(seed.get('lastFullSeedAt')))}")
+        return out
+
+    def work() -> str:
+        n = sum(p["Count"] for p in ddb.get_paginator("query").paginate(
+            TableName=PSP_WORK_TABLE, KeyConditionExpression="PK = :p",
+            ExpressionAttributeValues={":p": {"S": shop}}, Select="COUNT"))
+        return f"work records ({PSP_WORK_TABLE}): {n}"
+
+    def prospect_accounts() -> int | None:
+        if table.get("ItemCount", 0) > MAX_ACT_SCAN_ITEMS:
+            return None
+        return sum(p["Count"] for p in ddb.get_paginator("scan").paginate(
+            TableName=PSP_ACT_TABLE, Select="COUNT", FilterExpression="accountType = :t",
+            ExpressionAttributeValues={":t": {"S": "PROSPECT"}}))
+
+    def gate() -> list[str]:
+        start = max(since, created or since)
+        by = insights(session, PSP_LOG_GROUP,
+                      "filter ispresent(fieldName) | stats count() as n by fieldName, outcome | sort n desc",
+                      start, now)
+        denied = insights(session, PSP_LOG_GROUP,
+                          "filter @message like /NOT_ENTITLED|FORBIDDEN/ | stats count() as n", start, now)
+        nd = int((denied[0].get("n") if denied else 0) or 0)
+        total = sum(int(b.get("n", 0)) for b in by)
+        only = prospect_accounts()
+        attrib = ("attributable: this is the only PROSPECT account in the act projection" if only == 1
+                  else "all psp-main-fun traffic in the window, not per-account (logs carry no account id)")
+        top = ", ".join(f"{b.get('fieldName')}/{b.get('outcome')}={b.get('n')}" for b in by[:8]) or "none"
+        row.volatile = ("gate activity", f"denied={nd}")
+        return f"gate activity since {fmt_when(start)}: {total} calls ({top}); NOT_ENTITLED/FORBIDDEN={nd} [{attrib}]"
+
+    def outbox() -> list[str]:
+        cw = client(session, "cloudwatch")
+        period = max(60, math.ceil((now - since).total_seconds() / 60) * 60)
+        pts = cw.get_metric_statistics(
+            Namespace="AWS/Events", MetricName="MatchedEvents",
+            Dimensions=[{"Name": "EventBusName", "Value": OUTBOX_BUS}, {"Name": "RuleName", "Value": OUTBOX_RULE}],
+            StartTime=since, EndTime=now, Period=period, Statistics=["Sum"])["Datapoints"]
+        total = int(sum(p["Sum"] for p in pts))
+        url = f"https://sqs.{REGION}.amazonaws.com/{PROFILES[env][1]}/{OUTBOX_DLQ}"
+        attrs = client(session, "sqs").get_queue_attributes(
+            QueueUrl=url, AttributeNames=["ApproximateNumberOfMessages", "ApproximateNumberOfMessagesNotVisible"]
+        )["Attributes"]
+        depth = int(attrs.get("ApproximateNumberOfMessages", 0)) + int(attrs.get("ApproximateNumberOfMessagesNotVisible", 0))
+        out = [f"outbox delivery: {OUTBOX_RULE} on {OUTBOX_BUS} MatchedEvents sum={total} in window",
+               f"{OUTBOX_DLQ} depth={depth}"]
+        if depth:
+            out[-1] = "! " + out[-1] + " (queue-wide, not per-entity)"
+        return out
+
+    detail(marked, "prospects marked")
+    detail(work, "work records")
+    detail(gate, "gate activity")
+    detail(outbox, "outbox delivery")
+    return row
+
+
+# ---- stage 7: int account index ------------------------------------------------
+
+def index_row(ctx: Ctx, env: str, session: boto3.Session, account_ok: bool) -> Row:
+    ddb = client(session, "dynamodb")
+    items = ddb_query_all(ddb, TableName=INDEX_TABLE, KeyConditionExpression="PK = :p",
+                          ExpressionAttributeValues={":p": {"S": f"ENTITY#{ctx.entity_id}"}})
+    if items:
+        sks = ", ".join(str(i.get("SK")) for i in items[:3])
+        return Row("index", env, "OK", None, f"ENTITY#{ctx.entity_id} -> {sks}", env=env)
+    if not account_ok:
+        return Row("index", env, "WAIT", None, f"no ENTITY#{ctx.entity_id} row yet (account not created)", env=env)
+    rule = client(session, "events").describe_rule(Name=INDEX_RULE, EventBusName=INDEX_BUS)
+    try:
+        sources = (json.loads(rule.get("EventPattern") or "{}")).get("source") or []
+    except ValueError:
+        sources = []
+    row = Row("index", env, "WARN", None, f"no ENTITY#{ctx.entity_id} row in {INDEX_TABLE}", env=env)
+    if sources == ["act"]:
+        row.evidence += f"; rule {INDEX_RULE} filters source {sources}"
+        row.known = INDEX_RULE_SIGNATURE
+    return row
+
+
+# ---- per-env driver ------------------------------------------------------------
+
+def skip_rows(env: str, why: str) -> list[Row]:
+    return [Row(stage, env, "SKIP", None, why, env=env) for stage in ENV_STAGES]
+
+
+def guarded(stage: str, env: str, fn: Any) -> list[Row]:
+    try:
+        out = fn()
+    except Exception as e:  # noqa: BLE001 - becomes a loud SKIP row, never a silent success
+        kind, msg = classify_aws_error(e, PROFILES[env][0])
+        if kind == "auth":
+            return [Row(stage, env, "SKIP", None, msg, env=env)]
+        return [Row(stage, env, "SKIP", None, f"check could not run: {msg}", env=env)]
+    return out if isinstance(out, list) else [out]
+
+
+def run_env(ctx: Ctx, env: str, ledger: dict, locs: list[int], since: datetime, now: datetime) -> list[Row]:
+    if ctx.env_check.get(env) != "ok":
+        rc, err = aws_target_check(env)
+        if rc == 1:
+            raise Fatal(f"{env}: AWS account mismatch for {PROFILES[env][0]}: {err}", 2)
+        if rc != 0:
+            hint = f"SSO session for '{PROFILES[env][0]}' is missing or expired. run: aws sso login --profile {PROFILES[env][0]}"
+            ctx.env_check[env] = hint
+            return skip_rows(env, hint)
+        ctx.env_check[env] = "ok"
+    session = ctx.session(env)
+    rows: list[Row] = []
+
+    rows += guarded("create", env, lambda: create_rows(ctx, env, session, ledger, locs, now, since))
+    if rows and all(r.status == "N-A" for r in rows):
+        why = "real shop: not a prospect seed, nothing to migrate or project"
+        return rows + [Row(s, env, "N-A", None, why, env=env) for s in ENV_STAGES[1:]]
+
+    mapping_box: dict[str, Any] = {}
+
+    def do_mig() -> Row:
+        row, mapping = migration_row(ctx, env, session, since, now)
+        mapping_box["m"] = mapping
+        return row
+    mig = guarded("migration", env, do_mig)
+    rows += mig
+    account_id = (mapping_box.get("m") or {}).get("accountId")
+    mig_ok = mig[0].status == "OK"
+
+    created_box: dict[str, Any] = {}
+
+    def do_account() -> Row:
+        row, created = account_row(ctx, env, session, account_id, mig_ok)
+        created_box["c"] = created
+        return row
+    acct = guarded("account", env, do_account)
+    rows += acct
+    rows += guarded("psp", env, lambda: psp_row(ctx, env, session, account_id, created_box.get("c"), since, now))
+    rows += guarded("index", env, lambda: index_row(ctx, env, session, acct[0].status == "OK"))
+    return rows
+
+
+# ---- one full trace ------------------------------------------------------------
+
+def ensure_datalake(ctx: Ctx) -> None:
+    if ctx.env_check.get("datalake") == "ok":
+        return
+    rc, err = aws_target_check("datalake")
+    if rc == 0:
+        ctx.env_check["datalake"] = "ok"
+        return
+    raise Fatal(f"datalake: {err}" if rc == 1 else f"datalake session unavailable: {err}", 2)
+
+
+def build_problems(rows: list[Row]) -> list[dict[str, Any]]:
+    problems: list[dict[str, Any]] = []
+    index_by_env = {r.env: r for r in rows if r.stage == "index"}
+    for r in rows:
+        if r.status in ("FAIL", "SKIP", "WARN"):
+            known = r.known
+            if known is None and r.stage == "create" and "no-account" in r.evidence:
+                idx = index_by_env.get(r.env)
+                if idx is not None and idx.known:
+                    known = idx.known
+            problems.append({"env": r.env, "stage": r.stage, "status": r.status, "label": r.label,
+                             "evidence": r.evidence, "known": known})
+        for d in r.details:
+            if d.startswith("! "):
+                sig = known_signature(d)
+                problems.append({"env": r.env, "stage": r.stage, "status": "WARN", "label": r.label,
+                                 "evidence": d[2:], "known": sig})
+    return scrub(problems)
+
+
+@dataclass
+class Report:
+    entity_id: int
+    title: str | None
+    routed: list[str]
+    routing_why: str
+    since: datetime
+    now: datetime
+    rows: list[Row]
+    states: dict[str, str]
+    code: int
+    locations: list[int]
+
+    def problems(self) -> list[dict[str, Any]]:
+        return build_problems(self.rows)
+
+
+def trace_once(ctx: Ctx) -> Report:
+    now = utcnow()
+    ensure_datalake(ctx)
+    try:
+        lake = lake_stage(ctx, now)
+    except AuthProblem as e:
+        raise Fatal(str(e), 2) from None
+    ents = ctx.entity_rows or []
+    first_row = parse_dms(ents[0]["dms_timestamp"]) if ents else None
+    if ctx.since_arg:
+        since = ctx.since_arg
+    elif first_row and first_row - timedelta(minutes=5) > now - timedelta(hours=24):
+        since = first_row - timedelta(minutes=5)
+    else:
+        since = now - timedelta(hours=24)
+
+    env_locs = signup_locations(ctx)
+    try:
+        poller, routed, ledger, env_locs = poller_stage(ctx, now, since, env_locs)
+        why = routing_for(ctx.entity_id, ctx.poller_cfg or {})[1]
+    except Exception as e:  # noqa: BLE001 - without the poller no env can be traced; say so loudly
+        kind, msg = classify_aws_error(e, PROFILES["datalake"][0])
+        if kind == "auth":
+            raise Fatal(msg, 2) from None
+        poller = [Row("poller", "poller", "SKIP", None, f"check could not run: {msg}")]
+        routed, ledger, why = [], {}, "routing unknown (poller stage failed)"
+    selected = [e for e in routed if e in ctx.args.envs]
+    if routed and not selected:
+        raise Fatal(f"none of the routed envs ({','.join(routed)}) is in --envs {','.join(ctx.args.envs)}", 3)
+
+    rows = lake + poller
+    if selected:
+        with ThreadPoolExecutor(max_workers=len(selected)) as pool:
+            futs = {env: pool.submit(run_env, ctx, env, ledger, env_locs, since, now) for env in selected}
+            for env in selected:
+                rows += futs[env].result()
+    states = {env: env_state([r for r in rows if r.env == env]) for env in selected}
+    # A poller SKIP (lake side) is not tied to an env: surface it as an incomplete check.
+    code = exit_code(states, [r for r in lake + poller if r.env is None])
+    return Report(ctx.entity_id, ctx.title, routed, why, since, now, rows, states, code, env_locs)
+
+
+# ---- rendering -----------------------------------------------------------------
+
+def render_text(rep: Report, ctx: Ctx) -> str:
+    out = [f"prospect-trace  entity {rep.entity_id}  \"{rep.title or '?'}\"  mig entity {MIG_OFFSET + rep.entity_id}",
+           f"locations: {', '.join(str(i) for i in rep.locations) or '(none yet)'}    "
+           f"window since {fmt_when(rep.since)}    now {fmt_when(rep.now)}    times are UTC",
+           f"routing: {rep.routing_why} -> {','.join(rep.routed) or '?'}"
+           + ("" if len(ctx.args.envs) == len(ENV_ORDER) else f"    (--envs {','.join(ctx.args.envs)})")]
+    not_routed = [e for e in ENV_ORDER if e in ctx.args.envs and e not in rep.routed]
+    for stage, title in STAGES:
+        srows = [r for r in rep.rows if r.stage == stage]
+        out += ["", title]
+        if not srows and not (stage in ENV_STAGES and not_routed):
+            out.append("  (no rows)")
+        lw = max([len(r.label) for r in srows] + [5])
+        for r in srows:
+            out.append(f"  {r.label:<{lw}}  {r.status:<4}  {fmt_when(r.when):<15}  {r.evidence}".rstrip())
+            for d in r.details:
+                out.append(f"  {'':<{lw}}        . {d}")
+            if r.known:
+                out.append(f"  {'':<{lw}}        known: {r.known}")
+        if stage in ENV_STAGES and not_routed:
+            out.append(f"  N-A (not routed): {' '.join(not_routed)}")
+    probs = rep.problems()
+    out += ["", "PROBLEMS"]
+    if not probs:
+        out.append("  none")
+    for p in probs:
+        out.append(f"  [{p['status']}] {p['env'] or '-'} / {p['stage']}: {p['evidence']}")
+        if p["known"]:
+            out.append(f"      known cause: {p['known']}")
+    out += ["", "ENV STATE  " + "  ".join(f"{e}={s}" for e, s in rep.states.items()) + f"    exit {rep.code}"]
+    return "\n".join(out)
+
+
+def render_json(rep: Report) -> dict[str, Any]:
+    return scrub({
+        "entity": {"entityId": rep.entity_id, "title": rep.title, "migEntityId": MIG_OFFSET + rep.entity_id,
+                   "locations": rep.locations},
+        "routing": {"routed": rep.routed, "why": rep.routing_why},
+        "window": {"since": rep.since.strftime("%Y-%m-%dT%H:%M:%SZ"), "now": rep.now.strftime("%Y-%m-%dT%H:%M:%SZ")},
+        "stages": {s: [r.view() for r in rep.rows if r.stage == s] for s, _ in STAGES},
+        "problems": rep.problems(),
+        "envStates": rep.states,
+        "exit": rep.code,
+    })
+
+
+# ---- entry point ---------------------------------------------------------------
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # usage errors exit 3, not argparse's 2
+        self.print_usage(sys.stderr)
+        print(f"{PROG}: {message}", file=sys.stderr)
+        sys.exit(3)
+
+
+def parse_args(argv: list[str]) -> argparse.Namespace:
+    p = Parser(prog=PROG, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter,
+               usage=argparse.SUPPRESS, description=__doc__)
+    who = p.add_mutually_exclusive_group()
+    who.add_argument("--entity-id", type=int, help="legacy numeric entity id")
+    who.add_argument("--name", help="shop title or legal name (case-insensitive exact match)")
+    p.add_argument("--location-id", type=int, help="trace only this entity location")
+    p.add_argument("--integration-id", type=int, default=32, help="integration id of the Grow trigger (default 32)")
+    p.add_argument("--since", help="log/metric window start: 24h, 90m, 2d or an ISO timestamp "
+                                   "(default: 24h, or the entity's first lake row minus 5 minutes if newer)")
+    p.add_argument("--envs", default=",".join(ENV_ORDER), help="comma list of envs to report (default all five)")
+    p.add_argument("--watch", nargs="?", type=int, const=60, default=None, metavar="SECONDS",
+                   help=f"re-run every SECONDS (default 60, min {MIN_WATCH}) and print only changes")
+    p.add_argument("--json", action="store_true", help="emit one JSON object (one line per changed cycle with --watch)")
+    p.add_argument("-v", "--verbose", action="store_true", help="log each query to stderr")
+    args = p.parse_args(argv)
+    if args.entity_id is None and not args.name:
+        p.error("one of --entity-id or --name is required")
+    if args.entity_id is not None and args.entity_id <= 0:
+        p.error("--entity-id must be a positive integer")
+    if args.name is not None and not args.name.strip():
+        p.error("--name must not be empty")
+    if args.location_id is not None and args.location_id <= 0:
+        p.error("--location-id must be a positive integer")
+    envs = [e.strip() for e in args.envs.split(",") if e.strip()]
+    bad = [e for e in envs if e not in ENV_ORDER]
+    if not envs or bad:
+        p.error(f"--envs must be a comma list of {','.join(ENV_ORDER)}" + (f" (got {','.join(bad)})" if bad else ""))
+    args.envs = [e for e in ENV_ORDER if e in envs]
+    if args.watch is not None and args.watch < MIN_WATCH:
+        p.error(f"--watch SECONDS must be at least {MIN_WATCH}")
+    if args.since:
+        try:
+            args.since_dt = parse_since(args.since, utcnow())
+        except ValueError as e:
+            p.error(str(e))
+    else:
+        args.since_dt = None
+    return args
+
+
+def emit(rep: Report, ctx: Ctx) -> None:
+    print(json.dumps(render_json(rep), default=str) if ctx.args.json else render_text(rep, ctx), flush=True)
+
+
+def settled(rep: Report) -> bool:
+    """Every routed env is DONE or FAILED and no row of any stage is WAITING."""
+    return bool(rep.states) and all(s in ("DONE", "FAILED") for s in rep.states.values()) \
+        and not any(r.status == "WAIT" for r in rep.rows)
+
+
+def watch_loop(ctx: Ctx, rep: Report) -> int:
+    prev = watch_lines(rep.rows, rep.states)
+    quiet_since = time.monotonic() if settled(rep) else None
+    try:
+        while True:
+            if quiet_since is not None and time.monotonic() - quiet_since >= SETTLE_SECONDS:
+                print(f"{rep.now.strftime('%H:%M:%SZ')}  watch: every routed env is terminal and no check has "
+                      f"been WAITING for {SETTLE_SECONDS // 60} minutes "
+                      f"({', '.join(f'{e}={s}' for e, s in rep.states.items())})", flush=True)
+                return rep.code
+            time.sleep(ctx.args.watch)
+            ctx.cycle += 1
+            rep = trace_once(ctx)
+            if not settled(rep):
+                quiet_since = None
+            elif quiet_since is None:
+                quiet_since = time.monotonic()
+            cur = watch_lines(rep.rows, rep.states)
+            changed = {k: v for k, v in cur.items() if prev.get(k, (None, None))[0] != v[0]}
+            if changed:
+                stamp = rep.now.strftime("%H:%M:%SZ")
+                if ctx.args.json:
+                    print(json.dumps(render_json(rep), default=str), flush=True)
+                else:
+                    for k, (_, shown) in changed.items():
+                        stage = k.split("|", 1)[0]
+                        print(f"{stamp}  [{stage}] {shown}", flush=True)
+            prev = cur
+    except KeyboardInterrupt:
+        print("\nwatch: interrupted", file=sys.stderr)
+        return rep.code
+
+
+def main(argv: list[str]) -> int:
+    args = parse_args(argv)
+    ctx = Ctx(args)
+    ctx.since_arg = args.since_dt
+    try:
+        if args.name:
+            ensure_datalake(ctx)
+            ctx.entity_id = resolve_name(ctx, args.name)
+            vlog(ctx, f"name '{args.name}' -> entity {ctx.entity_id}")
+        rep = trace_once(ctx)
+        emit(rep, ctx)
+        if args.watch is None:
+            return rep.code
+        return watch_loop(ctx, rep)
+    except Fatal as e:
+        print(f"{PROG}: {e}", file=sys.stderr)
+        return e.code
+    except AuthProblem as e:
+        print(f"{PROG}: {e}", file=sys.stderr)
+        return 2
+    except AUTH_ERRORS:
+        print(f"{PROG}: SSO session is missing or expired; see aws-target <env> --check", file=sys.stderr)
+        return 2
+    except ClientError as e:
+        kind, msg = classify_aws_error(e, "?")
+        print(f"{PROG}: {msg}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
