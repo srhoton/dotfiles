@@ -1,0 +1,838 @@
+#!/bin/bash
+#
+# dotfiles-sync - bring ~/.claude up to date with <dotfiles>/.claude on origin.
+#
+# ~/.claude is a plain copy of the dotfiles repo's .claude directory (not a
+# symlink). This replaces the by-hand fetch / rsync / settings merge / cleanup
+# procedure. It reads the source straight from a git ref (`git archive`), so it
+# never checks anything out and a dirty dotfiles working tree or another branch
+# is irrelevant (a one-line NOTE is printed).
+#
+# Usage:
+#   dotfiles-sync [--apply] [--ref BRANCH] [--since SHA] [--force-update PATH]...
+#                 [--no-tests] [-h]
+#
+#   (no flag)    dry run: print the plan and a SUMMARY line, change nothing.
+#   --apply      back up what will change, copy, delete, merge, run the live
+#                bin/tests/*.sh suites and advance the baseline.
+#   --ref BRANCH sync from origin/BRANCH (default: the remote default branch,
+#                origin/HEAD, else master).
+#   --since SHA  baseline commit for the three-way checks and rename/delete
+#                handling; overrides the one in $CLAUDE_DIR/.dotfiles-sync-state
+#                (`last=<sha>`).
+#   --force-update PATH
+#                overwrite this live file (path relative to CLAUDE_DIR, repeatable)
+#                even though it was edited live; it is still backed up. Only
+#                affects a `KEEP ... (edited live ...)` of a file that differs from
+#                the target.
+#   --no-tests   with --apply, skip the live test suites.
+#   -h, --help   show this help.
+#
+# What is synced: the directories agents archive bin commands hooks knowledge
+# routines rules sandbox scripts skills workflows, and the files CLAUDE.md
+# statusline-command.sh settings.local.json (constants at the top of the
+# script; a path missing in the source is skipped). Each directory is rsynced
+# to its own destination and each file to its full destination path, with no
+# --delete. Never copied: __pycache__, settings.json, local-model.env,
+# local-model.key, knowledge/sfn-failure-patterns.md; skills/rex and
+# skills/synced are never touched, copied or deleted.
+#
+# The source is `git archive` of the ref, so `export-ignore` / `export-subst` in a
+# .gitattributes of the dotfiles repo would change the exported tree (there are none
+# today). The plan compares file content; a mode-only change is not listed, but the
+# rsync -a that --apply runs also applies upstream mode changes.
+#
+# Plan lines (paths relative to CLAUDE_DIR):
+#   NEW <path>  UPDATE <path>   copied by rsync. With a baseline an UPDATE is only
+#                               planned when the live file is byte-identical to its
+#                               baseline version (unchanged live since the last sync)
+#   DELETE <path>               removed or renamed upstream since the baseline and
+#                               byte-identical to the baseline copy
+#   KEEP <path> (edited live)   a DELETE or UPDATE whose live copy was edited (an
+#                               UPDATE says "edited live since <sha>" when the file
+#                               is in the baseline, plain "edited live" when it is
+#                               not): left alone, counts as a conflict. Override an
+#                               UPDATE one with --force-update.
+#   LIVE-ONLY <path> (back-port to dotfiles)
+#                               in a synced dir, present live, absent from both the
+#                               target and the baseline tree: informational, never
+#                               deleted, not a conflict (needs a baseline). Also
+#                               skipped: the protected paths above, .DS_Store and
+#                               .trash, .ruff_cache, .pytest_cache, .mypy_cache,
+#                               node_modules and .git directories.
+#   settings.json               merged, never rsynced: the source is the base, iTerm
+#                               cc-status hooks are removed, the live herdr hook
+#                               command and the live rex session-start hook groups
+#                               are kept. KEEP-LIVE-KEY <k> (key only in live, kept)
+#                               and SOURCE-WINS <k> (differs, source used) are listed;
+#                               a unified diff is shown when it would change.
+#   sfn <heading>               knowledge/sfn-failure-patterns.md is merged by "## "
+#                               section: APPEND (only in source), LIVE-ONLY (only in
+#                               live, informational), DIFFERS (conflict, unchanged).
+#   SUMMARY new= update= delete= keep= settings=change|same sfn-append= live_only=
+#           conflicts= target=<sha> baseline=<sha|none>
+#
+# State file $CLAUDE_DIR/.dotfiles-sync-state: `last=<sha>` is the baseline and only
+# advances after an --apply with no conflict, no missing hook and green tests (a run
+# held back keeps the baseline it used, including one given with --since);
+# `applied=<sha>` is the target of the last --apply that ran, advanced or not. The
+# files it copied match that commit rather than the baseline, so the guard and the
+# delete check accept a live file identical to either version (otherwise a held-back
+# baseline would turn every file the tool itself updated into a false KEEP).
+#
+# Baseline: without one (no state file and no --since) rename/delete handling and
+# the LIVE-ONLY listing are skipped and UPDATE overwrites files edited live without
+# noticing, all with a warning. A baseline the repo doesn't know, or that is not an
+# ancestor of the target, is refused (exit 2).
+#
+# --apply order: tar backup of every pre-existing live path it will change to
+# $CLAUDE_DIR/backups/config-pre-dotfiles-sync-<date>-<time>.tgz, then rsync,
+# deletes (and any parent directory a delete leaves empty), settings.json (temp file + mv),
+# sfn appends, then each $CLAUDE_DIR/bin/tests/*.sh with bash (TEST <name>
+# PASS|FAIL (exit N)). With conflicts or non-green tests the non-conflicting work
+# is still applied but the baseline is not advanced. After writing settings.json,
+# every hook file it references under $CLAUDE_DIR/hooks must exist, else
+# MISSING-HOOK <file>.
+#
+# --apply takes the lock directory $CLAUDE_DIR/.dotfiles-sync.lock (mkdir) and
+# refuses with exit 2 when it already exists (remove it by hand if a run was
+# killed); a dry run takes no lock. The lock is removed on exit only by the process
+# that created it.
+#
+# Exit codes: 0 clean, 1 a live test suite failed (wins over 2), 2 conflict, refusal
+# (including a held lock), git/rsync/jq/tar/cmp failure or missing, or a missing hook
+# file (a dry run also exits 2 when conflicts>0), 3 usage error.
+#
+# Environment (for tests):
+#   DOTFILES_DIR   the dotfiles clone (default $HOME/git/dotfiles)
+#   CLAUDE_DIR     the live config dir (default $HOME/.claude)
+#
+set -uo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
+
+SYNC_DIRS="agents archive bin commands hooks knowledge routines rules sandbox scripts skills workflows"
+SYNC_FILES="CLAUDE.md statusline-command.sh settings.local.json"
+COMMON_EXCL="--exclude=__pycache__ --exclude=settings.json --exclude=local-model.env --exclude=local-model.key"
+SFN_REL="knowledge/sfn-failure-patterns.md"
+STATE_NAME=".dotfiles-sync-state"
+
+die() { echo "dotfiles-sync: $2" >&2; exit "$1"; }
+die_usage() {
+  echo "dotfiles-sync: $1" >&2
+  echo "usage: dotfiles-sync [--apply] [--ref BRANCH] [--since SHA] [--force-update PATH]... [--no-tests] [-h]" >&2
+  exit 3
+}
+
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+
+APPLY=0; REF_ARG=""; SINCE_ARG=""; NO_TESTS=0
+DOTFILES_DIR="${DOTFILES_DIR:-$HOME/git/dotfiles}"
+CLAUDE_DIR="${CLAUDE_DIR:-$HOME/.claude}"
+TMP=""
+NEW_N=0; UPD_N=0; DEL_N=0; KEEP_N=0; SFN_APPEND_N=0; SFN_DIFFERS_N=0; LIVE_ONLY_N=0
+SETTINGS_CHANGE=0
+FORCE_LIST=""    # newline-separated --force-update paths
+BASELINE=""; BSHORT="none"
+LOCK_DIR="$CLAUDE_DIR/.dotfiles-sync.lock"; LOCK_OWNED=0
+
+# shellcheck disable=SC2329 # run only through `trap cleanup EXIT`, which shellcheck does not follow
+cleanup() {
+  # Only the process that created the lock removes it.
+  if [ "$LOCK_OWNED" -eq 1 ]; then rmdir "$LOCK_DIR" 2>/dev/null; fi
+  if [ -n "$TMP" ]; then rm -rf "$TMP"; fi
+}
+
+G() { git -C "$DOTFILES_DIR" "$@"; }
+
+# ---- helpers ------------------------------------------------------------------------
+
+in_list() { # word list
+  local w
+  for w in $2; do [ "$w" = "$1" ] && return 0; done
+  return 1
+}
+
+# Is this path (relative to CLAUDE_DIR) one the sync owns?
+is_synced() {
+  local rel="$1" top
+  case "$rel" in
+    */*) top="${rel%%/*}"; in_list "$top" "$SYNC_DIRS" ;;
+    *) in_list "$rel" "$SYNC_FILES" ;;
+  esac
+}
+
+# Paths the sync never copies, deletes or overwrites.
+is_protected() {
+  local rel="$1"
+  case "$rel" in
+    skills/rex|skills/rex/*|skills/synced|skills/synced/*|"$SFN_REL") return 0 ;;
+  esac
+  case "/$rel/" in */__pycache__/*) return 0 ;; esac
+  case "${rel##*/}" in settings.json|local-model.env|local-model.key) return 0 ;; esac
+  return 1
+}
+
+dir_excludes() {
+  case "$1" in
+    skills) echo "--exclude=/rex --exclude=/synced" ;;
+    knowledge) echo "--exclude=/sfn-failure-patterns.md" ;;
+    *) echo "" ;;
+  esac
+}
+
+record() { # KIND path
+  printf '%s %s\n' "$1" "$2"
+  case "$1" in
+    NEW) NEW_N=$((NEW_N + 1)) ;;
+    UPDATE) UPD_N=$((UPD_N + 1)); printf '%s\n' "$2" >> "$TMP/backup.list" ;;
+    DELETE) DEL_N=$((DEL_N + 1)); printf '%s\n' "$2" >> "$TMP/backup.list"; printf '%s\n' "$2" >> "$TMP/delete.list" ;;
+  esac
+}
+
+# ---- 1. source tree -----------------------------------------------------------------
+
+resolve_source() {
+  G rev-parse --git-dir >/dev/null 2>&1 || die 2 "not a git repository: $DOTFILES_DIR"
+  G fetch -q origin 2>"$TMP/fetch.err" || {
+    echo "dotfiles-sync: git fetch origin failed in $DOTFILES_DIR:" >&2
+    head -3 "$TMP/fetch.err" | sed 's/^/  /' >&2
+    exit 2
+  }
+  local br
+  if [ -n "$REF_ARG" ]; then
+    br="${REF_ARG#origin/}"
+  else
+    br=$(G symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null) || br=""
+    br="${br#refs/remotes/origin/}"
+    [ -n "$br" ] || br="master"
+  fi
+  TARGET=$(G rev-parse --verify -q "refs/remotes/origin/$br^{commit}") \
+    || die 2 "origin/$br not found in $DOTFILES_DIR"
+  mkdir -p "$TMP/src"
+  G archive "$TARGET" .claude 2>"$TMP/archive.err" | tar -xf - -C "$TMP/src" 2>>"$TMP/archive.err" \
+    || die 2 "cannot export .claude from origin/$br: $(head -1 "$TMP/archive.err")"
+  SRC="$TMP/src/.claude"
+  [ -d "$SRC" ] || die 2 "origin/$br has no .claude directory"
+
+  local cur desc=""
+  cur=$(G rev-parse --abbrev-ref HEAD 2>/dev/null || echo "?")
+  [ "$cur" != "$br" ] && desc="is on branch $cur"
+  if [ -n "$(G status --porcelain 2>/dev/null)" ]; then
+    if [ -n "$desc" ]; then desc="$desc and has uncommitted changes"; else desc="has uncommitted changes"; fi
+  fi
+  if [ -n "$desc" ]; then
+    echo "NOTE: dotfiles checkout $desc; syncing from origin/$br ($(G rev-parse --short "$TARGET")), the working tree is not touched"
+  fi
+}
+
+# ---- 2. baseline --------------------------------------------------------------------
+
+resolve_baseline() {
+  BASELINE=""; APPLIED=""
+  local sha=""
+  if [ -n "$SINCE_ARG" ]; then
+    sha="$SINCE_ARG"
+  elif [ -f "$CLAUDE_DIR/$STATE_NAME" ]; then
+    sha=$(state_value last)
+  fi
+  if [ -z "$sha" ]; then
+    echo "WARN: no baseline: rename/delete handling skipped (pass --since <sha>)"
+    echo "WARN: no baseline: files edited live since the last sync cannot be detected, so UPDATE overwrites them; LIVE-ONLY not listed"
+    return 0
+  fi
+  BASELINE=$(G rev-parse --verify -q "$sha^{commit}" 2>/dev/null) \
+    || die 2 "baseline $sha is not a commit known to $DOTFILES_DIR (pass --since <sha>)"
+  if ! G merge-base --is-ancestor "$BASELINE" "$TARGET" 2>/dev/null; then
+    local mb hint="pass --since <sha>"
+    mb=$(G merge-base "$BASELINE" "$TARGET" 2>/dev/null)
+    [ -z "$mb" ] || hint="the common ancestor is $mb: pass --since $mb"
+    die 2 "baseline $(G rev-parse --short "$BASELINE") is not an ancestor of the target $(G rev-parse --short "$TARGET") ($hint)"
+  fi
+  BSHORT=$(G rev-parse --short "$BASELINE")
+  # applied=<sha>: the target of the last --apply that ran, advanced or not. Files the
+  # tool copied then match that commit, not the baseline.
+  local ap
+  ap=$(state_value applied)
+  if [ -n "$ap" ]; then
+    if APPLIED=$(G rev-parse --verify -q "$ap^{commit}" 2>/dev/null); then
+      [ "$APPLIED" != "$BASELINE" ] || APPLIED=""
+    else
+      APPLIED=""
+      echo "WARN: applied=$ap in $STATE_NAME is not a commit known to $DOTFILES_DIR; ignored"
+    fi
+  fi
+}
+
+# state_value KEY : the value of KEY= in the state file, or empty.
+state_value() {
+  [ -f "$CLAUDE_DIR/$STATE_NAME" ] || return 0
+  sed -n "s/^$1=//p" "$CLAUDE_DIR/$STATE_NAME" | head -1
+}
+
+# matches_ref SHA REL : the live file is byte-identical to <SHA>:.claude/<REL>.
+matches_ref() {
+  [ -n "$1" ] || return 1
+  G cat-file -e "$1:.claude/$2" 2>/dev/null </dev/null || return 1
+  G cat-file blob "$1:.claude/$2" 2>/dev/null </dev/null | cmp -s - "$CLAUDE_DIR/$2"
+}
+
+# ---- 3. copy plan -------------------------------------------------------------------
+
+# Parse `rsync -i` output on stdin: print "<flagsclass> <name>" for transferred files.
+plan_from_itemize() { # prefix ; reads $1=prefix (may be empty)
+  local prefix="$1" line flags name
+  while IFS= read -r line; do
+    flags="${line%% *}"
+    name="${line#* }"
+    case "$flags" in
+      '>f'*|'cL'*) ;;
+      *) continue ;;
+    esac
+    case "$flags" in
+      *+++++++) echo "NEW $prefix$name" ;; # rsync 3 prints 9 pluses, openrsync 7
+      *) echo "UPDATE $prefix$name" ;;
+    esac
+  done
+}
+
+plan_copy() {
+  local d f dest extra out kind path
+  : > "$TMP/rsync.plan"
+  for d in $SYNC_DIRS; do
+    [ -d "$SRC/$d" ] || continue
+    dest="$CLAUDE_DIR/$d"
+    [ -d "$dest" ] || dest="$TMP/empty"
+    extra=$(dir_excludes "$d")
+    # shellcheck disable=SC2086
+    # -8: rsync 3 would otherwise escape non-ASCII names in the itemized output.
+    out=$(rsync -ainc -8 $COMMON_EXCL $extra "$SRC/$d/" "$dest/" 2>"$TMP/rsync.err") \
+      || die 2 "rsync plan failed for $d: $(head -1 "$TMP/rsync.err")"
+    printf '%s\n' "$out" | plan_from_itemize "$d/" >> "$TMP/rsync.plan"
+  done
+  for f in $SYNC_FILES; do
+    [ -f "$SRC/$f" ] || continue
+    dest="$CLAUDE_DIR/$f"
+    [ -d "$CLAUDE_DIR" ] || dest="$TMP/empty/$f"
+    # openrsync's itemize output for a single-file source is unreliable (every file
+    # looks transferred), so a root file is planned with cmp; the copy itself is
+    # still `rsync <file> $CLAUDE_DIR/<file>` in apply_copy.
+    if [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
+      echo "NEW $f" >> "$TMP/rsync.plan"
+    elif ! cmp -s "$SRC/$f" "$dest"; then
+      echo "UPDATE $f" >> "$TMP/rsync.plan"
+    fi
+  done
+  while IFS=' ' read -r kind path; do
+    [ -n "$kind" ] || continue
+    if [ "$kind" = UPDATE ] && ! update_allowed "$path"; then
+      if has_line "$FORCE_LIST" "$path"; then
+        FORCE_USED="$FORCE_USED$path
+"
+        record UPDATE "$path"
+      else
+        echo "KEEP $path ($GUARD_MSG)"
+        KEEP_N=$((KEEP_N + 1))
+        printf '%s\n' "$path" >> "$TMP/keep.list"
+      fi
+      continue
+    fi
+    record "$kind" "$path"
+  done < "$TMP/rsync.plan"
+  local p
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    has_line "$FORCE_USED" "$p" || echo "WARN: --force-update $p matched no KEEP (edited live) file; ignored"
+  done <<EOF
+$FORCE_LIST
+EOF
+}
+
+# Three-way guard for an UPDATE: with a baseline, the live file must still be
+# byte-identical to its baseline version (unchanged live since the last sync).
+# Sets GUARD_MSG when it refuses.
+update_allowed() { # rel
+  GUARD_MSG=""
+  [ -n "$BASELINE" ] || return 0
+  # Unchanged since the baseline, or equal to what the last --apply (which may have
+  # left the baseline behind because of a conflict) copied.
+  matches_ref "$BASELINE" "$1" && return 0
+  matches_ref "$APPLIED" "$1" && return 0
+  if G cat-file -e "$BASELINE:.claude/$1" 2>/dev/null </dev/null; then
+    GUARD_MSG="edited live since $BSHORT"
+  else
+    GUARD_MSG="edited live"
+  fi
+  return 1
+}
+
+# ---- 4. live-only files -------------------------------------------------------------
+
+# Files in a synced dir that exist live but in neither the target nor the baseline
+# tree: made live and never back-ported. Informational; never deleted.
+plan_live_only() {
+  LIVE_ONLY_N=0
+  [ -n "$BASELINE" ] || return 0
+  local d p known="$TMP/known.raw" lv="$TMP/liveall.raw"
+  : > "$known"; : > "$lv"
+  for d in $SYNC_DIRS; do
+    [ -d "$CLAUDE_DIR/$d" ] && (cd "$CLAUDE_DIR" && find "$d" \( -type f -o -type l \) -print) >> "$lv"
+    [ -d "$SRC/$d" ] && (cd "$SRC" && find "$d" \( -type f -o -type l \) -print) >> "$known"
+  done
+  # The baseline and the last applied tree both count as "known to dotfiles", so a
+  # file the tool itself added or is about to delete is never called live-only.
+  local c
+  for c in $BASELINE $APPLIED; do
+    G -c core.quotepath=off ls-tree -r --name-only "$c" -- .claude 2>/dev/null \
+      | awk '{ sub(/^\.claude\//, ""); print }' >> "$known"
+  done
+  LC_ALL=C sort -u "$known" > "$known.sorted"
+  LC_ALL=C sort -u "$lv" > "$lv.sorted"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    is_protected "$p" && continue
+    # Tool caches and Claude Code's own trash are not config worth back-porting.
+    case "/$p" in
+      */.DS_Store|*/.trash/*|*/.ruff_cache/*|*/.pytest_cache/*|*/.mypy_cache/*|*/node_modules/*|*/.git/*) continue ;;
+    esac
+    echo "LIVE-ONLY $p (back-port to dotfiles)"
+    LIVE_ONLY_N=$((LIVE_ONLY_N + 1))
+  done < <(LC_ALL=C comm -23 "$lv.sorted" "$known.sorted")
+}
+
+# ---- 5. moves and deletes -----------------------------------------------------------
+
+plan_deletes() {
+  [ -n "$BASELINE" ] || return 0
+  DEL_SEEN=""
+  plan_deletes_from "$BASELINE"
+  # What the last --apply copied can differ from the baseline (files it added or
+  # changed while a conflict held the baseline back): replay that range too.
+  [ -z "$APPLIED" ] || plan_deletes_from "$APPLIED"
+}
+
+plan_deletes_from() { # commit : deletes and renames between it and the target
+  local status old rel live
+  while IFS= read -r -d '' status; do
+    case "$status" in
+      D*) IFS= read -r -d '' old || break ;;
+      R*) IFS= read -r -d '' old || break; IFS= read -r -d '' _ || break ;;
+      *) # A, M, C, T: one or two paths, nothing to delete.
+         IFS= read -r -d '' old || break
+         case "$status" in C*) IFS= read -r -d '' _ || break ;; esac
+         continue ;;
+    esac
+    rel="${old#.claude/}"
+    is_synced "$rel" || continue
+    is_protected "$rel" && continue
+    # Case-insensitive file systems: a case-only rename leaves the same file in the
+    # source tree; deleting it would remove the new copy.
+    [ -e "$SRC/$rel" ] && continue
+    live="$CLAUDE_DIR/$rel"
+    { [ -f "$live" ] && [ ! -L "$live" ]; } || continue
+    has_line "$DEL_SEEN" "$rel" && continue
+    DEL_SEEN="$DEL_SEEN$rel
+"
+    if matches_ref "$BASELINE" "$rel" || matches_ref "$APPLIED" "$rel"; then
+      record DELETE "$rel"
+    else
+      echo "KEEP $rel (edited live)"
+      KEEP_N=$((KEEP_N + 1))
+    fi
+  done < <(G diff --name-status -z -M "$1" "$TARGET" -- .claude)
+}
+
+# ---- 6. settings.json merge ---------------------------------------------------------
+
+# jq program: $src and $live are slurped arrays holding one object each.
+read -r -d '' SETTINGS_JQ <<'JQ'
+def isarr: type == "array";
+def cmdstr: ((.command // "") | tostring);
+($src[0]) as $s
+| ($live[0]) as $l
+| (if ($l.hooks | type) == "object" then $l.hooks else {} end) as $lh
+| def clean_event:
+    map(if type == "object" and ((.hooks | type) == "array")
+        then .hooks |= map(select((type == "object" and (cmdstr | contains("/.config/iterm2/cc-status"))) | not))
+        else . end)
+    | map(select((type == "object" and ((.hooks | type) == "array") and ((.hooks | length) == 0)) | not));
+  def strip_cc:
+    if (.hooks | type) == "object" then
+      .hooks |= (with_entries(if (.value | isarr) then .value |= clean_event else . end)
+                 | with_entries(select(((.value | isarr) and ((.value | length) == 0)) | not)))
+    else . end;
+  def live_herdr($ev):
+    [ (if ($lh[$ev] | isarr) then $lh[$ev][] else empty end)
+      | select(type == "object") | .hooks[]? | select(type == "object") | select(cmdstr | contains("herdr-agent-state.sh")) | .command ]
+    | first // null;
+  def herdr:
+    if (.hooks | type) == "object" then
+      .hooks |= with_entries(
+        .key as $ev
+        | if (.value | isarr) then
+            (live_herdr($ev)) as $lc
+            | if $lc == null then . else
+                .value |= map(if type == "object" and ((.hooks | type) == "array")
+                              then .hooks |= map(if type == "object" and (cmdstr | contains("herdr-agent-state.sh")) then .command = $lc else . end)
+                              else . end)
+              end
+          else . end)
+    else . end;
+  def rexcmds: [ .hooks[]? | select(type == "object") | select(cmdstr | contains("rex __internal session-start")) | .command ];
+  def add_rex:
+    if (.hooks | type) == "object" or (.hooks == null) then
+      reduce ($lh | to_entries[] | select(.value | isarr) | .key as $ev
+              | .value[] | select(type == "object" and ((.hooks | type) == "array"))
+              | select((rexcmds | length) > 0) | {ev: $ev, g: .}) as $x (.;
+        ([ (.hooks[$x.ev] // [])[] | select(type == "object") | .hooks[]? | select(type == "object") | .command? // empty ]) as $have
+        | if ($x.g | rexcmds | any(. as $c | $have | any(. == $c))) then .
+          else .hooks[$x.ev] = ((.hooks[$x.ev] // []) + [$x.g]) end)
+    else . end;
+  def keep_odd_hooks:
+    if (.hooks | type) == "object" then
+      .hooks += ($lh | with_entries(.key as $k | select((.value | isarr | not)
+                 and ((($s.hooks // {}) | type == "object" and has($k)) | not))))
+    else . end;
+  ($s | strip_cc | herdr | add_rex | keep_odd_hooks) as $base
+  | ($l | keys_unsorted | map(select(. as $k | ($s | has($k) | not)))) as $liveonly
+  | ($s | keys_unsorted | map(select(. as $k | $k != "hooks" and ($l | has($k)) and ($s[$k] != $l[$k])))) as $srcwins
+  | {merged: ($base + ($liveonly | map({key: ., value: $l[.]}) | from_entries)),
+     keepLive: $liveonly, sourceWins: $srcwins}
+JQ
+
+plan_settings() {
+  local srcf="$SRC/settings.json" live="$CLAUDE_DIR/settings.json" livein
+  SETTINGS_CHANGE=0
+  [ -f "$srcf" ] || return 0
+  jq -e 'type == "object"' "$srcf" >/dev/null 2>&1 || die 2 "source settings.json is not a JSON object"
+  livein="$live"
+  if [ -f "$live" ]; then
+    jq -e 'type == "object"' "$live" >/dev/null 2>&1 || die 2 "live settings.json is not a valid JSON object: $live"
+  else
+    echo '{}' > "$TMP/empty-settings.json"; livein="$TMP/empty-settings.json"
+  fi
+  jq -n --slurpfile src "$srcf" --slurpfile live "$livein" "$SETTINGS_JQ" > "$TMP/settings.result" 2>"$TMP/jq.err" \
+    || die 2 "settings.json merge failed: $(head -1 "$TMP/jq.err")"
+  jq '.merged' "$TMP/settings.result" > "$TMP/settings.merged.json"
+  local k
+  while IFS= read -r k; do [ -n "$k" ] && echo "KEEP-LIVE-KEY $k"; done < <(jq -r '.keepLive[]' "$TMP/settings.result")
+  while IFS= read -r k; do [ -n "$k" ] && echo "SOURCE-WINS $k"; done < <(jq -r '.sourceWins[]' "$TMP/settings.result")
+  jq -S . "$TMP/settings.merged.json" > "$TMP/settings.merged.sorted"
+  if [ -f "$live" ]; then
+    jq -S . "$live" > "$TMP/settings.live.sorted"
+    if cmp -s "$TMP/settings.merged.sorted" "$TMP/settings.live.sorted"; then
+      echo "settings.json: no change"
+      return 0
+    fi
+    SETTINGS_CHANGE=1
+    echo "UPDATE settings.json"
+    printf '%s\n' settings.json >> "$TMP/backup.list"
+    diff -u -L "live/settings.json" -L "merged/settings.json" "$TMP/settings.live.sorted" "$TMP/settings.merged.sorted"
+  else
+    SETTINGS_CHANGE=1
+    echo "NEW settings.json"
+  fi
+  return 0
+}
+
+# ---- 7. knowledge/sfn-failure-patterns.md -------------------------------------------
+
+sfn_headings() { # file
+  awk '/^## /{ sub(/[[:space:]]+$/, ""); if (!seen[$0]++) print }' "$1"
+}
+sfn_section() { # file heading
+  SFN_H="$2" awk '/^## /{ sub(/[[:space:]]+$/, ""); p = ($0 == ENVIRON["SFN_H"]) } p { print }' "$1"
+}
+
+has_line() { # multi-line-text line (exact whole-line match, no globbing)
+  local nl='
+'
+  case "$nl$1$nl" in *"$nl$2$nl"*) return 0 ;; esac
+  return 1
+}
+
+plan_sfn() {
+  local srcf="$SRC/$SFN_REL" live="$CLAUDE_DIR/$SFN_REL" h src_h live_h
+  : > "$TMP/sfn.append"
+  [ -f "$srcf" ] || return 0
+  if [ ! -f "$live" ]; then
+    echo "NEW $SFN_REL"
+    NEW_N=$((NEW_N + 1))
+    SFN_COPY_WHOLE=1
+    return 0
+  fi
+  src_h=$(sfn_headings "$srcf"); live_h=$(sfn_headings "$live")
+  while IFS= read -r h; do
+    [ -n "$h" ] || continue
+    if ! has_line "$live_h" "$h"; then
+      echo "APPEND sfn $h"
+      SFN_APPEND_N=$((SFN_APPEND_N + 1))
+      printf '%s\n' "$h" >> "$TMP/sfn.append"
+    elif [ "$(sfn_section "$srcf" "$h")" != "$(sfn_section "$live" "$h")" ]; then
+      echo "DIFFERS sfn $h"
+      SFN_DIFFERS_N=$((SFN_DIFFERS_N + 1))
+    fi
+  done <<EOF
+$src_h
+EOF
+  while IFS= read -r h; do
+    [ -n "$h" ] || continue
+    has_line "$src_h" "$h" || echo "LIVE-ONLY sfn $h (back-port to dotfiles)"
+  done <<EOF
+$live_h
+EOF
+  [ "$SFN_APPEND_N" -gt 0 ] && printf '%s\n' "$SFN_REL" >> "$TMP/backup.list"
+  return 0
+}
+
+# ---- 8. apply -----------------------------------------------------------------------
+
+make_backup() {
+  BACKUP_PATH=""
+  local list="$TMP/backup.existing" p
+  : > "$list"
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    { [ -e "$CLAUDE_DIR/$p" ] || [ -L "$CLAUDE_DIR/$p" ]; } && printf '%s\n' "$p" >> "$list"
+  done < <(sort -u "$TMP/backup.list")
+  if [ ! -s "$list" ]; then
+    echo "BACKUP none (nothing pre-exists)"
+    return 0
+  fi
+  mkdir -p "$CLAUDE_DIR/backups" || die 2 "cannot create $CLAUDE_DIR/backups"
+  local stamp base n=1
+  stamp=$(date +%Y-%m-%d-%H%M%S)
+  base="$CLAUDE_DIR/backups/config-pre-dotfiles-sync-$stamp"
+  BACKUP_PATH="$base.tgz"
+  while [ -e "$BACKUP_PATH" ]; do n=$((n + 1)); BACKUP_PATH="$base-$n.tgz"; done
+  tar -czf "$BACKUP_PATH" -C "$CLAUDE_DIR" -T "$list" 2>"$TMP/tar.err" \
+    || { rm -f "$BACKUP_PATH"; die 2 "backup failed, nothing changed: $(head -1 "$TMP/tar.err")"; }
+  echo "BACKUP $BACKUP_PATH"
+}
+
+apply_copy() {
+  local d f extra
+  mkdir -p "$CLAUDE_DIR" || die 2 "cannot create $CLAUDE_DIR"
+  for d in $SYNC_DIRS; do
+    [ -d "$SRC/$d" ] || continue
+    mkdir -p "$CLAUDE_DIR/$d" || die 2 "cannot create $CLAUDE_DIR/$d"
+    extra=$(dir_excludes "$d")
+    # Files planned as KEEP (edited live) are excluded, as patterns anchored at the
+    # transfer root with glob characters escaped; works with rsync 3 and openrsync.
+    awk -v pre="$d/" 'index($0, pre) == 1 {
+         p = substr($0, length(pre) + 1); gsub(/[\\*?[]/, "\\\\&", p); print "/" p }' \
+      "$TMP/keep.list" > "$TMP/keep.excl"
+    # shellcheck disable=SC2086
+    rsync -ac $COMMON_EXCL $extra --exclude-from="$TMP/keep.excl" "$SRC/$d/" "$CLAUDE_DIR/$d/" 2>"$TMP/rsync.err" \
+      || die 2 "rsync failed for $d: $(head -1 "$TMP/rsync.err")"
+  done
+  for f in $SYNC_FILES; do
+    [ -f "$SRC/$f" ] || continue
+    has_line "$(cat "$TMP/keep.list")" "$f" && continue
+    # shellcheck disable=SC2086
+    rsync -ac $COMMON_EXCL "$SRC/$f" "$CLAUDE_DIR/$f" 2>"$TMP/rsync.err" \
+      || die 2 "rsync failed for $f: $(head -1 "$TMP/rsync.err")"
+  done
+}
+
+apply_deletes() {
+  [ -s "$TMP/delete.list" ] || return 0
+  local rel dir
+  while IFS= read -r rel; do
+    rm -f "$CLAUDE_DIR/$rel" || die 2 "cannot delete $CLAUDE_DIR/$rel"
+    dir=$(dirname "$rel")
+    while [ "$dir" != "." ] && [ "$dir" != "/" ]; do
+      rmdir "$CLAUDE_DIR/$dir" 2>/dev/null || break
+      dir=$(dirname "$dir")
+    done
+  done < "$TMP/delete.list"
+}
+
+apply_settings() {
+  [ "$SETTINGS_CHANGE" -eq 1 ] || return 0
+  local live="$CLAUDE_DIR/settings.json" tmp
+  tmp=$(mktemp "$CLAUDE_DIR/.settings.json.XXXXXX") || die 2 "cannot create a temp file in $CLAUDE_DIR"
+  # cp -p only to carry the old file's mode onto the temp file; its content is
+  # then replaced. Every step is checked so a failed one never reaches the mv.
+  if [ -f "$live" ]; then
+    if ! cp -p "$live" "$tmp"; then rm -f "$tmp"; die 2 "cannot copy the mode of $live"; fi
+  fi
+  if ! cat "$TMP/settings.merged.json" > "$tmp"; then rm -f "$tmp"; die 2 "cannot write $live"; fi
+  if ! mv -f "$tmp" "$live"; then rm -f "$tmp"; die 2 "cannot write $live"; fi
+}
+
+apply_sfn() {
+  local srcf="$SRC/$SFN_REL" live="$CLAUDE_DIR/$SFN_REL" tmp h
+  if [ "${SFN_COPY_WHOLE:-0}" -eq 1 ]; then
+    if ! mkdir -p "$CLAUDE_DIR/knowledge"; then die 2 "cannot create $CLAUDE_DIR/knowledge"; fi
+    if ! cp -p "$srcf" "$live"; then die 2 "cannot write $live"; fi
+    return 0
+  fi
+  [ -s "$TMP/sfn.append" ] || return 0
+  tmp=$(mktemp "$CLAUDE_DIR/knowledge/.sfn.XXXXXX") || die 2 "cannot create a temp file in $CLAUDE_DIR/knowledge"
+  # cp -p carries the content and the mode; the sections are appended to the copy.
+  if ! cp -p "$live" "$tmp"; then rm -f "$tmp"; die 2 "cannot copy $live"; fi
+  if [ -n "$(tail -c1 "$live")" ]; then
+    if ! printf '\n' >> "$tmp"; then rm -f "$tmp"; die 2 "cannot write $live"; fi
+  fi
+  while IFS= read -r h; do
+    if ! printf '\n%s\n' "$(sfn_section "$srcf" "$h")" >> "$tmp"; then rm -f "$tmp"; die 2 "cannot write $live"; fi
+  done < "$TMP/sfn.append"
+  if ! mv -f "$tmp" "$live"; then rm -f "$tmp"; die 2 "cannot write $live"; fi
+}
+
+# Hook files named by a command: $HOME/.claude/hooks/X, ${HOME}/..., ~/..., an
+# absolute path ending /.claude/hooks/X (bare or quoted), or $CLAUDE_DIR/hooks/X.
+read -r -d '' HOOKS_JQ <<'JQ'
+[ .. | objects | select(has("command")) | .command | strings
+  | (split($cd + "/hooks/") | join("$HOME/.claude/hooks/"))
+  | scan("(?:\\$HOME|\\$\\{HOME\\}|~|/[^ \\x27\"]*)/\\.claude/hooks/([A-Za-z0-9._-]+)") | .[0] ]
+| unique | .[]
+JQ
+
+# Hook files referenced by settings.json commands must exist under CLAUDE_DIR/hooks.
+check_hooks() {
+  HOOK_BAD=0
+  local live="$CLAUDE_DIR/settings.json" x
+  [ -f "$live" ] || return 0
+  while IFS= read -r x; do
+    [ -n "$x" ] || continue
+    if [ ! -e "$CLAUDE_DIR/hooks/$x" ]; then
+      echo "MISSING-HOOK $x"
+      HOOK_BAD=1
+    fi
+  done < <(jq -r --arg cd "$CLAUDE_DIR" "$HOOKS_JQ" "$live")
+}
+
+run_suites() {
+  TESTS_FAILED=0
+  local t name rc found=0
+  for t in "$CLAUDE_DIR"/bin/tests/*.sh; do
+    [ -f "$t" ] || continue
+    found=1
+    name=$(basename "$t")
+    # The suites must not see the CLAUDE_DIR/DOTFILES_DIR that point this run at its
+    # live dir; they pick their own.
+    env -u CLAUDE_DIR -u DOTFILES_DIR bash "$t" > "$TMP/test.out" 2>&1 < /dev/null
+    rc=$?
+    if [ "$rc" -eq 0 ]; then
+      echo "TEST $name PASS (exit 0)"
+    else
+      echo "TEST $name FAIL (exit $rc)"
+      tail -10 "$TMP/test.out" | sed 's/^/    /'
+      TESTS_FAILED=1
+    fi
+  done
+  [ "$found" -eq 1 ] || echo "TEST none (no $CLAUDE_DIR/bin/tests/*.sh)"
+}
+
+# write_state LAST APPLIED : last= is the baseline this run used ($BASELINE while held
+# back, $TARGET once advanced; omitted only when the run truly had none);
+# applied= is the target of the last --apply that ran, advanced or not.
+write_state() {
+  local tmp
+  mkdir -p "$CLAUDE_DIR" || die 2 "cannot create $CLAUDE_DIR"
+  tmp=$(mktemp "$CLAUDE_DIR/.dotfiles-sync-state.XXXXXX") || die 2 "cannot write the state file"
+  if [ -n "$1" ]; then
+    if ! printf 'last=%s\n' "$1" > "$tmp"; then rm -f "$tmp"; die 2 "cannot write the state file"; fi
+  fi
+  if ! printf 'applied=%s\n' "$2" >> "$tmp"; then rm -f "$tmp"; die 2 "cannot write the state file"; fi
+  if ! mv -f "$tmp" "$CLAUDE_DIR/$STATE_NAME"; then rm -f "$tmp"; die 2 "cannot write the state file"; fi
+}
+
+# ---- main ---------------------------------------------------------------------------
+
+# add_force PATH : queue a --force-update path, without any leading ./
+add_force() {
+  local p="$1"
+  while [ "${p#./}" != "$p" ]; do p="${p#./}"; done
+  FORCE_LIST="$FORCE_LIST$p
+"
+}
+
+main() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --apply) APPLY=1 ;;
+      --no-tests) NO_TESTS=1 ;;
+      --ref)
+        if [ $# -lt 2 ] || [ -z "$2" ]; then die_usage "--ref needs a branch"; fi
+        REF_ARG="$2"; shift ;;
+      --ref=?*) REF_ARG="${1#--ref=}" ;;
+      --since)
+        if [ $# -lt 2 ] || [ -z "$2" ]; then die_usage "--since needs a sha"; fi
+        SINCE_ARG="$2"; shift ;;
+      --since=?*) SINCE_ARG="${1#--since=}" ;;
+      --force-update)
+        if [ $# -lt 2 ] || [ -z "$2" ]; then die_usage "--force-update needs a path"; fi
+        add_force "$2"; shift ;;
+      --force-update=?*) add_force "${1#--force-update=}" ;;
+      -h|--help) usage; exit 0 ;;
+      *) die_usage "unknown argument: $1" ;;
+    esac
+    shift
+  done
+  local c
+  for c in git rsync jq tar cmp; do
+    command -v "$c" >/dev/null 2>&1 || die 2 "required tool not found on PATH: $c"
+  done
+
+  TMP=$(mktemp -d "${TMPDIR:-/tmp}/dotfiles-sync.XXXXXX") || die 2 "cannot create a temp dir"
+  trap cleanup EXIT
+  if [ "$APPLY" -eq 1 ]; then
+    mkdir -p "$CLAUDE_DIR" || die 2 "cannot create $CLAUDE_DIR"
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+      die 2 "another --apply holds the lock $LOCK_DIR (remove that directory if no run is active)"
+    fi
+    LOCK_OWNED=1
+  fi
+  mkdir -p "$TMP/empty"
+  : > "$TMP/backup.list"; : > "$TMP/delete.list"; : > "$TMP/keep.list"
+  FORCE_USED=""
+  SFN_COPY_WHOLE=0
+
+  resolve_source
+  resolve_baseline
+  plan_copy
+  plan_deletes
+  plan_live_only
+  plan_settings
+  plan_sfn
+
+  local conflicts=$((KEEP_N + SFN_DIFFERS_N)) sflag=same bshort=none
+  [ "$SETTINGS_CHANGE" -eq 1 ] && sflag=change
+  [ -n "$BASELINE" ] && bshort=$(G rev-parse --short "$BASELINE")
+  echo "SUMMARY new=$NEW_N update=$UPD_N delete=$DEL_N keep=$KEEP_N settings=$sflag sfn-append=$SFN_APPEND_N live_only=$LIVE_ONLY_N conflicts=$conflicts target=$(G rev-parse --short "$TARGET") baseline=$bshort"
+
+  if [ "$APPLY" -eq 0 ]; then
+    [ "$conflicts" -gt 0 ] && exit 2
+    exit 0
+  fi
+
+  make_backup
+  # Record what is about to be copied before copying, so even a run that dies half
+  # way leaves a state where files at either version are recognised as untouched.
+  write_state "$BASELINE" "$TARGET"
+  apply_copy
+  apply_deletes
+  apply_settings
+  apply_sfn
+  check_hooks
+  echo "APPLIED"
+
+  TESTS_FAILED=0
+  [ "$NO_TESTS" -eq 1 ] || run_suites
+
+  if [ "$conflicts" -eq 0 ] && [ "$HOOK_BAD" -eq 0 ] && [ "$TESTS_FAILED" -eq 0 ]; then
+    write_state "$TARGET" "$TARGET"
+    echo "STATE last=$TARGET"
+  else
+    echo "STATE not advanced (conflicts=$conflicts missing-hooks=$HOOK_BAD tests-failed=$TESTS_FAILED); applied=$TARGET recorded"
+  fi
+  [ "$TESTS_FAILED" -eq 0 ] || exit 1
+  { [ "$conflicts" -gt 0 ] || [ "$HOOK_BAD" -ne 0 ]; } && exit 2
+  exit 0
+}
+
+main "$@"
