@@ -23,3 +23,17 @@ To restore one, move it back. For example: `git mv .claude/archive/commands/flee
   - The `micro-status` MCP server was removed from `~/.claude.json`, and its registration block from `hooks/session-env-setup.sh`.
   - The git-ignored `bin/micro-status-mcp` binary (18 MB) can be deleted.
   - To bring the mailbox back, restore this file, the three mailbox commands and the hook block, then `claude mcp add micro-status --transport http http://127.0.0.1:7878/mcp -s user`.
+
+## 2026-12-07 prune
+
+Moved here on 2026-12-07 after a second usage audit (transcripts 2026-03-27 to 2026-12-07):
+
+- `routines/` (01-stuck-deploy-sweep, 02-pr-on-open-review, 03-nightly-adr-drift, README): no cloud scheduled tasks exist, and `bin/pr-review-queue` does the PR-open reviews that 02-pr-on-open-review described.
+- `commands/verify-premise.md`: `/verify-premise` was never typed in that window, while the `premise-verifier` agent is dispatched directly. `CLAUDE.md` now says to dispatch the agent.
+- `hooks/herdr-agent-state.sh`: herdr was replaced by Rex, and its last state write was 2026-09-15. The SessionStart hook group was removed from `settings.json`, and the herdr preservation was removed from `bin/dotfiles-sync`. A live `settings.json` that still has the herdr hook has it dropped on the next sync, like any other live-only hook.
+
+To restore one, move it back. For example: `git mv .claude/archive/routines .claude/routines`, `git mv .claude/archive/commands/verify-premise.md .claude/commands/`, or `git mv .claude/archive/hooks/herdr-agent-state.sh .claude/hooks/`. For herdr, also re-add the SessionStart hook group (matcher `*`, `[ -x "$HOME/.claude/hooks/herdr-agent-state.sh" ] && bash "$HOME/.claude/hooks/herdr-agent-state.sh" session || true`, timeout 10) to `settings.json`. The herdr jq preservation in `bin/dotfiles-sync` is in git history.
+
+Not in the repo: the `micro-status` MCP registration had reappeared in `~/.claude.json` and was removed again. It is live-only.
+
+The tmux hooks (`tmux-on-*`) were deliberately kept.

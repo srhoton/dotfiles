@@ -103,7 +103,7 @@ Language and tool rules live in `~/.claude/rules/` and load when matching files 
 - `commands/review.md` Step 5 is authoritative for the fix-loop budget: hard cap of 2 fix iterations, diff-growth tripwire, and descope escalation via `AskUserQuestion`. Stopping at that cap is required behavior under "Escalate instead of grinding" — not premature stopping.
 
 ### Premise Verification
-- Before drafting any plan that names a service, file, library version, or commit SHA you don't already know exists in this repo, run `/verify-premise` (or invoke the `premise-verifier` agent directly). If the referenced target is not actually present or current, stop and report — do not build a plan against a phantom target.
+- Before drafting any plan that names a service, file, library version, or commit SHA you don't already know exists in this repo, dispatch the `premise-verifier` agent. If the referenced target is not actually present or current, stop and report — do not build a plan against a phantom target.
 - Mandatory for: cross-service/cross-repo features, "look at how X uses Y" exploration that quotes a specific symbol, integration plans referencing a service the current repo has no obvious dependency on, and any task quoting a published library version or commit SHA.
 - Before analyzing a repo as evidence of current behavior, run `gh repo view <org>/<repo> --json isArchived,pushedAt`. An archived repo (e.g. `unt-type-svc`) is not the source of truth — say it is archived and ask which repo replaced it.
 
