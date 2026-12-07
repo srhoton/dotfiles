@@ -208,17 +208,15 @@ lacks "4 no DELETE for protected paths" "$OUT" "DELETE"
 
 # ---- 5. settings.json merge -----------------------------------------------------------
 mkenv
-# shellcheck disable=SC2016 # $HOME stays literal: it is the text of a hook command
-HERDR_SRC='[ -x "$HOME/.claude/hooks/herdr-agent-state.sh" ] && bash "$HOME/.claude/hooks/herdr-agent-state.sh" session || true'
+# A retired herdr hook can still sit in a live settings.json: it must be dropped, not resurrected.
 HERDR_LIVE="bash '$C/hooks/herdr-agent-state.sh' session"
 REX_CMD="/bin/sh -c 'rex __internal session-start --agent claude 2>/dev/null || true'"
-jq -n --arg herdr "$HERDR_SRC" '{
+jq -n '{
   model: "src-model", theme: "same", env: {A: "1"},
   hooks: {
     srcFlag: false,
     SessionStart: [
       {hooks: [{type: "command", command: "bash $HOME/.claude/hooks/a.sh"}]},
-      {matcher: "*", hooks: [{type: "command", command: $herdr}]},
       {hooks: [{type: "command", command: "/Users/someone/.config/iterm2/cc-status"}]}
     ],
     Stop: [{hooks: [{type: "command", command: "/Users/someone/.config/iterm2/cc-status"}]}],
@@ -242,7 +240,6 @@ mkdir -p "$D/.claude"
 cp "$WORK/src-settings.json" "$D/.claude/settings.json"
 put .claude/hooks/a.sh "echo a"
 put .claude/hooks/notify.sh "echo n"
-put .claude/hooks/herdr-agent-state.sh "echo herdr"
 publish "settings"
 cp "$WORK/live-settings.json" "$C/settings.json"
 ds
@@ -262,9 +259,7 @@ eq "5 merged has no cc-status hook" "$(jq '[.. | .command? // empty | select(con
 eq "5 an event left empty is dropped" "$(jq '.hooks | has("Stop")' "$S")" false
 # shellcheck disable=SC2016 # $HOME stays literal: it is the text of a hook command
 eq "5 a group left empty is dropped, the other hook stays" "$(jq -c '[.hooks.Notification[].hooks[].command]' "$S")" '["bash $HOME/.claude/hooks/notify.sh"]'
-eq "5 herdr command is the live one" "$(jq -r '[.hooks.SessionStart[].hooks[].command | select(contains("herdr-agent-state.sh"))] | .[]' "$S")" "$HERDR_LIVE"
-eq "5 exactly one herdr hook" "$(jq '[.hooks.SessionStart[].hooks[].command | select(contains("herdr-agent-state.sh"))] | length' "$S")" 1
-eq "5 the source herdr group keeps its matcher" "$(jq -r '[.hooks.SessionStart[] | select(.matcher == "*")] | length' "$S")" 1
+eq "5 a live-only herdr hook is dropped, not preserved" "$(jq '[.. | .command? // empty | select(contains("herdr-agent-state.sh"))] | length' "$S")" 0
 eq "5 rex hook group appended exactly once" "$(jq '[.hooks.SessionStart[].hooks[].command | select(contains("rex __internal session-start"))] | length' "$S")" 1
 eq "5 rex hook keeps its timeout" "$(jq '[.hooks.SessionStart[].hooks[] | select(.command | contains("rex __internal")) | .timeout] | .[0]' "$S")" 5
 # shellcheck disable=SC2016 # $HOME stays literal: it is the text of a hook command

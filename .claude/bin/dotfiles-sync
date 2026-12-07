@@ -61,9 +61,8 @@
 #                               .trash, .ruff_cache, .pytest_cache, .mypy_cache,
 #                               node_modules and .git directories.
 #   settings.json               merged, never rsynced: the source is the base, iTerm
-#                               cc-status hooks are removed, the live herdr hook
-#                               command and the live rex session-start hook groups
-#                               are kept. KEEP-LIVE-KEY <k> (key only in live, kept)
+#                               cc-status hooks are removed, the live rex
+#                               session-start hook groups are kept. KEEP-LIVE-KEY <k> (key only in live, kept)
 #                               and SOURCE-WINS <k> (differs, source used) are listed;
 #                               a unified diff is shown when it would change.
 #   sfn <heading>               knowledge/sfn-failure-patterns.md is merged by "## "
@@ -462,23 +461,6 @@ def cmdstr: ((.command // "") | tostring);
       .hooks |= (with_entries(if (.value | isarr) then .value |= clean_event else . end)
                  | with_entries(select(((.value | isarr) and ((.value | length) == 0)) | not)))
     else . end;
-  def live_herdr($ev):
-    [ (if ($lh[$ev] | isarr) then $lh[$ev][] else empty end)
-      | select(type == "object") | .hooks[]? | select(type == "object") | select(cmdstr | contains("herdr-agent-state.sh")) | .command ]
-    | first // null;
-  def herdr:
-    if (.hooks | type) == "object" then
-      .hooks |= with_entries(
-        .key as $ev
-        | if (.value | isarr) then
-            (live_herdr($ev)) as $lc
-            | if $lc == null then . else
-                .value |= map(if type == "object" and ((.hooks | type) == "array")
-                              then .hooks |= map(if type == "object" and (cmdstr | contains("herdr-agent-state.sh")) then .command = $lc else . end)
-                              else . end)
-              end
-          else . end)
-    else . end;
   def rexcmds: [ .hooks[]? | select(type == "object") | select(cmdstr | contains("rex __internal session-start")) | .command ];
   def add_rex:
     if (.hooks | type) == "object" or (.hooks == null) then
@@ -494,7 +476,7 @@ def cmdstr: ((.command // "") | tostring);
       .hooks += ($lh | with_entries(.key as $k | select((.value | isarr | not)
                  and ((($s.hooks // {}) | type == "object" and has($k)) | not))))
     else . end;
-  ($s | strip_cc | herdr | add_rex | keep_odd_hooks) as $base
+  ($s | strip_cc | add_rex | keep_odd_hooks) as $base
   | ($l | keys_unsorted | map(select(. as $k | ($s | has($k) | not)))) as $liveonly
   | ($s | keys_unsorted | map(select(. as $k | $k != "hooks" and ($l | has($k)) and ($s[$k] != $l[$k])))) as $srcwins
   | {merged: ($base + ($liveonly | map({key: ., value: $l[.]}) | from_entries)),
