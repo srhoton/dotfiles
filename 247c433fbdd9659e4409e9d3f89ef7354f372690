@@ -1,0 +1,5 @@
+Root cause evidence: pane env has REX_BLOCK/REX_SERVER/REX_BIN_DIR, no REX_SESSION (rex 1.0.1, api_revision 31).
+Tests: all bin/tests suites pass (rex-env 42, pr-review-queue 36, deliver-session 383, pr-fix-queue 70, local-implement 0 FAIL).
+Mutation probes: REX_BLOCK branch removed -> 17/20/16/19 fails; silent-fallback mutant -> 14/12/13/13 fails.
+Live dry-run from a Rex pane: deliver-session --dry-run prints rex split -s session:... -b block:...
+Review: 2 review-fanout rounds, 1 fix round, 0 CRITICAL/HIGH; diff 8 files +401/-42 -> 9 files +613/-42 (new pr-review-queue suite).
