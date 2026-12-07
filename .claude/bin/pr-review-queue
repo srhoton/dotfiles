@@ -21,12 +21,15 @@
 #     uncommitted changes are never touched and several PRs of one repo can
 #     be reviewed at once
 #   - inside tmux: one new window per PR, named <repo>#<PR#>, running claude.
-#     Inside Rex ($REX_SESSION set, $TMUX not): one new background Rex tab per PR
-#     with the same name (`rex window new --focus=false`; $REX_BIN overrides `rex`).
+#     Inside Rex ($REX_BLOCK or $REX_SESSION set, $TMUX not): one new background Rex
+#     tab per PR with the same name (`rex window new --focus=false`; $REX_BIN overrides
+#     `rex`). Rex 1.0.1 sets only $REX_BLOCK; its session is resolved with
+#     `rex window ls -s $REX_BLOCK --json` (an explicit $REX_SESSION wins), and a
+#     failure to resolve it exits 1 before anything starts.
 #     Elsewhere: the sessions run one after another in this terminal.
 #     tmux wins over Rex when both are set, since tmux is the innermost multiplexer.
 #     A rex failure is reported as FAILED; it never falls back to running in this
-#     terminal.
+#     terminal. Test hook: $REX_ENV_LIB is the lib/rex_env.sh to source instead.
 #
 # The head SHA is recorded at launch in ~/.claude/state/pr-review-queue.json;
 # a PR is not launched again until its head moves (or -f). The script cannot
@@ -331,19 +334,30 @@ if [ -z "$PLAN" ]; then
 fi
 
 # Multiplexer: tmux when $TMUX is set (checked first: tmux run inside a Rex pane
-# inherits $REX_* too), else Rex when $REX_SESSION is set, else none (sequential).
+# inherits $REX_* too), else Rex when $REX_SESSION or $REX_BLOCK is set (Rex 1.0.1
+# exports only the block; lib/rex_env.sh resolves its session), else none (sequential).
+# A block whose session cannot be resolved exits 1: it never falls back to sequential.
 REX_CMD="${REX_BIN:-rex}"
 IN_TMUX=0
 MUX=none
 if [ -n "${TMUX:-}" ] && command -v tmux >/dev/null 2>&1; then
   IN_TMUX=1; MUX=tmux
-elif [ -n "${REX_SESSION:-}" ]; then
-  if ! command -v "$REX_CMD" >/dev/null 2>&1; then
-    echo "pr-review-queue: REX_SESSION is set but '$REX_CMD' was not found; running sequentially" >&2
-  elif ! command -v jq >/dev/null 2>&1; then
-    echo "pr-review-queue: 'jq' is required in Rex mode" >&2; exit 1
-  else
-    MUX=rex
+else
+  # realpath-style lookup so a symlinked or PATH-invoked script still finds lib/.
+  REX_ENV_LIB="${REX_ENV_LIB:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")" && pwd)/lib/rex_env.sh}"
+  # shellcheck source=lib/rex_env.sh
+  . "$REX_ENV_LIB" || { echo "pr-review-queue: cannot read $REX_ENV_LIB" >&2; exit 1; }
+  rex_resolve_session pr-review-queue; rrc=$?
+  if [ "$rrc" -eq 0 ]; then
+    if ! command -v "$REX_CMD" >/dev/null 2>&1; then
+      echo "pr-review-queue: REX_SESSION is set but '$REX_CMD' was not found; running sequentially" >&2
+    elif ! command -v jq >/dev/null 2>&1; then
+      echo "pr-review-queue: 'jq' is required in Rex mode" >&2; exit 1
+    else
+      MUX=rex
+    fi
+  elif [ "$rrc" -ne 1 ]; then
+    exit 1
   fi
 fi
 

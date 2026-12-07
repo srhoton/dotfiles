@@ -7,7 +7,8 @@
 # Outside tmux (or with --new-session) a tmux session named after the ticket key is
 # created in ~/git/<repo>. Inside tmux ($TMUX set) a new pane is split off the
 # current window instead, and the current session is left alone. Inside Rex
-# ($REX_SESSION set, $TMUX not) the same happens with Rex panes and sessions: see
+# (inside Rex: $REX_BLOCK or $REX_SESSION set, $TMUX not) the same happens with Rex
+# panes and sessions: see
 # "Rex mode" below. Claude runs on Opus
 # in plan mode with its own session name set to the key, and /deliver <url> is
 # submitted as the first prompt. Nothing is typed into the pane: every setting is a
@@ -59,9 +60,11 @@
 #
 # Multiplexer choice: $TMUX set (and tmux present) means tmux, because tmux started
 # inside a Rex pane inherits $REX_* and is the innermost multiplexer. Else
-# $REX_SESSION set means Rex. Else a new tmux session is created, as above.
+# $REX_SESSION or $REX_BLOCK set means Rex (Rex 1.0.1 exports only $REX_BLOCK into a
+# pane; the session is then resolved with `rex window ls -s $REX_BLOCK --json`, and an
+# explicit $REX_SESSION wins). Else a new tmux session is created, as above.
 #
-# Rex mode ($REX_SESSION set, $TMUX not):
+# Rex mode (inside Rex, $TMUX not):
 #   Pane mode: every Rex session is searched (`rex block ls`) for a block labelled
 #   <KEY>; if one exists it is focused with `rex focus` (with --detach only a message
 #   is printed). Else a Rex session labelled <KEY> is selected, as below. Else
@@ -77,14 +80,18 @@
 # Exit codes: 0 ok, 1 invalid ticket or repo (not a bare name, missing, not a git
 # work tree), 3 usage error or tmux/rex/jq/git not found (tmux is only needed in
 # tmux mode, rex and jq only in Rex mode), 4 tmux or rex failed to create the
-# session or pane, to list panes or blocks, or to switch to / select it.
+# session or pane, to list panes or blocks, to switch to / select it, or (with only
+# $REX_BLOCK set) to resolve the block's session.
 #
 # Environment (also the test hooks):
 #   DELIVER_SESSION_GIT_ROOT  directory holding the repos (default $HOME/git)
 #   TMUX_BIN                  command to run instead of `tmux`
 #   REX_BIN                   command to run instead of `rex`
-#   REX_SESSION, REX_BLOCK    set by Rex itself: the session to work in and the block
-#                             to split. REX_CLIENT (optional) is passed as `-C`.
+#   REX_SESSION, REX_BLOCK    set by Rex itself (1.0.1: only REX_BLOCK): the session to
+#                             work in and the block to split. REX_SESSION, when set,
+#                             overrides the session resolved from the block.
+#                             REX_CLIENT (optional) is passed as `-C`.
+#   REX_ENV_LIB               test hook: path of lib/rex_env.sh to source instead
 #   CLAUDE_BIN                command to run instead of `claude`; passed to the
 #                             pane as an argument, never interpolated into a shell
 #                             string
@@ -186,8 +193,20 @@ if [ "$LOCAL" -eq 1 ]; then LOCAL_DRY="; --local would not apply: the existing p
 MUX=tmux
 if [ -n "${TMUX:-}" ] && command -v "$TMUX_CMD" >/dev/null 2>&1; then
   MUX=tmux
-elif [ -n "${REX_SESSION:-}" ]; then
-  MUX=rex
+else
+  # Inside Rex means $REX_SESSION or $REX_BLOCK (Rex 1.0.1 sets only the block); see
+  # lib/rex_env.sh. A block whose session cannot be resolved is a rex failure, never tmux.
+  # realpath-style lookup so a symlinked or PATH-invoked script still finds lib/.
+  REX_ENV_LIB="${REX_ENV_LIB:-$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")")" && pwd)/lib/rex_env.sh}"
+  # shellcheck source=lib/rex_env.sh
+  . "$REX_ENV_LIB" || { echo "deliver-session: cannot read $REX_ENV_LIB" >&2; exit 3; }
+  rex_resolve_session deliver-session; rrc=$?
+  case "$rrc" in
+    0) MUX=rex ;;
+    1) ;;
+    3) exit 3 ;;
+    *) exit 4 ;;
+  esac
 fi
 
 # ---- rex ---------------------------------------------------------------------

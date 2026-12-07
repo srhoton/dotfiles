@@ -49,10 +49,18 @@ case $1 in
   new-window) { printf 'tmux'; for a in "$@"; do printf '\x1f%s' "$a"; done; printf '\n'; } >> "$FAKE_DIR/launch.log" ;;
 esac
 EOF
+# `window ls -s <block> --json` is the block-to-session lookup used when only REX_BLOCK is set:
+# FAKE_WINDOW_OUT overrides the answer (default session session:res1), FAKE_WINDOW_RC its exit status.
+# Every such call is logged to lookups.log, so a case can tell whether the lookup ran.
 cat > "$FAKE/rex" <<'EOF'
 #!/bin/bash
 case "$1 $2" in
   "ls --json") echo '{"sessions":[]}' ;;
+  "window ls")
+    echo "$*" >> "$FAKE_DIR/lookups.log"
+    if [ "${FAKE_WINDOW_RC:-0}" != 0 ]; then echo "fake rex: window ls failed" >&2; exit "$FAKE_WINDOW_RC"; fi
+    def='{"session_id":"session:res1","windows":[]}'
+    printf '%s\n' "${FAKE_WINDOW_OUT-$def}" ;;
   "window new") { printf 'rex'; for a in "$@"; do printf '\x1f%s' "$a"; done; printf '\n'; } >> "$FAKE_DIR/launch.log" ;;
 esac
 EOF
@@ -98,10 +106,20 @@ queue() {
   case $mode in
     tmux) envs+=(TMUX=fake-tmux) ;;
     rex) envs+=(REX_SESSION=s1 REX_BIN="$FAKE/rex") ;;
+    # Rex 1.0.1: a pane has only REX_BLOCK; the session is resolved from it (fake: session:res1)
+    rexblock) envs+=(REX_BLOCK=block:b1 REX_BIN="$FAKE/rex") ;;
+    # an explicit REX_SESSION wins over the block
+    rexboth) envs+=(REX_SESSION=s1 REX_BLOCK=block:b1 REX_BIN="$FAKE/rex") ;;
+    # tmux inside a Rex pane: both TMUX and REX_BLOCK set, tmux must win
+    tmuxblock) envs+=(TMUX=fake-tmux REX_BLOCK=block:b1 REX_BIN="$FAKE/rex") ;;
+    # REX_BLOCK set but rex is not installed
+    rexblocknorex) envs+=(REX_BLOCK=block:b1 REX_BIN="$W/no-such-rex") ;;
   esac
-  OUT=$(env -u TMUX -u REX_SESSION "${envs[@]}" "$QUEUE" "$@" 2>"$W/err.txt"); RC=$?
+  # the suite may itself run inside Rex: only a mode above may set a Rex variable
+  OUT=$(env -u TMUX -u REX_SESSION -u REX_BLOCK "${envs[@]}" "$QUEUE" "$@" 2>"$W/err.txt"); RC=$?
   ERR=$(cat "$W/err.txt")
   LOG=$(tr '\037' ' ' < "$FAKE_DIR/launch.log")
+  LOOKUPS=$(cat "$FAKE_DIR/lookups.log" 2>/dev/null)
 }
 state_field() { python3 -I -c 'import json,sys
 d=json.load(open(sys.argv[1])).get(sys.argv[2])
@@ -160,6 +178,52 @@ eq "rex --local: the state records local: true" "True" "$(state_field "acme/repo
 world rexplain 7
 queue rex
 lacks "rex without --local: no --local" "$LOG" "--local"
+eq "rex (REX_SESSION): no block lookup" "" "$LOOKUPS"
+
+# Rex 1.0.1 pane: only REX_BLOCK is set. It must still open a Rex tab, in the resolved session.
+world rexblock 7
+queue rexblock --local
+eq "REX_BLOCK only: exit 0" 0 "$RC"
+eq "REX_BLOCK only: the session is looked up from the block" "window ls -s block:b1 --json" "$LOOKUPS"
+has "REX_BLOCK only: a Rex tab is opened" "$LOG" "rex window new -s session:res1 fix-repo#7"
+has "REX_BLOCK only: the tab runs /fixit 7 --local" "$LOG" "/fixit 7 --local"
+has "REX_BLOCK only: the note says Rex tab, not a sequential run" "$ERR" "in its own Rex tab"
+lacks "REX_BLOCK only: not run sequentially" "$ERR" "one after another in this terminal"
+eq "REX_BLOCK only: the state records the launch" "True" "$(state_field "acme/repo#7" local)"
+
+world rexblockfail 7
+FAKE_WINDOW_RC=1 queue rexblock --local
+eq "REX_BLOCK, lookup fails: exit 1" 1 "$RC"
+has "REX_BLOCK, lookup fails: loud error" "$ERR" "inside Rex (REX_BLOCK set) but could not resolve its session: fake rex: window ls failed"
+eq "REX_BLOCK, lookup fails: nothing launched" "" "$LOG"
+eq "REX_BLOCK, lookup fails: no state written" "no" "$([ -e "$STATE" ] && echo yes || echo no)"
+
+world rexblockbad 7
+FAKE_WINDOW_OUT='{"windows":[]}' queue rexblock --local
+eq "REX_BLOCK, answer has no session_id: exit 1" 1 "$RC"
+has "REX_BLOCK, answer has no session_id: loud error" "$ERR" "returned no session_id"
+eq "REX_BLOCK, answer has no session_id: nothing launched" "" "$LOG"
+FAKE_WINDOW_OUT='not json' queue rexblock --local
+eq "REX_BLOCK, unparsable answer: exit 1" 1 "$RC"
+has "REX_BLOCK, unparsable answer: loud error" "$ERR" "unreadable rex output"
+eq "REX_BLOCK, unparsable answer: nothing launched" "" "$LOG"
+
+world rexblocknorex 7
+queue rexblocknorex --local
+eq "REX_BLOCK, rex missing: exit 1" 1 "$RC"
+has "REX_BLOCK, rex missing: loud error" "$ERR" "inside Rex (REX_BLOCK set) but could not resolve its session"
+eq "REX_BLOCK, rex missing: not run sequentially" "" "$LOG"
+
+world rexboth 7
+queue rexboth --local
+eq "REX_SESSION and REX_BLOCK: exit 0" 0 "$RC"
+has "REX_SESSION and REX_BLOCK: the explicit session wins" "$LOG" "rex window new -s s1 fix-repo#7"
+eq "REX_SESSION and REX_BLOCK: no block lookup" "" "$LOOKUPS"
+
+world tmuxblock 7
+queue tmuxblock --local
+has "TMUX and REX_BLOCK: tmux wins" "$LOG" "tmux new-window -d -n fix-repo#7"
+eq "TMUX and REX_BLOCK: no block lookup" "" "$LOOKUPS"
 
 # ---- sequential ----
 world seq 7
