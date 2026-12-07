@@ -88,11 +88,13 @@ chmod +x "$FAKE_TMUX"
 #   ls                FAKE_REX_LS         (default: one session, session:cur)
 #   block ls -s S     FAKE_REX_BLOCKS     (default: no blocks); when FAKE_REX_BLOCKS_SESSION
 #                     is set, only that session has them, every other one has none
+#   window ls -s B    FAKE_REX_WINDOW_OUT (default: {"session_id":"session:cur","windows":[]}):
+#                     the block-to-session lookup used when only REX_BLOCK is set
 #   split             FAKE_REX_SPLIT_OUT  (default: {"block_ids":["block:new1"]}; set-but-empty
 #                     prints nothing)
 #   new               FAKE_REX_NEW_OUT    (default: {"session_id":"session:new1"})
 # FAKE_REX_RC is the exit status: of every subcommand, or only of the one named by
-# FAKE_REX_FAIL_ON (ls, block, split, new, focus, do) when that is set.
+# FAKE_REX_FAIL_ON (ls, window, block, split, new, focus, do) when that is set.
 FAKE_REX="$WORK/fake-rex"
 cat > "$FAKE_REX" <<'EOF'
 #!/bin/bash
@@ -108,8 +110,10 @@ no_blocks='{"blocks":[]}'
 def_ls='{"sessions":[{"session_id":"session:cur","label":"main"}]}'
 def_split='{"block_ids":["block:new1"]}'
 def_new='{"session_id":"session:new1"}'
+def_window='{"session_id":"session:cur","windows":[]}'
 case "$sub" in
   ls) printf '%s\n' "${FAKE_REX_LS-$def_ls}" ;;
+  window) printf '%s\n' "${FAKE_REX_WINDOW_OUT-$def_window}" ;;
   block)
     sid=""
     for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[$i]}" = "-s" ] && sid="${args[$((i + 1))]}"; done
@@ -613,10 +617,64 @@ new_case x16
 DS_TMUX="$WORK/no-such-tmux" REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841
 assert_eq "rex mode needs no tmux - exit 0" 0 "$RC"
 assert_eq "rex mode needs no tmux - split ran" 1 "$(rcalls split)"
+
+# Rex 1.0.1 sets only REX_BLOCK in a pane: the session is resolved from the block.
 new_case x16b
-REX_BLOCK="$RB" run_ds myrepo HUB-841 --detach
-assert_eq "REX_BLOCK alone does not select rex - tmux session created" 1 "$(calls new-session)"
-assert_eq "REX_BLOCK alone does not select rex - zero rex calls" 0 "$(rtotal)"
+REX_BLOCK="$RB" FAKE_REX_WINDOW_OUT='{"session_id":"session:res1","windows":[]}' run_ds myrepo HUB-841 --detach
+assert_eq "REX_BLOCK only - exit 0" 0 "$RC"
+assert_eq "REX_BLOCK only - session looked up from the block" "[window][ls][-s][$RB][--json]" "$(rline_of window)"
+assert_eq "REX_BLOCK only - split uses the resolved session and the block" \
+  "[split][-s][session:res1][-b][$RB][--split=right][--label][HUB-841][-c][$GIT_ROOT/myrepo][--shell=none][--focus=false][--json]$RX_TAIL" "$(rline_of split)"
+assert_eq "REX_BLOCK only - lookups then split" "window ls block split" "$(rorder)"
+assert_eq "REX_BLOCK only - no tmux call" 0 "$(total_calls)"
+
+new_case x16c
+REX_BLOCK="$RB" FAKE_REX_WINDOW_OUT='{"session_id":"session:res1","windows":[]}' run_ds myrepo HUB-841 --new-session
+assert_eq "REX_BLOCK only, --new-session - exit 0" 0 "$RC"
+assert_eq "REX_BLOCK only, --new-session - rex new, no tmux" "1 0" "$(rcalls new) $(total_calls)"
+
+new_case x16d
+REX_BLOCK="$RB" FAKE_REX_WINDOW_OUT='{"session_id":"session:res1","windows":[]}' run_ds myrepo HUB-841 --dry-run
+assert_eq "REX_BLOCK only, --dry-run - exit 0" 0 "$RC"
+assert_out_has "REX_BLOCK only, --dry-run - prints the resolved split" "split -s session:res1 -b $RB --split=right --label HUB-841"
+
+new_case x16e
+REX_BLOCK="$RB" FAKE_REX_RC=1 FAKE_REX_FAIL_ON=window run_ds myrepo HUB-841
+assert_eq "REX_BLOCK, window ls fails - exit 4" 4 "$RC"
+assert_err_has "REX_BLOCK, window ls fails - loud message" "inside Rex (REX_BLOCK set) but could not resolve its session: fake rex: window failed"
+assert_eq "REX_BLOCK, window ls fails - nothing launched" "window" "$(rorder)"
+assert_eq "REX_BLOCK, window ls fails - no tmux fallback" 0 "$(total_calls)"
+
+new_case x16f
+REX_BLOCK="$RB" FAKE_REX_WINDOW_OUT='{"windows":[]}' run_ds myrepo HUB-841
+assert_eq "REX_BLOCK, no session_id in answer - exit 4" 4 "$RC"
+assert_err_has "REX_BLOCK, no session_id in answer - message" "returned no session_id"
+assert_eq "REX_BLOCK, no session_id in answer - nothing launched" "window" "$(rorder)"
+assert_eq "REX_BLOCK, no session_id in answer - no tmux fallback" 0 "$(total_calls)"
+
+new_case x16g
+REX_BLOCK="$RB" FAKE_REX_WINDOW_OUT='not json' run_ds myrepo HUB-841
+assert_eq "REX_BLOCK, unparsable answer - exit 4" 4 "$RC"
+assert_err_has "REX_BLOCK, unparsable answer - message" "unreadable rex output"
+assert_eq "REX_BLOCK, unparsable answer - no tmux fallback" 0 "$(total_calls)"
+
+new_case x16h
+DS_REX="$WORK/no-such-rex" REX_BLOCK="$RB" run_ds myrepo HUB-841
+assert_eq "REX_BLOCK, rex missing - exit 3" 3 "$RC"
+assert_err_has "REX_BLOCK, rex missing - message" "inside Rex (REX_BLOCK set) but could not resolve its session"
+assert_eq "REX_BLOCK, rex missing - no tmux fallback" 0 "$(total_calls)"
+
+new_case x16i
+REX_SESSION="session:explicit" REX_BLOCK="$RB" FAKE_REX_WINDOW_OUT='{"session_id":"session:res1","windows":[]}' run_ds myrepo HUB-841
+assert_eq "REX_SESSION wins over REX_BLOCK - exit 0" 0 "$RC"
+assert_eq "REX_SESSION wins over REX_BLOCK - no block lookup" 0 "$(rcalls window)"
+assert_eq "REX_SESSION wins over REX_BLOCK - split uses the explicit session" \
+  "[split][-s][session:explicit][-b][$RB][--split=right][--label][HUB-841][-c][$GIT_ROOT/myrepo][--shell=none][--json]$RX_TAIL" "$(rline_of split)"
+
+new_case x16j
+TMUX="$INSIDE" REX_BLOCK="$RB" run_ds myrepo HUB-841
+assert_eq "TMUX and REX_BLOCK only - tmux splits" 1 "$(calls split-window)"
+assert_eq "TMUX and REX_BLOCK only - zero rex calls (no block lookup)" 0 "$(rtotal)"
 
 # ---- 13. usage ---------------------------------------------------------------------------------------
 new_case u1
