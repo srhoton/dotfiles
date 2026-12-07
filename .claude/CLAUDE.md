@@ -49,6 +49,7 @@ Language and tool rules live in `~/.claude/rules/` and load when matching files 
 - When asked about a specific commit SHA, check if it's a squash-merge of a PR (`git log --format='%s' -1 <sha>` — look for a `(#NN)` suffix) before treating it as standalone work.
 - For stacked PRs (a child PR based on a parent PR's branch), use `~/.claude/bin/pr-stack [PR#...]` to check whether each parent is open, merged or closed, instead of hand-written `gh pr view` / `git log origin/...` checks. `--retarget` (only on the user's go-ahead) moves a child off a merged parent's spent branch onto the parent's base (not always the default branch); a child left on it strands its content.
 - For the status of several PRs across repos (a ticket's PR set, a cross-repo rollout), run one `~/.claude/bin/pr-status repo:N ...` (state, review decision, checks, mergeable, head SHA) instead of a `for r in ...; gh pr view` loop.
+- For cross-repo reads at the default branch (search, file, tree, log, JSON schema, head), use `~/.claude/bin/repo-peek` (`grep`/`cat`/`tree`/`log`/`schema`/`head`) instead of hand-written `git fetch && git show/grep origin/HEAD` loops or `gh api contents` calls.
 - If a user pastes a GitHub URL that disagrees with your local view, trust the URL and `git fetch` to reconcile — do not assume the user is mistaken.
 
 ### Environment Configuration
