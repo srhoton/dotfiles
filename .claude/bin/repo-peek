@@ -1,0 +1,1193 @@
+#!/usr/bin/env python3
+"""repo-peek: read one or many repos at their default branch without touching a working tree.
+
+Usage: repo-peek [-C GITROOT] [--ref REF] [--no-fetch] [--json] REPO... -- <op> [args]
+  grep   RE [PATHSPEC...] [-i] [-F] [--tests] [--max N]   search file contents (git grep -n -E)
+  cat    PATH[:START-END]                                  print a file, or lines START-END (1-based, inclusive)
+  tree   [PREFIX] [--depth N]                              list files; --depth collapses to directories
+  log    [--since 30d|ISO] [--path P] [-n N]               recent commits (default 20)
+  schema PATH [--required]                                 flatten a JSON Schema to path<TAB>type<TAB>required
+  head                                                     default branch, ref sha and date, local drift
+
+REPO     name (clone at <root>/name, else the GitHub repo), owner/name (the clone only if its origin
+         is owner/name, else the GitHub repo), or name- / name* (every git clone under the root whose
+         directory starts with that prefix, sorted; no match is a usage error). The root is -C, else
+         $REPO_PEEK_ROOT, else ~/git. A bare name with no clone is read from GitHub: owner fullbay,
+         except apex (fb-peo-apex) and architecture-* (fb-architecture). Owner and name may use only
+         letters, digits, `.`, `_` and `-`; anything else is a usage error.
+--ref   branch (read as origin/<branch>), sha or full ref. Default: origin/HEAD, else origin/main,
+         else origin/master. A repo with none of them is UNREADABLE.
+--no-fetch  skip `git fetch -q origin`. Otherwise each clone is fetched at most once per 10 minutes
+         (stamp files under ${XDG_CACHE_HOME:-~/.cache}/claude-bin/repo-peek); a failed fetch warns on
+         stderr (`WARN <repo>: fetch failed, reading existing <ref>`, then git's first error line)
+         and the existing ref is read. Fetches of different repos run in parallel (8 at most).
+--json   one JSON object per repo per line: repo, ref, sha, remote, op, lines|matches|entries|fields,
+         error (and notes).
+
+Output: `== <repo> @ <sha7> (<ref>)` (plus ` [remote]` for a GitHub read), then lines prefixed
+`<repo>:`; a repo that cannot be read prints `== <repo> UNREADABLE <reason>` and the others still print.
+
+grep   Lines are `repo:path:line:text`. Test paths are skipped unless --tests: any directory whose name
+       contains `test` or `Test` and any file whose name contains `test`, `Test` or `spec` (substring
+       match, so `latest.ts` is skipped too). An invalid regex is a usage error (exit 3). -F is a fixed string, -i ignores case, --max (default 200) caps
+       the lines per repo and adds `… truncated (N more)`. The PATHSPECs are git pathspecs.
+cat    With a range every line is `repo:N| text`. A START beyond the end of the file is UNREADABLE;
+       an END beyond it is clamped.
+tree   --depth N counts components below PREFIX; directories end in `/`.
+log    --since takes 30d, 12h, 2w, 6m, 1y or a date such as 2026-01-31. For a GitHub read (no clone)
+       a month counts as 30 days and a year as 365; git uses calendar months and years.
+schema Rows are `repo:path<TAB>type<TAB>required` in walk order. Objects nest as a.b, arrays as a[]
+       (tuple items a[0]), additionalProperties as a.*. `required` is yes or no within the parent
+       object, `-` for array items. Properties, items, additionalProperties, allOf (merged) and
+       anyOf/oneOf are walked; properties found only in an anyOf/oneOf branch carry a trailing `|`
+       (`no|`), and a property that is a oneOf of types shows `string|number`. $ref is followed
+       within the file (#/definitions/x, #/$defs/x, JSON pointers with ~0 ~1) and to files relative
+       to PATH (other.json#/defs/x), read from the same ref. A reference back to a schema being
+       expanded prints `path<TAB>(cycle → ref)<TAB>required` and stops; one that cannot be resolved
+       prints `(unresolved → ref: why)`, also when the target is missing, invalid JSON, binary or a
+       directory; invalid JSON in PATH itself is UNREADABLE. --required prints only the `yes` rows and
+       the rows that say the walk is incomplete. Output is capped at 5000 rows (a last row says so);
+       a walk stopped by the recursion limit has a `(depth limit)` row; both are also in --json notes.
+       A name that is only in `required` is `any`.
+head   Branch name, sha, commit date, and for a clone how far the local branch of that name is behind
+       and ahead of the ref, the checked-out branch and whether the working tree is dirty.
+
+A repo with no clone is read through gh (`GH` replaces the command, for tests): cat, tree, log and head
+use the contents/trees/commits API of the default branch; grep is `gh search code` (literal terms,
+default branch only, no line numbers: `path:-:text`) filtered by the PATHSPECs as path prefixes and by
+the test exclusion. A remote grep and log return at most 100 results; -i and -F have no effect there.
+Each limit that applies is printed after the header and listed in the --json notes.
+
+Exit 0 ok; 1 grep found nothing in any repo (and none errored); 2 some repo was UNREADABLE (or the
+root cannot be read); 3 usage, including an invalid grep regex.
+Read-only: a clone is only fetched (`git fetch -q origin`), never checked out, pulled or written to.
+Standard library only. Tests: bin/tests/repo-peek.sh.
+"""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import binascii
+import hashlib
+import json
+import os
+import posixpath
+import re
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+from urllib.parse import quote, unquote
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+from gh_prs import Failure, first_line, gh_cmd, run  # noqa: E402
+
+DEFAULT_OWNER = "fullbay"
+OWNER_EXCEPTIONS = {"apex": "fb-peo-apex"}
+OWNER_PREFIXES = (("architecture-", "fb-architecture"),)
+FETCH_TTL = 600
+FETCH_TIMEOUT = 120
+MAX_FETCH_WORKERS = 8
+DEFAULT_MAX = 200
+DEFAULT_LOG = 20
+MAX_SCHEMA_ROWS = 5000
+TEST_EXCLUDES = (
+    ":(exclude,glob)**/*test*/**",
+    ":(exclude,glob)**/*Test*/**",
+    ":(exclude,glob)**/*test*",
+    ":(exclude,glob)**/__tests__/**",
+    ":(exclude,glob)**/*spec*",
+    ":(exclude,glob)**/*Test*",
+)
+REMOTE_NOTE = "(remote search: literal terms, default branch only)"
+NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
+ORIGIN_RE =re.compile(r"github\.com[:/]([^/\s]+)/([^/\s]+?)(?:\.git)?/?$")
+SINCE_RE = re.compile(r"^(\d+)([hdwmy])$")
+SINCE_UNITS = {"h": "hours", "d": "days", "w": "weeks", "m": "months", "y": "years"}
+SINCE_DAYS = {"h": 1 / 24, "d": 1, "w": 7, "m": 30, "y": 365}
+ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}([T ]\d{2}:\d{2}(:\d{2})?(Z|[+-]\d{2}:?\d{2})?)?$")
+CYCLE = "(cycle → {})"
+UNRESOLVED = "(unresolved → {}: {})"
+DEPTH_LIMIT = "(depth limit)"
+TRUNCATED = "(truncated: more than {} rows)"
+REMOTE_LIMIT = 100  # results gh search code and the commits API will give in one call
+
+
+class UsageError(Exception):
+    pass
+
+
+class Unreadable(Exception):
+    """This repo cannot answer; the reason is the message."""
+
+
+class MissingPath(Unreadable):
+    pass
+
+
+class SchemaError(Unreadable):
+    pass
+
+
+class NotAFile(Unreadable):
+    """The path exists but cannot be read as text: a directory, a binary blob, or too large for the API."""
+
+
+class PatternError(Exception):
+    """The grep pattern is not a valid regular expression: a usage error, not an unreadable repo."""
+
+
+class RowCap(Exception):
+    """schema produced more than MAX_SCHEMA_ROWS rows."""
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:  # exit 3, not argparse's 2
+        raise UsageError(message)
+
+    def exit(self, status: int = 0, message: str | None = None) -> None:
+        if status == 0:
+            raise SystemExit(0)
+        raise UsageError((message or "").strip())
+
+
+# ---------------------------------------------------------------------------------------------
+# git and gh plumbing
+
+
+def git_env() -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if k not in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")}
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    # git's messages in English, so the regex-error check in CloneSource.grep reads them in any locale.
+    # LC_ALL beats LC_MESSAGES, so it is folded into LC_CTYPE: character handling (`.` on multibyte
+    # text, -i) keeps the user's locale, which `LC_ALL=C` would not.
+    if "LC_ALL" in env:
+        env["LC_CTYPE"] = env.pop("LC_ALL")
+    env["LC_MESSAGES"] = "C"
+    env.pop("LANGUAGE", None)
+    return env
+
+
+def git(clone: Path, *args: str, timeout: float | None = None) -> subprocess.CompletedProcess[str]:
+    # quotePath=false: ls-tree and friends print non-ASCII paths as-is, not C-quoted
+    try:
+        return subprocess.run(["git", "-C", str(clone), "-c", "core.quotePath=false", *args],
+                              capture_output=True, text=True, errors="replace", check=False, env=git_env(),
+                              timeout=timeout)
+    except FileNotFoundError:
+        raise Unreadable("'git' is not installed or not on PATH") from None
+    except subprocess.TimeoutExpired:
+        sub = next((a for i, a in enumerate(args) if not a.startswith("-") and (i == 0 or args[i - 1] != "-c")),
+                   args[0])
+        raise Unreadable(f"git {sub} timed out") from None
+
+
+def git_err(p: subprocess.CompletedProcess[str]) -> str:
+    return first_line(p.stderr) or first_line(p.stdout) or f"git exited {p.returncode}"
+
+
+def gh_call(*args: str) -> str:
+    try:
+        p = run([*gh_cmd(), *args])
+    except Failure as e:
+        raise Unreadable(str(e)) from None
+    if p.returncode != 0:
+        raise Unreadable(first_line(p.stderr) or first_line(p.stdout) or f"gh exited {p.returncode}")
+    return p.stdout
+
+
+def gh_json(*args: str) -> Any:
+    out = gh_call(*args)
+    try:
+        return json.loads(out)
+    except ValueError as e:
+        raise Unreadable(f"gh {' '.join(args[:2])}: answer is not JSON ({e})") from None
+
+
+def clean_path(path: str) -> str:
+    p = path
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/")
+
+
+def is_test_path(path: str) -> bool:
+    """The TEST_EXCLUDES patterns, for results that did not come from git grep."""
+    parts = path.split("/")
+    return any("test" in d or "Test" in d for d in parts[:-1]) or any(s in parts[-1] for s in ("test", "Test", "spec"))
+
+
+def decode(data: bytes) -> str:
+    return data.decode("utf-8", errors="replace")
+
+
+# ---------------------------------------------------------------------------------------------
+# repo specs
+
+
+@dataclass
+class Spec:
+    label: str
+    name: str
+    clone: Path | None
+    owner: str
+
+
+def origin_of(clone: Path) -> tuple[str, str] | None:
+    # The raw config value: `git remote get-url` applies url.<base>.insteadOf rewrites.
+    p = git(clone, "config", "--get", "remote.origin.url")
+    m = ORIGIN_RE.search(p.stdout.strip()) if p.returncode == 0 else None
+    return (m.group(1), m.group(2)) if m else None
+
+
+def is_repo_root(d: Path) -> bool:
+    return (d / ".git").exists() or ((d / "HEAD").is_file() and (d / "objects").is_dir())
+
+
+def default_owner(name: str) -> str:
+    if name in OWNER_EXCEPTIONS:
+        return OWNER_EXCEPTIONS[name]
+    for prefix, owner in OWNER_PREFIXES:
+        if name.startswith(prefix):
+            return owner
+    return DEFAULT_OWNER
+
+
+def resolve_specs(names: list[str], root: Path) -> list[Spec]:
+    out: list[Spec] = []
+    seen: set[tuple[str, ...]] = set()
+
+    def add(s: Spec) -> None:
+        # One entry per clone (or GitHub repo), however it was spelled: two entries for one clone would
+        # fetch it twice at once and race on its stamp and ref locks.
+        key = ("clone", str(s.clone.resolve())) if s.clone else ("remote", s.owner.lower(), s.name.lower())
+        if key not in seen:
+            seen.add(key)
+            out.append(s)
+
+    for text in names:
+        owner, _, name = text.rpartition("/")
+        # owner and name go into a path (root / name) and a GitHub API URL: GitHub's own character set only
+        stem = name.rstrip("*")  # a trailing * is the prefix form
+        if (not NAME_RE.fullmatch(stem) or stem in (".", "..")
+                or ("/" in text and not NAME_RE.fullmatch(owner))):
+            raise UsageError(f"not a repo name: {text!r} (want name or owner/name: letters, digits, . _ -)")
+        if name.endswith("-") or name.endswith("*"):
+            prefix = name.rstrip("*")
+            hits = [d for d in sorted(root.iterdir()) if d.name.startswith(prefix) and d.is_dir()
+                    and is_repo_root(d)] if root.is_dir() else []
+            if owner:
+                hits = [d for d in hits if (origin_of(d) or ("", ""))[0].lower() == owner.lower()]
+            if not hits:
+                raise UsageError(f"no git clone under {root} starts with {prefix!r}"
+                                 + (f" and belongs to {owner}" if owner else ""))
+            for d in hits:
+                o = origin_of(d)
+                add(Spec(d.name, d.name, d, o[0] if o else default_owner(d.name)))
+            continue
+        d = root / name
+        if owner:
+            o = origin_of(d) if is_repo_root(d) else None
+            if o and o[0].lower() == owner.lower() and o[1].lower() == name.lower():
+                add(Spec(text, name, d, owner))
+            else:
+                add(Spec(text, name, None, owner))
+        elif d.exists():  # a directory that is not a git repo is UNREADABLE, not a reason to go to GitHub
+            o = origin_of(d) if is_repo_root(d) else None
+            add(Spec(text, name, d, o[0] if o else default_owner(name)))
+        else:
+            add(Spec(text, name, None, default_owner(name)))
+    return out
+
+
+# ---------------------------------------------------------------------------------------------
+# sources: one per repo, a clone read with git or a GitHub repo read with gh
+
+
+@dataclass
+class Meta:
+    sha: str
+    ref: str
+    branch: str | None = None
+    date: str | None = None
+
+
+class Source:
+    remote = False
+
+    def meta(self) -> Meta:
+        raise NotImplementedError
+
+    def read(self, path: str) -> str:
+        raise NotImplementedError
+
+    def grep(self, o: argparse.Namespace) -> tuple[list[tuple[str, int | None, str]], int]:
+        """(path, line or None, text) rows, at most o.max, and how many more there were."""
+        raise NotImplementedError
+
+    def tree(self, prefix: str) -> tuple[list[str], list[str]]:
+        raise NotImplementedError
+
+    def log(self, o: argparse.Namespace) -> list[dict[str, str]]:
+        raise NotImplementedError
+
+    def head(self) -> dict[str, Any]:
+        raise NotImplementedError
+
+
+class CloneSource(Source):
+    def __init__(self, clone: Path, ref: str | None, fetch: bool, warn: Callable[[str], None], label: str):
+        self.clone = clone
+        self.want = ref
+        self._meta: Meta | None = None
+        if not is_repo_root(clone):
+            raise Unreadable(f"{clone} is not a git repository")
+        if fetch:
+            self._fetch(warn, label)
+
+    # -- fetch ----------------------------------------------------------------------------
+    def _stamp(self) -> Path:
+        base = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
+        digest = hashlib.sha256(str(self.clone.resolve()).encode()).hexdigest()
+        return base / "claude-bin" / "repo-peek" / digest
+
+    def _fetch(self, warn: Callable[[str], None], label: str) -> None:
+        stamp = self._stamp()
+        try:
+            age = time.time() - stamp.stat().st_mtime
+            if 0 <= age < FETCH_TTL:
+                return
+        except OSError:
+            pass
+        try:
+            p = git(self.clone, "-c", "gc.auto=0", "-c", "maintenance.auto=false", "fetch", "-q", "origin",
+                    timeout=FETCH_TIMEOUT)
+            ok, why = p.returncode == 0, git_err(p)
+        except Unreadable as e:
+            ok, why = False, str(e)
+        if not ok:
+            warn(f"WARN {label}: fetch failed, reading existing {self.display_hint()}")
+            warn(f"  git: {why}")
+            return
+        try:
+            stamp.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+            for d in (stamp.parent.parent, stamp.parent):
+                d.chmod(0o700)
+            stamp.write_text(str(time.time()))
+        except OSError:
+            pass
+
+    def display_hint(self) -> str:
+        try:
+            return self.meta().ref
+        except Unreadable:
+            return self.want or "origin/HEAD"
+
+    # -- ref ------------------------------------------------------------------------------
+    def _rev(self, ref: str) -> str | None:
+        p = git(self.clone, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
+        return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
+
+    def meta(self) -> Meta:
+        if self._meta:
+            return self._meta
+        if self.want is None:
+            for cand in ("origin/HEAD", "origin/main", "origin/master"):
+                sha = self._rev(cand)
+                if sha:
+                    ref = cand
+                    break
+            else:
+                raise Unreadable("no origin/HEAD, origin/main or origin/master (use --ref)")
+        else:
+            ref, sha = self.want, None
+            if not ref.startswith("refs/"):
+                sha = self._rev(f"origin/{ref}")
+                if sha:
+                    ref = f"origin/{ref}"
+            if sha is None:
+                sha = self._rev(ref)
+            if sha is None:
+                raise Unreadable(f"cannot resolve ref {self.want!r}")
+        branch = None
+        if ref == "origin/HEAD":
+            p = git(self.clone, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
+            if p.returncode == 0 and p.stdout.strip().startswith("origin/"):
+                branch = p.stdout.strip()[len("origin/"):]
+        elif ref.startswith("origin/"):
+            branch = ref[len("origin/"):]
+        date = git(self.clone, "log", "-1", "--format=%cI", sha).stdout.strip() or None
+        self._meta = Meta(sha=sha, ref=ref, branch=branch, date=date)
+        return self._meta
+
+    # -- ops ------------------------------------------------------------------------------
+    def read(self, path: str) -> str:
+        sha = self.meta().sha
+        path = clean_path(path)
+        kind = git(self.clone, "cat-file", "-t", f"{sha}:{path}")
+        if kind.returncode != 0:
+            raise MissingPath(f"{path} not found at {self.meta().ref}")
+        if kind.stdout.strip() != "blob":
+            raise NotAFile(f"{path} is a {kind.stdout.strip()}, not a file")
+        try:
+            p = subprocess.run(["git", "-C", str(self.clone), "show", f"{sha}:{path}"], capture_output=True,
+                               check=False, env=git_env())
+        except FileNotFoundError:
+            raise Unreadable("'git' is not installed or not on PATH") from None
+        if p.returncode != 0:
+            raise Unreadable(first_line(decode(p.stderr)) or "git show failed")
+        if b"\0" in p.stdout[:8000]:
+            raise NotAFile(f"{path} is a binary file")
+        return decode(p.stdout)
+
+    def grep(self, o: argparse.Namespace) -> tuple[list[tuple[str, int | None, str]], int]:
+        sha = self.meta().sha
+        cmd = ["git", "-C", str(self.clone), "-c", "core.quotePath=false", "grep", "-n", "-I", "--no-color",
+               "-E" if not o.fixed else "-F"]
+        if o.ignore_case:
+            cmd.append("-i")
+        cmd += ["-e", o.regex, sha, "--", *o.pathspec]
+        if not o.tests:
+            cmd += list(TEST_EXCLUDES)
+        # stderr goes to a file, not a pipe: stdout is read line by line (to count past --max) and a full
+        # stderr pipe would stall git while we wait on stdout
+        with tempfile.TemporaryFile() as errf:
+            try:
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, env=git_env())
+            except FileNotFoundError:
+                raise Unreadable("'git' is not installed or not on PATH") from None
+            assert p.stdout is not None
+            prefix = sha + ":"
+            rows: list[tuple[str, int | None, str]] = []
+            extra = 0
+            for raw in p.stdout:
+                line = decode(raw).rstrip("\n")
+                if line.startswith(prefix):
+                    line = line[len(prefix):]
+                m = re.match(r"^(.*?):(\d+):(.*)$", line)
+                if not m:
+                    continue
+                if len(rows) < o.max:
+                    rows.append((m.group(1), int(m.group(2)), m.group(3)))
+                else:
+                    extra += 1
+            rc = p.wait()
+            errf.seek(0)
+            err = first_line(decode(errf.read()))
+        if rc == 128 and err.startswith("fatal: -e option,"):  # git's regcomp failure
+            raise PatternError(err.split(":", 1)[1].strip())
+        if rc > 1:
+            raise Unreadable(err or f"git grep exited {rc}")
+        return rows, extra
+
+    def tree(self, prefix: str) -> tuple[list[str], list[str]]:
+        sha = self.meta().sha
+        args = ["ls-tree", "-r", "--name-only", sha]
+        if prefix:
+            args += ["--", prefix]
+        p = git(self.clone, *args)
+        if p.returncode != 0:
+            raise Unreadable(git_err(p))
+        return [x for x in p.stdout.split("\n") if x], []
+
+    def log(self, o: argparse.Namespace) -> list[dict[str, str]]:
+        cmd = ["log", "--format=%H%x1f%h%x1f%ad%x1f%an%x1f%s", "--date=short", f"-n{o.n}"]
+        if o.since:
+            cmd.append(f"--since={o.since}")
+        cmd.append(self.meta().sha)
+        if o.path:
+            cmd += ["--", o.path]
+        p = git(self.clone, *cmd)
+        if p.returncode != 0:
+            raise Unreadable(git_err(p))
+        out = []
+        for line in p.stdout.split("\n"):
+            if line:
+                full, short, date, author, subject = (line.split("\x1f") + [""] * 5)[:5]
+                out.append({"sha": full, "short": short, "date": date, "author": author, "subject": subject})
+        return out
+
+    def head(self) -> dict[str, Any]:
+        m = self.meta()
+        f: dict[str, Any] = {"default_branch": m.branch, "sha": m.sha, "date": m.date,
+                             "local_branch": None, "behind": None, "ahead": None,
+                             "checked_out": None, "dirty": None}
+        if m.branch and git(self.clone, "show-ref", "--verify", "-q", f"refs/heads/{m.branch}").returncode == 0:
+            p = git(self.clone, "rev-list", "--left-right", "--count", f"refs/heads/{m.branch}...{m.sha}")
+            if p.returncode == 0 and len(p.stdout.split()) == 2:
+                f["local_branch"] = m.branch
+                f["ahead"], f["behind"] = (int(x) for x in p.stdout.split())
+        bare = git(self.clone, "rev-parse", "--is-bare-repository").stdout.strip() == "true"
+        sym = git(self.clone, "symbolic-ref", "-q", "--short", "HEAD")
+        f["checked_out"] = sym.stdout.strip() if sym.returncode == 0 else "(detached)"
+        if not bare:
+            st = git(self.clone, "status", "--porcelain")
+            f["dirty"] = bool(st.stdout.strip()) if st.returncode == 0 else None
+        return f
+
+
+class RemoteSource(Source):
+    remote = True
+
+    def __init__(self, owner: str, name: str, ref: str | None):
+        self.owner, self.name = owner, name
+        self.repo = f"{owner}/{name}"
+        self.want = ref
+        self._meta: Meta | None = None
+
+    def meta(self) -> Meta:
+        """Resolves the ref to a commit sha once; read, tree and log then ask for that sha, so the header,
+        a multi-file schema and every other answer come from one commit even if a push lands meanwhile."""
+        if self._meta:
+            return self._meta
+        want = self.want
+        if want:
+            for pre in ("refs/heads/", "origin/"):
+                if want.startswith(pre):
+                    want = want[len(pre):]
+        else:
+            want = gh_call("api", f"repos/{self.repo}", "--jq", ".default_branch").strip()
+            if not want:
+                raise Unreadable(f"{self.repo}: no default branch")
+        c = gh_json("api", f"repos/{self.repo}/commits/{quote(want, safe='/')}")
+        if not isinstance(c, dict) or not isinstance(c.get("sha"), str):
+            raise Unreadable(f"{self.repo}: no commit for {want}")
+        commit = c.get("commit") or {}
+        date = ((commit.get("committer") or {}).get("date")) or ((commit.get("author") or {}).get("date"))
+        is_sha = bool(re.fullmatch(r"[0-9a-f]{7,40}", want)) and self.want is not None
+        self._meta = Meta(sha=c["sha"], ref=want, branch=None if is_sha else want, date=date)
+        return self._meta
+
+    def read(self, path: str) -> str:
+        path = clean_path(path)
+        try:
+            d = gh_json("api", f"repos/{self.repo}/contents/{quote(path, safe='/')}?ref={self.meta().sha}")
+        except Unreadable as e:
+            if "404" in str(e) or "Not Found" in str(e):
+                raise MissingPath(f"{path} not found at {self.meta().ref}") from None
+            raise
+        if isinstance(d, list):
+            raise NotAFile(f"{path} is a directory, not a file")
+        if not isinstance(d, dict) or d.get("encoding") != "base64":
+            raise NotAFile(f"{path}: not readable through the contents API (too large? use a clone)")
+        try:
+            data = base64.b64decode(d.get("content") or "")
+        except (binascii.Error, ValueError):
+            raise Unreadable(f"{path}: bad base64 from the contents API") from None
+        if b"\0" in data[:8000]:
+            raise NotAFile(f"{path} is a binary file")
+        return decode(data)
+
+    def grep(self, o: argparse.Namespace) -> tuple[list[tuple[str, int | None, str]], int]:
+        flags = ["--repo", self.repo, "--json", "path,textMatches", "--limit", str(REMOTE_LIMIT)]
+        args = ["search", "code", *flags, "--", o.regex] if o.regex.startswith("-") else \
+               ["search", "code", o.regex, *flags]
+        found = gh_json(*args)
+        if not isinstance(found, list):
+            raise Unreadable("gh search code: unexpected answer")
+        rows: list[tuple[str, int | None, str]] = []
+        for item in found:
+            path = item.get("path") or ""
+            if not o.tests and is_test_path(path):
+                continue
+            if o.pathspec and not any(path == s.rstrip("/") or path.startswith(s.rstrip("/") + "/")
+                                      for s in o.pathspec):
+                continue
+            for tm in item.get("textMatches") or []:
+                frag = tm.get("fragment") or ""
+                hits = [x.get("text") for x in tm.get("matches") or [] if x.get("text")]
+                lines = [ln for ln in frag.split("\n") if any(h in ln for h in hits)] or frag.split("\n")[:1]
+                for ln in lines:
+                    rows.append((path, None, ln.strip()))
+        extra = max(0, len(rows) - o.max)
+        return rows[:o.max], extra
+
+    def tree(self, prefix: str) -> tuple[list[str], list[str]]:
+        d = gh_json("api", f"repos/{self.repo}/git/trees/{self.meta().sha}?recursive=1")
+        entries = d.get("tree") if isinstance(d, dict) else None
+        if not isinstance(entries, list):
+            raise Unreadable("gh trees API: unexpected answer")
+        pre = prefix.rstrip("/")
+        paths = [e["path"] for e in entries if e.get("type") in ("blob", "commit") and e.get("path")
+                 and (not pre or e["path"] == pre or e["path"].startswith(pre + "/"))]
+        return paths, (["(remote tree truncated by GitHub)"] if d.get("truncated") else [])
+
+    def log(self, o: argparse.Namespace) -> list[dict[str, str]]:
+        q = f"sha={self.meta().sha}&per_page={min(o.n, REMOTE_LIMIT)}"
+        if o.path:
+            q += f"&path={quote(o.path, safe='')}"
+        if o.since:
+            q += f"&since={quote(since_iso(o.since), safe='')}"
+        d = gh_json("api", f"repos/{self.repo}/commits?{q}")
+        if not isinstance(d, list):
+            raise Unreadable("gh commits API: unexpected answer")
+        out = []
+        for c in d[:o.n]:
+            commit = c.get("commit") or {}
+            author = commit.get("author") or {}
+            out.append({"sha": c.get("sha", ""), "short": (c.get("sha") or "")[:7],
+                        "date": (author.get("date") or "")[:10], "author": author.get("name") or "",
+                        "subject": (commit.get("message") or "").split("\n")[0]})
+        return out
+
+    def head(self) -> dict[str, Any]:
+        m = self.meta()
+        return {"default_branch": m.branch, "sha": m.sha, "date": m.date}
+
+
+def since_arg(text: str) -> str:
+    """git --since value for 30d style or an ISO date; a UsageError otherwise."""
+    m = SINCE_RE.match(text)
+    if m:
+        return f"{m.group(1)} {SINCE_UNITS[m.group(2)]} ago"
+    if ISO_RE.match(text):
+        return text
+    raise UsageError(f"bad --since {text!r} (want 30d, 12h, 2w, 6m, 1y or a date like 2026-01-31)")
+
+
+def since_iso(text: str) -> str:
+    """The same value as an ISO timestamp for the GitHub API."""
+    m = re.match(r"^(\d+) (hours|days|weeks|months|years) ago$", text)
+    if not m:
+        return text
+    unit = {v: k for k, v in SINCE_UNITS.items()}[m.group(2)]
+    t = datetime.now(timezone.utc) - timedelta(days=int(m.group(1)) * SINCE_DAYS[unit])
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# ---------------------------------------------------------------------------------------------
+# JSON Schema flattening
+
+
+@dataclass
+class Agg:
+    """What one node is made of after following its $refs and merging allOf/anyOf/oneOf. Every child
+    schema carries the `chain` of (file, pointer) refs followed to reach it: the child is walked with
+    that chain as its stack, so a $ref back into any of them is reported as a cycle."""
+    types: list[str] = field(default_factory=list)
+    alt_types: list[str] = field(default_factory=list)
+    props: dict[str, list[tuple[Any, str, bool, frozenset]]] = field(default_factory=dict)
+    req_base: set[str] = field(default_factory=set)
+    req_alt: set[str] = field(default_factory=set)
+    items: list[tuple[Any, str, frozenset]] = field(default_factory=list)
+    addl: list[tuple[Any, str, frozenset]] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    enum: bool = False
+    const: bool = False
+
+
+class SchemaWalker:
+    def __init__(self, read: Callable[[str], str], main: str):
+        self.read = read
+        self.main = clean_path(main)
+        self.docs: dict[str, Any] = {}
+        self.broken: dict[str, str] = {}  # $ref target files that cannot be read: why
+        self.rows:list[tuple[str, str, str]] = []
+
+    def load(self, path: str) -> Any:
+        if path not in self.docs:
+            text = self.read(path)  # MissingPath for the main file is UNREADABLE; for a $ref target, unresolved
+            try:
+                self.docs[path] = json.loads(text)
+            except ValueError as e:
+                raise SchemaError(f"{path}: invalid JSON ({e})") from None
+        return self.docs[path]
+
+    def resolve(self, ref: str, file: str) -> tuple[str, str, Any]:
+        """(file, canonical pointer, target) or Unresolved text raised as KeyError."""
+        if ref.startswith("#"):
+            tfile, frag = file, ref[1:]
+        elif "://" in ref or re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", ref):
+            raise KeyError("absolute reference")
+        else:
+            fpart, _, frag = ref.partition("#")
+            tfile = posixpath.normpath(posixpath.join(posixpath.dirname(file), unquote(fpart)))
+            if tfile in (".", "..") or tfile.startswith("../"):  # not `..dots.json`, a legal file name
+                raise KeyError("outside the repository")
+        if tfile in self.broken:
+            raise KeyError(self.broken[tfile])
+        try:
+            doc = self.load(tfile)
+        except (MissingPath, SchemaError, NotAFile) as e:  # this ref is bad; its siblings are still worth showing
+            self.broken[tfile] = f"{tfile} not found" if isinstance(e, MissingPath) else str(e)
+            raise KeyError(self.broken[tfile]) from None
+        frag = unquote(frag)
+        if frag and not frag.startswith("/"):
+            raise KeyError("anchor references are not supported")
+        node = doc
+        parts = [] if not frag else [p.replace("~1", "/").replace("~0", "~") for p in frag[1:].split("/")]
+        for p in parts:
+            if isinstance(node, dict) and p in node:
+                node = node[p]
+            elif isinstance(node, list) and p.isdigit() and int(p) < len(node):
+                node = node[int(p)]
+            else:
+                raise KeyError(f"{frag} not found in {tfile}")
+        return tfile, "/" + "/".join(parts) if parts else "", node
+
+    def collect(self, schema: Any, file: str, alt: bool, chain: frozenset, agg: Agg) -> None:
+        if not isinstance(schema, dict):
+            return
+        ref = schema.get("$ref")
+        if isinstance(ref, str):
+            try:
+                tfile, ptr, target = self.resolve(ref, file)
+            except KeyError as e:
+                agg.problems.append(UNRESOLVED.format(ref, e.args[0]))
+            else:
+                if (tfile, ptr) in chain:
+                    agg.problems.append(CYCLE.format(ref))
+                else:
+                    self.collect(target, tfile, alt, chain | {(tfile, ptr)}, agg)
+        t = schema.get("type")
+        if isinstance(t, str):
+            agg.types.append(t)
+        elif isinstance(t, list):
+            agg.types.append(",".join(str(x) for x in t))
+        agg.enum = agg.enum or "enum" in schema
+        agg.const = agg.const or "const" in schema
+        props = schema.get("properties")
+        if isinstance(props, dict):
+            for name, sub in props.items():
+                agg.props.setdefault(name, []).append((sub, file, alt, chain))
+        req = schema.get("required")
+        if isinstance(req, list):
+            for name in req:
+                if isinstance(name, str):
+                    (agg.req_alt if alt else agg.req_base).add(name)
+        items = schema.get("items")
+        if isinstance(items, dict):
+            agg.items.append((items, file, chain))
+        elif isinstance(items, list):
+            for sub in items:
+                agg.items.append((sub, file, chain))
+        addl = schema.get("additionalProperties")
+        if isinstance(addl, dict):
+            agg.addl.append((addl, file, chain))
+        for branch in schema.get("allOf") or []:
+            self.collect(branch, file, alt, chain, agg)
+        for key in ("anyOf", "oneOf"):
+            for branch in schema.get(key) or []:
+                sub = Agg()
+                self.collect(branch, file, True, chain, sub)
+                agg.alt_types.append(self.shape(sub))
+                self.merge_alt(agg, sub)
+
+    @staticmethod
+    def merge_alt(agg: Agg, sub: Agg) -> None:
+        for name, subs in sub.props.items():
+            agg.props.setdefault(name, []).extend(subs)
+        agg.req_alt |= sub.req_alt | sub.req_base
+        agg.items += sub.items
+        agg.addl += sub.addl
+        agg.problems += sub.problems
+
+    @staticmethod
+    def shape(a: Agg) -> str:
+        if a.types:
+            return ",".join(dict.fromkeys(a.types))
+        if a.alt_types:
+            return "|".join(dict.fromkeys(a.alt_types))
+        if a.props:
+            return "object"
+        if a.items:
+            return "array"
+        return "enum" if a.enum else "const" if a.const else "any"
+
+    def walk(self, parts: list[tuple[Any, str, frozenset]], path: str, req: str | None) -> None:
+        try:
+            self._walk(parts, path, req)
+        except RecursionError:  # last resort: cycles are meant to be caught by the chains, never by this
+            self.add(path, DEPTH_LIMIT, req)
+
+    def _walk(self, parts: list[tuple[Any, str, frozenset]], path: str, req: str | None) -> None:
+        """One node, possibly several schemas merged (allOf-like). `req` is None for the root.
+        Each part is (schema, file, chain): the chain is every (file, pointer) ref expanded on the way
+        down to THAT schema. A $ref is a cycle only against the chain of the part that holds it, never
+        against another part's: `Ext` extending `Base` may have a property typed `Base`."""
+        resolved: list[tuple[Any, str, frozenset]] = []
+        problems: list[str] = []
+        for schema, file, stack in parts:
+            seen: set[tuple[str, str]] = set()
+            mine: list[tuple[Any, str]] = []
+            while isinstance(schema, dict) and isinstance(schema.get("$ref"), str):
+                ref = schema["$ref"]
+                try:
+                    tfile, ptr, target = self.resolve(ref, file)
+                except KeyError as e:
+                    problems.append(UNRESOLVED.format(ref, e.args[0]))
+                    schema = None
+                    break
+                key = (tfile, ptr)
+                if key in stack or key in seen:
+                    problems.append(CYCLE.format(ref))
+                    schema = None
+                    break
+                seen.add(key)
+                siblings = {k: v for k, v in schema.items() if k != "$ref"}
+                if siblings:
+                    mine.append((siblings, file))
+                schema, file = target, tfile
+            if schema is not None:
+                mine.append((schema, file))
+            chain = stack | seen
+            resolved += [(s, f, chain) for s, f in mine]
+        if not resolved:
+            for p in problems:
+                self.add(path, p, req)
+            return
+        agg = Agg()
+        for schema, file, chain in resolved:
+            self.collect(schema, file, False, chain, agg)
+        problems += agg.problems
+        if path:
+            self.add(path, self.shape(agg), req)
+        for p in problems:
+            self.add(path, p, req)
+        names = list(agg.props)
+        names += [n for n in sorted(agg.req_base) if n not in agg.props]
+        for name in names:
+            contrib = agg.props.get(name, [])
+            if name in agg.req_base:
+                cell = "yes"
+            elif contrib and all(c[2] for c in contrib):
+                cell = "yes|" if name in agg.req_alt else "no|"
+            else:
+                cell = "no"
+            child = f"{path}.{name}" if path else name
+            if contrib:
+                self.walk([(s, f, c) for s, f, _, c in contrib], child, cell)
+            else:  # named only in `required`
+                self.add(child, "any", cell)
+        tuple_form = len(agg.items) > 1
+        for i, (sub, file, chain) in enumerate(agg.items):
+            self.walk([(sub, file, chain)], f"{path}[{i}]" if tuple_form else f"{path}[]", "-")
+        for sub, file, chain in agg.addl:
+            self.walk([(sub, file, chain)], f"{path}.*" if path else "*", "-")
+
+    def add(self, path: str, typ: str, req: str | None) -> None:
+        if len(self.rows) >= MAX_SCHEMA_ROWS:  # shared definitions can fan out exponentially
+            raise RowCap
+        self.rows.append((path or ".", typ, req or "-"))
+
+    def flatten(self) -> list[tuple[str, str, str]]:
+        doc = self.load(self.main)
+        try:
+            self.walk([(doc, self.main, frozenset({(self.main, "")}))], "", None)
+        except RowCap:
+            self.rows.append((".", TRUNCATED.format(MAX_SCHEMA_ROWS), "-"))
+        return self.rows
+
+
+# ---------------------------------------------------------------------------------------------
+# operations
+
+
+@dataclass
+class Result:
+    label: str
+    ref: str = ""
+    sha: str = ""
+    remote: bool = False
+    op: str = ""
+    lines: list[str] = field(default_factory=list)
+    payload: Any = None
+    notes: list[str] = field(default_factory=list)
+    header_note: str = ""
+    error: str | None = None
+    bad_pattern: str | None = None
+    warnings: list[str] = field(default_factory=list)
+    matches: int = 0
+
+
+PAYLOAD_KEY = {"grep": "matches", "cat": "lines", "tree": "entries", "log": "entries", "schema": "fields",
+               "head": "fields"}
+
+
+def collapse(paths: list[str], prefix: str, depth: int) -> list[str]:
+    pre = prefix.rstrip("/")
+    out: dict[str, None] = {}
+    for p in paths:
+        rel = p[len(pre):].lstrip("/") if pre and (p == pre or p.startswith(pre + "/")) else p
+        if not rel:
+            out[p] = None
+            continue
+        comps = rel.split("/")
+        if len(comps) > depth:
+            out[("/".join(([pre] if pre else []) + comps[:depth])) + "/"] = None
+        else:
+            out[p] = None
+    return list(out)
+
+
+def op_cat(src: Source, o: argparse.Namespace, r: Result) -> None:
+    text = src.read(o.path)
+    lines = text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    if o.range:
+        start, end = o.range
+        if start > len(lines):
+            raise Unreadable(f"{o.path}: range {start}-{end} is beyond the end of the file ({len(lines)} lines)")
+        end = min(end, len(lines))
+        r.lines = [f"{i}| {lines[i - 1]}" for i in range(start, end + 1)]
+        r.payload = r.lines[:]
+    else:
+        r.lines = lines
+        r.payload = lines[:]
+
+
+def op_grep(src: Source, o: argparse.Namespace, r: Result) -> None:
+    rows, extra = src.grep(o)
+    r.matches = len(rows) + extra
+    r.lines = [f"{p}:{'-' if n is None else n}:{t}" for p, n, t in rows]
+    r.payload = [{"path": p, "line": n, "text": t} for p, n, t in rows]
+    if extra:
+        r.lines.append(f"… truncated ({extra} more)")
+        r.notes.append(f"truncated ({extra} more)")
+    if src.remote:
+        notes = [REMOTE_NOTE]
+        if o.max_given and o.max > REMOTE_LIMIT:
+            notes.append(f"(remote search returns at most {REMOTE_LIMIT} results; --max {o.max} cannot be met)")
+        if o.ignore_case or o.fixed:
+            notes.append("(remote search ignores -i and -F)")
+        r.header_note = " ".join(notes)
+        r.notes += notes
+
+
+def op_tree(src: Source, o: argparse.Namespace, r: Result) -> None:
+    paths, notes = src.tree(clean_path(o.prefix))
+    if o.depth:
+        paths = collapse(paths, clean_path(o.prefix), o.depth)
+    r.lines = paths + notes
+    r.payload = paths
+    r.notes = notes
+    if not paths:
+        r.lines = [f"(no entries under {o.prefix or '.'})"]
+
+
+def op_log(src: Source, o: argparse.Namespace, r: Result) -> None:
+    entries = src.log(o)
+    r.lines = [f"{e['short']} {e['date']} {e['author']} {e['subject']}" for e in entries]
+    r.payload = entries
+    if src.remote and o.n > REMOTE_LIMIT:
+        note = f"(remote log returns at most {REMOTE_LIMIT} commits; -n {o.n} cannot be met)"
+        r.header_note = note
+        r.notes.append(note)
+
+
+def op_head(src: Source, o: argparse.Namespace, r: Result) -> None:
+    f = src.head()
+    lines = [f"branch: {f['default_branch'] or '-'}", f"sha: {f['sha']}", f"date: {f['date'] or '-'}"]
+    if not src.remote:
+        if f["local_branch"]:
+            lines.append(f"local {f['local_branch']}: behind {f['behind']}, ahead {f['ahead']}")
+        else:
+            lines.append(f"local {f['default_branch'] or '-'}: no such local branch")
+        lines.append(f"checked-out: {f['checked_out']}")
+        lines.append("dirty: " + ("n/a (bare)" if f["dirty"] is None else "yes" if f["dirty"] else "no"))
+    r.lines = lines
+    r.payload = f
+
+
+def op_schema(src: Source, o: argparse.Namespace, r: Result) -> None:
+    rows = SchemaWalker(src.read, o.path).flatten()
+    # an incomplete walk must stay visible however the rows are filtered
+    cut = [x for x in rows if x[1] == DEPTH_LIMIT or x[1].startswith("(truncated")]
+    if any(x[1] == DEPTH_LIMIT for x in cut):
+        r.notes.append("depth limit: part of the schema was not walked")
+    if any(x[1].startswith("(truncated") for x in cut):
+        r.notes.append(f"truncated: schema has more than {MAX_SCHEMA_ROWS} rows")
+    if o.required:
+        rows = [x for x in rows if x[2] == "yes" or x in cut]
+    r.lines = ["\t".join(x) for x in rows]
+    r.payload = [{"path": p, "type": t, "required": q} for p, t, q in rows]
+
+
+OPS: dict[str, Callable[[Source, argparse.Namespace, Result], None]] = {
+    "grep": op_grep, "cat": op_cat, "tree": op_tree, "log": op_log, "head": op_head, "schema": op_schema}
+
+
+def process(spec: Spec, g: argparse.Namespace, o: argparse.Namespace, op: str) -> Result:
+    r = Result(label=spec.label, op=op)
+    try:
+        src: Source
+        if spec.clone is not None:
+            src = CloneSource(spec.clone, g.ref, not g.no_fetch, r.warnings.append, spec.label)
+        else:
+            src = RemoteSource(spec.owner, spec.name, g.ref)
+        r.remote = src.remote
+        m = src.meta()
+        r.sha, r.ref = m.sha, m.ref
+        OPS[op](src, o, r)
+    except PatternError as e:
+        r.bad_pattern = str(e)
+    except Unreadable as e:
+        r.error = str(e) or "unreadable"
+    except Exception as e:  # a bug here must not look like a clean read of this repo
+        r.error = f"internal error: {type(e).__name__}: {e}"
+    return r
+
+
+def render(r: Result) -> list[str]:
+    tag = " [remote]" if r.remote else ""
+    if r.error is not None:
+        return [f"== {r.label} UNREADABLE {r.error}{tag}"]
+    head = f"== {r.label} @ {r.sha[:7]} ({r.ref}){tag}" + (f" {r.header_note}" if r.header_note else "")
+    return [head] + [f"{r.label}:{ln}" for ln in r.lines]
+
+
+def as_json(r: Result) -> dict[str, Any]:
+    d: dict[str, Any] = {"repo": r.label, "ref": r.ref or None, "sha": r.sha or None, "remote": r.remote,
+                         "op": r.op}
+    empty: Any = {} if r.op == "head" else []
+    d[PAYLOAD_KEY[r.op]] = r.payload if r.error is None and r.payload is not None else empty
+    d["notes"] = r.notes
+    d["error"] = r.error
+    return d
+
+
+# ---------------------------------------------------------------------------------------------
+# command line
+
+
+def op_parsers() -> dict[str, Parser]:
+    ps: dict[str, Parser] = {}
+
+    def mk(name: str) -> Parser:
+        p = Parser(prog=f"repo-peek ... -- {name}", add_help=False)
+        ps[name] = p
+        return p
+
+    p = mk("grep")
+    p.add_argument("regex")
+    p.add_argument("pathspec", nargs="*")
+    p.add_argument("-i", dest="ignore_case", action="store_true")
+    p.add_argument("-F", dest="fixed", action="store_true")
+    p.add_argument("--tests", action="store_true")
+    p.add_argument("--max", type=int)  # None: not given, so DEFAULT_MAX and no remote-limit note
+    p = mk("cat")
+    p.add_argument("target")
+    p = mk("tree")
+    p.add_argument("prefix", nargs="?", default="")
+    p.add_argument("--depth", type=int, default=0)
+    p = mk("log")
+    p.add_argument("--since")
+    p.add_argument("--path")
+    p.add_argument("-n", type=int, default=DEFAULT_LOG)
+    p = mk("schema")
+    p.add_argument("path")
+    p.add_argument("--required", action="store_true")
+    mk("head")
+    return ps
+
+
+def parse_op(argv: list[str]) -> tuple[str, argparse.Namespace]:
+    if not argv:
+        raise UsageError("missing operation after --")
+    ps = op_parsers()
+    op = argv[0]
+    if op not in ps:
+        raise UsageError(f"unknown operation {op!r} (grep, cat, tree, log, schema, head)")
+    o = ps[op].parse_intermixed_args(argv[1:])
+    if op == "grep":
+        o.max_given = o.max is not None
+        if o.max is None:
+            o.max = DEFAULT_MAX
+        if o.max < 1:
+            raise UsageError("--max must be at least 1")
+    elif op == "cat":
+        o.path, o.range = o.target, None
+        head, sep, tail = o.target.rpartition(":")
+        if sep and head and re.fullmatch(r"[0-9-]+", tail):  # looks like a range, so a bad one is a usage error
+            m = re.fullmatch(r"(\d+)(?:-(\d+))?", tail)
+            if m is None:
+                raise UsageError(f"bad line range {tail!r} (want START-END)")
+            start = int(m.group(1))
+            end = int(m.group(2)) if m.group(2) is not None else start
+            if start < 1 or end < start:
+                raise UsageError(f"bad line range {tail!r} (want START-END, 1-based, START <= END)")
+            o.path, o.range = head, (start, end)
+        if not clean_path(o.path):
+            raise UsageError("cat needs a file path")
+    elif op == "tree":
+        if o.depth < 0:
+            raise UsageError("--depth must be 0 (no collapsing) or more")
+    elif op == "log":
+        if o.n < 1:
+            raise UsageError("-n must be at least 1")
+        o.since = since_arg(o.since) if o.since else None
+    return op, o
+
+
+def main(argv: list[str]) -> int:
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(encoding="utf-8", errors="replace")
+    if "--" not in argv:
+        if any(a in ("-h", "--help") for a in argv):
+            print(__doc__)
+            return 0
+        print("repo-peek: missing `--` before the operation (repo-peek [opts] REPO... -- <op> ...)", file=sys.stderr)
+        return 3
+    cut = argv.index("--")
+    head_args, op_args = argv[:cut], argv[cut + 1:]
+    p = Parser(prog="repo-peek", add_help=False)
+    p.add_argument("repos", nargs="*")
+    p.add_argument("-C", dest="root")
+    p.add_argument("--ref")
+    p.add_argument("--no-fetch", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.add_argument("-h", "--help", action="store_true")
+    try:
+        if any(a in ("-h", "--help") for a in head_args):
+            print(__doc__)
+            return 0
+        g = p.parse_intermixed_args(head_args)
+        if not g.repos:
+            raise UsageError("no repos given")
+        op, o = parse_op(op_args)
+        root = Path(os.path.expanduser(g.root or os.environ.get("REPO_PEEK_ROOT") or "~/git"))
+        specs = resolve_specs(g.repos, root)
+    except UsageError as e:
+        print(f"repo-peek: {e}", file=sys.stderr)
+        print("usage: repo-peek [-C GITROOT] [--ref REF] [--no-fetch] [--json] REPO... -- "
+              "grep|cat|tree|log|schema|head [args]   (repo-peek -h for details)", file=sys.stderr)
+        return 3
+    except (Unreadable, OSError) as e:  # an unreadable root, or git missing while matching origins
+        print(f"repo-peek: {first_line(str(e)) or type(e).__name__}", file=sys.stderr)
+        return 2
+    with ThreadPoolExecutor(max_workers=max(1, min(MAX_FETCH_WORKERS, len(specs)))) as pool:
+        futures = [pool.submit(process, s, g, o, op) for s in specs]
+        results = [f.result() for f in futures]
+    for r in results:
+        if r.bad_pattern is not None:  # the same pattern went to every repo: nothing else is worth printing
+            print(f"repo-peek: invalid regular expression: {r.bad_pattern} (-F searches a fixed string)",
+                  file=sys.stderr)
+            return 3
+    rc = 0
+    for r in results:
+        for w in r.warnings:
+            print(w, file=sys.stderr)
+        if g.json:
+            print(json.dumps(as_json(r)))
+        else:
+            print("\n".join(render(r)))
+    if any(r.error is not None for r in results):
+        rc = 2
+    elif op == "grep" and not any(r.matches for r in results):
+        rc = 1
+        if not o.tests:
+            print("repo-peek: no match (test paths are excluded; --tests includes them)", file=sys.stderr)
+    sys.stdout.flush()
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
