@@ -1,0 +1,5 @@
+Tests: impl-plan-boards 172/0, impl-plan-render 169/0, impl-plan-status 261/0, dotfiles-sync 303/0; shellcheck clean.
+Mutation probes: round 1 (13 mutants) and round 2 (6 mutants), all killed.
+Review-fanout: round 1 and round 2, 0 CRITICAL/HIGH. 2 fix rounds applied (cap reached); the round-2 fixes were not re-reviewed.
+Known and accepted: --set cannot guard a longer prefix re-pointing already-resolved repos; no flock on concurrent --set.
+Risk 1/5.
