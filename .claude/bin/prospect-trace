@@ -11,7 +11,12 @@ Usage: prospect-trace (--entity-id N | --name "Shop Title") [--location-id L]
 
 Stages: 1 data lake (entity, locations, integration trigger), 2 lake poller
 (psp-prospect-signup routing, psp-signups ledger, poller log), 3 int-create-account-fun
-(per routed env), 4 migration, 5 account, 6 psp services, 7 int account index.
+(per routed env), 4 migration, 5 account, 6 psp services, 7 int account index, 8 Grow
+invite email (mig-notify-user-fun dispatch, int-notify-mapper-fun, int-notify-email-fun).
+Stage 8 is warn-only: it never changes an env's state or the exit code. It checks that
+SES accepted the invite email, not that it was delivered (there is no delivery receipt),
+and it prints only parsed fields (time, status word, reason, providerMessageId), never a
+log line, because the mapper and sender lines carry the recipient's name and address.
 
 Profiles are a fixed map (dev Admin, qa/stage/prod/demo ReadOnly, datalake Admin) and
 are verified with `aws-target <env> --check` first; an expired SSO session marks that
@@ -97,6 +102,15 @@ INDEX_RULE = "int-create-account-fun-from-act-account-events"
 INDEX_BUS = "act-external"
 MIG_OFFSET = 300_000_000
 MAX_ACT_SCAN_ITEMS = 20_000
+INVITE_USER_LOG_GROUP = "/aws/lambda/mig-notify-user-fun"
+INVITE_MAPPER_LOG_GROUP = "/aws/lambda/int-notify-mapper-fun"
+INVITE_EMAIL_LOG_GROUP = "/aws/lambda/int-notify-email-fun"
+INVITE_MESSAGES = ("grow_invite_dispatched", "grow_invite_skipped", "grow_invite_not_prospect")
+INVITE_SKIP_REASONS = frozenset({
+    "empty_seed_body", "unparseable_seed", "no_primary_contact", "no_employees",
+    "primary_contact_not_employee", "invalid_email_format", "blank_name", "seed_not_found"})
+INVITE_HOP_SECONDS = 120
+EMAIL_LABELS = ("dispatch", "mapper", "ses")
 
 DEFAULT_DEMO_ENVS = ["dev", "qa", "stage", "demo"]
 DEFAULT_OTHER_ENVS = ["prod"]
@@ -109,9 +123,12 @@ STAGES = [
     ("account", "5 ACCOUNT (act-account-svc)"),
     ("psp", "6 PSP SERVICES"),
     ("index", "7 INT ACCOUNT INDEX"),
+    # The stage id is "invite", not "email": scrub() drops every key matching PII_KEY_RE, so an
+    # "email" key would vanish from the --json `stages` object.
+    ("invite", "8 GROW INVITE EMAIL (mig-notify-user-fun, int-notify-mapper-fun, int-notify-email-fun)"),
 ]
-ENV_STAGES = ["create", "migration", "account", "psp", "index"]
-# Stages whose rows decide whether an env is DONE (the index is a WARN-only check).
+ENV_STAGES = ["create", "migration", "account", "psp", "index", "invite"]
+# Stages whose rows decide whether an env is DONE (the index and email are WARN-only checks).
 REQUIRED_STAGES = {"poller", "create", "migration", "account", "psp"}
 
 SETTLE_SECONDS = 600
@@ -443,6 +460,122 @@ def classify_migration(runs: list[dict[str, Any]], since: datetime | None, histo
                 "evidence": "latest run UNDO_COMPLETED: the migrated data was removed"}
     return {"status": "WAIT", "when": when, "earlier": [],
             "evidence": f"{status or 'run'} sfn={latest.get('sfnStatus') or '-'} ({latest.get('message') or '-'})"}
+
+
+# Stage 8 classifiers. Inputs are the dicts insights() returns (only the parsed fields the
+# query asked for), the migration time and `now`; output is {status, when, evidence, proceed}.
+# `proceed` means the next hop should be queried. Evidence is built from parsed words only:
+# the mapper and email lines carry the recipient's name and address, so no raw log message
+# is ever read here.
+_SAFE_WORD = re.compile(r"[A-Za-z0-9_.:\-]{1,60}")
+_STATUS_WORD = re.compile(r"\w{1,30}")
+_MIN_TS = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _hop(status: str, when: datetime | None, evidence: str, proceed: bool = False) -> dict[str, Any]:
+    return {"status": status, "when": when, "evidence": clean(evidence, 400), "proceed": proceed}
+
+
+def _safe_word(value: Any, fallback: str, pattern: re.Pattern[str] = _SAFE_WORD) -> str:
+    text = str(value).strip() if value is not None else ""
+    return text if pattern.fullmatch(text) else fallback
+
+
+def _hits(rows: list[dict[str, str]]) -> list[tuple[datetime | None, dict[str, str]]]:
+    hits = [(parse_insights_ts(r.get("@timestamp")), r) for r in rows]
+    return sorted(hits, key=lambda h: (h[0] is None, h[0] or _MIN_TS))
+
+
+def _elapsed(now: datetime, since: datetime | None) -> float | None:
+    return (now - since).total_seconds() if since else None
+
+
+def invite_upstream(mig_status: str) -> list[dict[str, Any]] | None:
+    """The three hop results when the migration is not OK (nothing to look for), else None."""
+    if mig_status == "OK":
+        return None
+    if mig_status == "WAIT":
+        status, text = "WAIT", "migration not complete yet"
+    elif mig_status == "SKIP":
+        status, text = "N-A", "migration check could not run, invite not checked"
+    else:
+        status, text = "N-A", "migration did not complete, no invite due"
+    return [_hop(status, None, text) for _ in EMAIL_LABELS]
+
+
+def invite_follow(prev: dict[str, Any], what: str) -> dict[str, Any] | None:
+    """Mirror a previous hop that did not pass cleanly (WAIT/SKIP/N-A), else None to query on."""
+    if prev.get("proceed"):
+        return None
+    if prev["status"] == "WAIT":
+        return _hop("WAIT", None, "waiting for the previous step")
+    if prev["status"] == "SKIP":
+        return _hop("SKIP", None, "not checked: the previous step's check could not run")
+    return _hop("N-A", None, f"{what}")
+
+
+def classify_invite_dispatch(rows: list[dict[str, str]], mig_when: datetime | None,
+                             now: datetime) -> dict[str, Any]:
+    hits = _hits(rows)
+    by = {m: [h for h in hits if str(h[1].get("message") or "").strip() == m] for m in INVITE_MESSAGES}
+    sent = by["grow_invite_dispatched"]
+    if sent:
+        when = sent[0][0]
+        if len(sent) > 1:
+            return _hop("WARN", when, f"grow_invite_dispatched {len(sent)} times (the mapper dedupes for 24h)", True)
+        return _hop("OK", when, "grow_invite_dispatched", True)
+    if by["grow_invite_skipped"]:
+        when, row = by["grow_invite_skipped"][0]
+        reason = str(row.get("reason") or "").strip()
+        if reason in INVITE_SKIP_REASONS:
+            text = reason
+        else:
+            text = _safe_word(reason, "unrecognised reason") + " (not a known reason)"
+        return _hop("WARN", when, f"grow_invite_skipped reason={text}; no invite was sent")
+    if by["grow_invite_not_prospect"]:
+        return _hop("N-A", by["grow_invite_not_prospect"][0][0],
+                    "grow_invite_not_prospect: not a PROSPECT account (SHOP or FLEET), no invite expected")
+    age = _elapsed(now, mig_when)
+    if age is not None and age < SETTLE_SECONDS:
+        return _hop("WAIT", None, f"no grow_invite_* log line yet ({int(age)}s after migration completed)")
+    mins = f"{int(age // 60)} min after migration completed" if age is not None else "found"
+    return _hop("WARN", None, f"no grow_invite_* log line {mins}")
+
+
+def classify_invite_mapper(rows: list[dict[str, str]], dispatch_when: datetime | None,
+                           now: datetime) -> dict[str, Any]:
+    hits = _hits(rows)
+    words = [(ts, _safe_word(r.get("sendstatus"), "?", _STATUS_WORD)) for ts, r in hits]
+    sent = [ts for ts, w in words if w == "SENT"]
+    if sent:
+        extra = f" ({len(sent)} lines)" if len(sent) > 1 else ""
+        return _hop("OK", sent[0], f"notification.dispatched status=SENT{extra}", True)
+    if words:
+        seen = ", ".join(dict.fromkeys(w for _, w in words))
+        return _hop("WARN", words[0][0], f"notification.dispatched status={seen}; the mapper did not send")
+    age = _elapsed(now, dispatch_when)
+    if age is not None and age < INVITE_HOP_SECONDS:
+        return _hop("WAIT", None, f"no notification.dispatched line yet ({int(age)}s after dispatch)")
+    return _hop("WARN", None, "no notification.dispatched line from the mapper "
+                              f"{int(age) if age is not None else '?'}s after dispatch")
+
+
+def classify_invite_ses(rows: list[dict[str, str]], mapper_when: datetime | None,
+                        dispatch_when: datetime | None, now: datetime) -> dict[str, Any]:
+    hits = _hits(rows)
+    if not hits:
+        age = _elapsed(now, mapper_when)
+        if age is not None and age < INVITE_HOP_SECONDS:
+            return _hop("WAIT", None, f"no send logged yet ({int(age)}s after the mapper)")
+        return _hop("WARN", None, "email sender has not logged a send; check int-notify-email-fun-dlq")
+    ts, first = hits[0]
+    pmid = _safe_word(first.get("pmid"), "<unparsed>")
+    since_dispatch = f"; {max(0, int((ts - dispatch_when).total_seconds()))}s after dispatch" \
+        if ts and dispatch_when else ""
+    ev = f"SES accepted (not a delivery receipt) providerMessageId={pmid}{since_dispatch}"
+    if len(hits) > 1:
+        return _hop("WARN", ts, f"sent {len(hits)} times; {ev}")
+    return _hop("OK", ts, ev)
 
 
 def env_state(rows: list[Row]) -> str:
@@ -1049,20 +1182,73 @@ def index_row(ctx: Ctx, env: str, session: boto3.Session, account_ok: bool) -> R
     return row
 
 
+# ---- stage 8: grow invite email ------------------------------------------------
+
+def email_rows(ctx: Ctx, env: str, session: boto3.Session, mig_status: str, mig_when: datetime | None,
+               since: datetime, now: datetime) -> list[Row]:
+    """dispatch -> mapper -> ses. Each hop is queried only when the one before it passed."""
+    def row(label: str, res: dict[str, Any]) -> Row:
+        return Row("invite", label, res["status"], res["when"], res["evidence"], env=env)
+
+    blocked = invite_upstream(mig_status)
+    if blocked:
+        return [row(label, res) for label, res in zip(EMAIL_LABELS, blocked)]
+    start = mig_when - timedelta(minutes=5) if mig_when else since
+    mig_id = MIG_OFFSET + ctx.entity_id
+    names = ", ".join(f'"{m}"' for m in INVITE_MESSAGES)
+    # Each query names the fields it returns (fields/display): nothing else, and never the
+    # message itself, because the mapper and sender lines carry PII.
+    q_dispatch = (f'fields @timestamp, message, reason | filter entityId = "{mig_id}" '
+                  f"| filter message in [{names}] | sort @timestamp asc | limit 50")
+    q_mapper = (f"filter message like /notification.dispatched/ and message like /notificationKey=GROW_INVITE#{mig_id}_0/ "
+                # `display` (not `fields`) after `parse`: `fields` on a parsed field is a MalformedQuery
+                r"| parse message /status=(?<sendstatus>\w+)/ | sort @timestamp asc | limit 50 | display @timestamp, sendstatus")
+    q_ses = (f"filter message like /Successfully sent email/ and message like /correlationId=GROW_INVITE#{mig_id}( |$)/ "
+             r"| parse message /providerMessageId=(?<pmid>\S+)/ | sort @timestamp asc | limit 50 | display @timestamp, pmid")
+
+    results: dict[str, dict[str, Any]] = {}
+    out: list[Row] = []
+
+    def hop(label: str, prev: dict[str, Any] | None, what: str, run: Any) -> None:
+        mirrored = invite_follow(prev, what) if prev is not None else None
+        if mirrored is not None:
+            out.append(row(label, mirrored))
+            results[label] = mirrored
+            return
+
+        def go() -> Row:
+            res = run()
+            results[label] = res
+            return row(label, res)
+        got = guarded("invite", env, go, label=label)
+        out.extend(got)
+        results.setdefault(label, {"status": "SKIP", "when": None, "evidence": "", "proceed": False})
+
+    hop("dispatch", None, "", lambda: classify_invite_dispatch(
+        insights(session, INVITE_USER_LOG_GROUP, q_dispatch, start, now), mig_when, now))
+    d = results["dispatch"]
+    hop("mapper", d, "no invite dispatched, nothing for the mapper to send", lambda: classify_invite_mapper(
+        insights(session, INVITE_MAPPER_LOG_GROUP, q_mapper, start, now), d["when"], now))
+    m = results["mapper"]
+    hop("ses", m, "mapper did not report SENT, no email expected", lambda: classify_invite_ses(
+        insights(session, INVITE_EMAIL_LOG_GROUP, q_ses, start, now), m["when"], d["when"], now))
+    return out
+
+
 # ---- per-env driver ------------------------------------------------------------
 
 def skip_rows(env: str, why: str) -> list[Row]:
     return [Row(stage, env, "SKIP", None, why, env=env) for stage in ENV_STAGES]
 
 
-def guarded(stage: str, env: str, fn: Any) -> list[Row]:
+def guarded(stage: str, env: str, fn: Any, label: str | None = None) -> list[Row]:
     try:
         out = fn()
     except Exception as e:  # noqa: BLE001 - becomes a loud SKIP row, never a silent success
         kind, msg = classify_aws_error(e, PROFILES[env][0])
         if kind == "auth":
-            return [Row(stage, env, "SKIP", None, msg, env=env)]
-        return [Row(stage, env, "SKIP", None, f"check could not run: {msg}", env=env)]
+            return [Row(stage, label or env, "SKIP", None, msg, env=env)]
+        return [Row(stage, label or env, "SKIP", None, f"check could not run: {msg}", env=env)]
     return out if isinstance(out, list) else [out]
 
 
@@ -1105,6 +1291,7 @@ def run_env(ctx: Ctx, env: str, ledger: dict, locs: list[int], since: datetime, 
     rows += acct
     rows += guarded("psp", env, lambda: psp_row(ctx, env, session, account_id, created_box.get("c"), since, now))
     rows += guarded("index", env, lambda: index_row(ctx, env, session, acct[0].status == "OK"))
+    rows += email_rows(ctx, env, session, mig[0].status, mig[0].when, since, now)
     return rows
 
 
