@@ -66,6 +66,21 @@ if variant == "bare":
     doc["steps"] = [step("A", "red")]
     doc["questions"] = []
     del doc["warnings"]
+if variant == "wide":  # stacking in one lane and column, and an implied edge that spans columns
+    doc["phases"] = [{"id": "p1", "title": "Phase one"}, {"id": "p2", "title": "Phase two"}]
+    doc["steps"] = [
+        step("R1", "green", title="A very long title that has to be cut short"),
+        step("R2", "red"), step("R3", "yellow"),
+        step("S1", "red", dependsOn=["R3"]), step("S2", "red", dependsOn=["R1"]),
+        step("S3", "orange", phase="p2", dependsOn=["S1", "S2", "R3"]),
+        step("U1", "red", phase="p2", dependsOn=["R2"], stale=True),
+        step("W1", "red", phase="p2", dependsOn=["S3", "U1", "R2"])]
+    doc["questions"] = [{"id": "q1", "question": "Q?", "blocks": ["S3"], "status": "open"}]
+    doc["warnings"] = []
+if variant == "nosteps":
+    doc["steps"] = []
+    doc["questions"] = []
+    doc["warnings"] = []
 if variant == "nostatus":
     del doc["steps"][0]["status"]
 json.dump(doc, open(sys.argv[1], "w"), indent=2)
@@ -139,7 +154,9 @@ has "the step grid collapses to one column on a phone" "$OUT" '@media (max-width
 expect "  the step grid column can shrink (minmax(0,1fr))" "$OUT" '\.step\{grid-template-columns:minmax\(0,1fr\)\}'
 expect "chips wrap long refs instead of overflowing" "$OUT" '\.chip\{[^}]*overflow-wrap:anywhere'
 expect "code wraps" "$OUT" 'code\{[^}]*overflow-wrap:anywhere'
-reject "no fixed-width table or svg that forces a horizontal scroll" "$OUT" '(<table|<svg|min-width:[0-9]{3,}px)'
+reject "no fixed-width table or min-width that forces a horizontal scroll" "$OUT" '(<table|min-width:[0-9]{3,}px)'
+expect "the one svg (the graph) scrolls inside its own box instead of shrinking" "$(printf '%s' "$OUT" | tr -d '\n')" '\.graph\{[^}]*overflow-x:auto'
+expect "  and is never squeezed to the page width" "$OUT" '\.graph svg\{[^}]*max-width:none'
 
 # ---- status colours: every class, border + soft background + pill text -------------------
 for c in green yellow orange red; do
@@ -208,6 +225,205 @@ reject "no tag with an event-handler attribute can come out" "$OUT" '<[a-z][^>]*
 has "hostile strings are escaped everywhere (title field)" "$OUT" '&lt;script&gt;alert(1)&lt;/script&gt; &quot;q&quot; &amp; &lt;img src=x onerror=alert(2)&gt;'
 reject "the raw hostile string never appears" "$OUT" '<script>alert'
 expect "the escaped hostile string appears in every text field (>= 12 times)" "$([ "$(printf '%s' "$OUT" | grep -o '&lt;script&gt;alert(1)' | wc -l)" -ge 12 ] && echo yes)" '^yes$'
+
+# ---- development-flow graph ---------------------------------------------------------------
+# graph.py HTML PLAN: parses the <svg> and recomputes the expected layout facts from the plan
+# with its own (different) algorithms: longest path by relaxation and transitive reduction by
+# searching for an alternative path. One "key: value" line per fact.
+cat > "$WORK/graph.py" <<'EOS'
+import json, re, sys
+from html.parser import HTMLParser
+html_text = open(sys.argv[1]).read()
+plan = json.load(open(sys.argv[2]))
+
+class P(HTMLParser):
+    def __init__(self):
+        super().__init__(); self.svg = 0; self.tags = []; self.nodes = {}; self.edges = []; self.lanes = []
+        self.cur = None; self.text = None; self.root = None; self.markers = []; self.in_fig = False
+        self.fig_pos = None; self.order = []
+    def handle_starttag(self, tag, attrs):
+        a = dict(attrs)
+        if tag == "section": self.order.append("section")
+        if tag == "h2": self.order.append("h2")
+        if tag == "svg": self.svg += 1; self.root = a
+        if not self.svg: return
+        self.tags.append(tag)
+        if tag == "a": self.cur = {"cls": a.get("class", ""), "href": a.get("href"), "step": a.get("data-step"),
+                                   "col": int(a["data-col"]), "lane": int(a["data-lane"]), "texts": [], "title": ""}
+        elif tag == "rect" and self.cur is not None:
+            self.cur.update(x=int(a["x"]), y=int(a["y"]), w=int(a["width"]), h=int(a["height"]), dash=a.get("stroke-dasharray"))
+        elif tag == "path" and "data-from" in a: self.edges.append(a)
+        elif tag == "marker": self.markers.append(a.get("id"))
+        elif tag == "g" and a.get("class") == "lane": self.lanes.append("")
+        if tag in ("text", "title"): self.text = tag; self.buf = ""
+    def handle_data(self, d):
+        if self.text: self.buf += d
+    def handle_endtag(self, tag):
+        if tag == "svg": self.svg -= 1
+        if not self.svg: return
+        if tag in ("text", "title") and self.text:
+            if self.cur is not None:
+                if tag == "title": self.cur["title"] = self.buf
+                else: self.cur["texts"].append(self.buf)
+            elif tag == "text": self.lanes[-1] = self.buf
+            self.text = None
+        if tag == "a" and self.cur is not None: self.nodes[self.cur["step"]] = self.cur; self.cur = None
+
+p = P(); p.feed(html_text)
+steps = plan["steps"]
+deps = {s["id"]: set(s.get("dependsOn", [])) for s in steps}
+# expected columns: relax until stable
+col = {i: 0 for i in deps}
+for _ in range(len(deps) + 1):
+    for i, ds in deps.items():
+        for d in ds: col[i] = max(col[i], col[d] + 1)
+edges = {(d, i) for i, ds in deps.items() for d in ds}
+def alt_path(a, c):  # a path a -> ... -> c that does not use the direct edge
+    seen, todo = set(), [x for (u, x) in edges if u == a and x != c]
+    while todo:
+        n = todo.pop()
+        if n == c: return True
+        if n in seen: continue
+        seen.add(n); todo += [x for (u, x) in edges if u == n]
+    return False
+reduced = sorted("%s>%s" % e for e in edges if not alt_path(*e))
+drawn = sorted("%s>%s" % (e["data-from"], e["data-to"]) for e in p.edges)
+N = p.nodes
+def out(k, v): print("%s: %s" % (k, v))
+out("svg_count", len(re.findall(r"<svg\b", html_text)))
+out("role", p.root.get("role") if p.root else None)
+out("aria_label_len", len(p.root.get("aria-label", "")) if p.root else 0)
+out("nodes", len(N))
+out("one_link_per_step", sorted(N) == sorted(s["id"] for s in steps) and all(n["href"] == "#step-" + n["step"] for n in N.values()))
+out("classes", " ".join("%s=%s" % (s["id"], N[s["id"]]["cls"]) for s in steps))
+out("total_dep_edges", len(edges))
+out("drawn_edges", len(drawn))
+out("expected_edges", len(reduced))
+out("edges_match", drawn == reduced)
+out("edges_right", all(N[e["data-from"]]["col"] < N[e["data-to"]]["col"] for e in p.edges))
+out("cols_match", all(N[i]["col"] == col[i] for i in N))
+over = [(a, b) for a in N for b in N if a < b and N[a]["x"] < N[b]["x"] + N[b]["w"] and N[b]["x"] < N[a]["x"] + N[a]["w"]
+        and N[a]["y"] < N[b]["y"] + N[b]["h"] and N[b]["y"] < N[a]["y"] + N[a]["h"]]
+out("overlaps", over or 0)
+vb = [int(float(v)) for v in p.root["viewbox"].split()]
+out("inside_viewbox", all(n["x"] >= 0 and n["y"] >= 0 and n["x"] + n["w"] <= vb[2] and n["y"] + n["h"] <= vb[3] for n in N.values()))
+out("size_attrs_match_viewbox", [int(p.root["width"]), int(p.root["height"])] == vb[2:])
+ph_title = {ph["id"]: ph["title"] for ph in plan["phases"]}
+want_lanes = [ph["title"] for ph in plan["phases"] if any(s["phase"] == ph["id"] for s in steps)]
+out("lanes_ok", p.lanes == want_lanes)
+lane_of = {s["id"]: want_lanes.index(ph_title[s["phase"]]) for s in steps}
+out("node_lane_ok", all(N[i]["lane"] == lane_of[i] for i in N))
+out("dashed", " ".join(sorted(i for i in N if N[i]["dash"])))
+out("forbidden_tags", sorted({t for t in p.tags if t in ("script", "style", "foreignobject")}) or 0)
+out("marker_ids", p.markers)
+out("marker_used", ('url(#%s)' % p.markers[0]) in html_text and html_text.count('id="%s"' % p.markers[0]) == 1)
+out("edge_geometry_ok", all(
+    re.fullmatch(r"M%d,%d C[\d-]+,%d [\d-]+,%d %d,%d" % (N[e["data-from"]]["x"] + N[e["data-from"]]["w"], N[e["data-from"]]["y"] + 22,
+                 N[e["data-from"]]["y"] + 22, N[e["data-to"]]["y"] + 22, N[e["data-to"]]["x"], N[e["data-to"]]["y"] + 22), e["d"])
+    for e in p.edges))
+for i in sys.argv[3:]:
+    out("title[%s]" % i, repr(N[i]["title"]))
+    out("text[%s]" % i, repr(N[i]["texts"]))
+    out("y[%s]" % i, N[i]["y"])
+    out("col[%s]" % i, N[i]["col"])
+fig = html_text.find("<figure"); decided = html_text.find("What is decided"); head_end = html_text.find("</header>")
+out("figure_between_header_and_decided", head_end < html_text.find("Development flow") < fig < html_text.find("<svg") < decided)
+out("figcaption_after_graph", html_text.find("<figcaption") > html_text.find("</svg>"))
+EOS
+
+python3 "$WORK/graph.py" "$WORK/index.html" "$WORK/plan.json" E1 A1 > "$WORK/graph.txt"
+G=$(cat "$WORK/graph.txt")
+has "graph: a Development flow section with a <figure> and <figcaption>" "$OUT" '<section><h2>Development flow</h2><figure><div class="graph"><svg role="group" aria-label="'
+expect "graph: exactly one svg" "$G" '^svg_count: 1$'
+expect "  role=group (not img, which would hide the node links) with a real aria-label" "$G" '^role: group$'
+expect "  aria-label is not empty" "$G" '^aria_label_len: [1-9][0-9]+$'
+expect "graph: sits under the header and above What is decided, caption after the drawing" "$G" '^figure_between_header_and_decided: True$'
+expect "  caption comes after the svg" "$G" '^figcaption_after_graph: True$'
+expect "graph: one node per step" "$G" '^nodes: 6$'
+expect "  each is a link to its step card" "$G" '^one_link_per_step: True$'
+expect "  each carries its status class" "$G" '^classes: A1=gnode s-green A2=gnode s-yellow B1=gnode s-orange B2=gnode s-orange B3=gnode s-red E1=gnode s-red$'
+expect "graph: the edge count is the reduced count (B1 -> A2, A1 with A2 -> A1 drops A1->B1)" "$G" '^drawn_edges: 3$'
+expect "  that equals the independently computed reduction" "$G" '^expected_edges: 3$'
+expect "  the plan lists 4 dependencies in all" "$G" '^total_dep_edges: 4$'
+expect "  and the drawn edges are exactly the reduced ones" "$G" '^edges_match: True$'
+expect "graph: every edge runs from a lower column to a higher one" "$G" '^edges_right: True$'
+expect "  columns are the longest-path depth" "$G" '^cols_match: True$'
+expect "graph: no two nodes overlap" "$G" '^overlaps: 0$'
+expect "  all nodes are inside the viewBox" "$G" '^inside_viewbox: True$'
+expect "  the width and height attributes are the viewBox size (natural size)" "$G" '^size_attrs_match_viewbox: True$'
+expect "graph: one lane per non-empty phase, in phase order (the empty phase gets none)" "$G" '^lanes_ok: True$'
+expect "  and each step sits in its phase's lane" "$G" '^node_lane_ok: True$'
+expect "graph: edges leave a node's right edge and enter the next one's left edge" "$G" '^edge_geometry_ok: True$'
+expect "graph: only the stale step is dashed" "$G" '^dashed: A2$'
+expect "graph: no script, style or foreignObject inside the svg" "$G" '^forbidden_tags: 0$'
+expect "graph: one arrowhead marker, defined once, with an id of its own" "$G" "^marker_ids: \\['graph-arrow'\\]$"
+expect "  and it is the one the edges use" "$G" '^marker_used: True$'
+has "graph: node text is a bold mono id and a title line" "$OUT" '<text class="nid" '
+expect "graph: edges use currentColor and node colours come from the page variables" "$(printf '%s' "$OUT" | tr -d '\n')" '\.gedge\{[^}]*stroke:currentColor.*\.gnode\.s-green \.nbox\{fill:var\(--ok-soft\);stroke:var\(--ok\)\}.*\.gnode\.s-red \.nbox\{fill:var\(--risk-soft\);stroke:var\(--risk\)\}'
+expect "graph: keyboard focus on a node is visible (focus-visible rule on .gnode, drawn on the box)" "$(printf '%s' "$OUT" | tr -d '\n')" '\.gnode:focus-visible\{outline:none\}\.gnode:focus-visible \.nbox\{stroke:var\(--accent\);stroke-width:3\}'
+expect "  and no role=img remains anywhere in the page" "$(printf '%s' "$OUT" | grep -c 'role="img"' || true)" '^0$'
+expect "  text stays between 11 and 13px" "$(printf '%s' "$OUT" | grep -oE '\.(nid|nttl|lane-label)\{[^}]*\}' | grep -oE '[0-9]+px' | tr '\n' ' ')" '^(1[123]px )+$'
+has "graph: the caption says implied dependencies are omitted" "$OUT" 'Implied (transitive) dependencies are omitted here'
+expect "  and has a four-colour key" "$(python3 - "$WORK/index.html" <<'EOF'
+import re, sys
+t = open(sys.argv[1]).read()
+cap = t[t.find("<figcaption"):t.find("</figcaption>")]
+print(" ".join(re.findall(r'class="sw (s-\w+)"', cap)))
+EOF
+)" '^s-green s-yellow s-orange s-red$'
+expect "  and says what the colours and clicks mean" "$OUT" 'Colour is status;.*click a step to jump to its card'
+
+# Hostile strings in a node: escaped in <text> and in <title>, never raw.
+expect "graph: a hostile title reads back as plain text in <title> (full)" "$G" "^title\\[E1\\]: .*<script>alert\\(1\\)</script> \"q\" & <img src=x onerror=alert\\(2\\)>"
+expect "  and as a cut-down plain string in <text>" "$G" "^text\\[E1\\]: \\['E1', '<script>alert\\(1\\)</scrip…'\\]$"
+has "  the raw page carries it escaped in <text>" "$OUT" '<text class="nttl" x="'
+has "  escaped in <title>" "$OUT" '<title>E1: &lt;script&gt;alert(1)&lt;/script&gt; &quot;q&quot; &amp; &lt;img src=x onerror=alert(2)&gt;'
+python3 - "$WORK/index.html" > "$WORK/svg.txt" <<'EOF'
+import sys
+t = open(sys.argv[1]).read()
+print(t[t.find("<svg"):t.find("</svg>")])
+EOF
+reject "  no raw script, img, style or foreignObject tag in the svg source" "$(cat "$WORK/svg.txt")" '<(script|img|style|foreignObject)'
+reject "  no event-handler attribute in the svg source" "$(cat "$WORK/svg.txt")" '<[a-z][^>]* on[a-z]+='
+has "graph: the status label and statusWhy are in the tooltip" "$OUT" '<title>A1: Done thing
+Completed
+why A1</title>'
+
+# A second fixture: stacking in one lane and column, barycentre ordering, an implied edge
+# that spans columns (R3 -> S3 beside R3 -> S1 -> S3), a long title.
+python3 "$WORK/gen.py" "$WORK/wide.json" wide
+render "$WORK/wide.json"
+printf '%s' "$OUT" > "$WORK/wide.html"
+rc_is "wide plan renders: exit 0" "$RC" 0
+python3 "$WORK/graph.py" "$WORK/wide.html" "$WORK/wide.json" R1 R3 S1 S2 U1 > "$WORK/wide.txt"
+W=$(cat "$WORK/wide.txt")
+expect "wide: reduced edge set matches" "$W" '^edges_match: True$'
+expect "  8 steps, 9 listed dependencies, 7 drawn (R3->S3 and R2->W1 are implied)" "$(printf '%s\n' "$W" | grep -E '^(nodes|total_dep_edges|drawn_edges):' | tr '\n' ' ')" '^nodes: 8 total_dep_edges: 9 drawn_edges: 7 $'
+expect "  columns, rights, overlaps" "$(printf '%s\n' "$W" | grep -E '^(cols_match|edges_right|overlaps|inside_viewbox):' | tr '\n' ' ')" '^edges_right: True cols_match: True overlaps: 0 inside_viewbox: True $'
+expect "  stacked roots in one lane and column get different rows" "$(printf '%s\n' "$W" | grep -E '^y\[(R1|R3)\]:' | sort -u | wc -l | tr -d ' ')" '^2$'
+expect "  the stack is ordered by dependency position, not plan order: S2 (dep R1) above S1 (dep R3)" "$(python3 - "$WORK/wide.txt" <<'EOF'
+import re, sys
+y = dict(re.findall(r"^y\[(\w+)\]: (\d+)$", open(sys.argv[1]).read(), re.M))
+print("above" if int(y["S2"]) < int(y["S1"]) else "below")
+EOF
+)" '^above$'
+expect "  the stale step is the only dashed one" "$W" '^dashed: U1$'
+expect "  a long title is cut with an ellipsis" "$W" "text\\[R1\\]: \\['R1', 'A very long title that…'\\]"
+has "  the full long title is in the tooltip" "$W" 'A very long title that has to be cut short'
+if [ "$(python3 "$WORK/check.py" "$WORK/wide.html")" = clean ]; then ok "  markup balances and every anchor has a target"; else bad "wide markup check" "$(python3 "$WORK/check.py" "$WORK/wide.html")"; fi
+
+# Determinism and the empty plan.
+python3 "$WORK/gen.py" "$WORK/wide2.json" wide
+if [ "$("$RENDER" "$WORK/wide.json")" = "$("$RENDER" "$WORK/wide2.json")" ]; then ok "graph: two renders of the same plan are byte-identical"; else bad "graph output differs between renders" ""; fi
+python3 "$WORK/gen.py" "$WORK/nosteps.json" nosteps
+render "$WORK/nosteps.json"
+rc_is "a plan with no steps renders: exit 0" "$RC" 0
+lacks "  and has no Development flow section" "$OUT" 'Development flow'
+lacks "  and no svg" "$OUT" '<svg'
+has "  but still has the rest" "$OUT" '<h2>Where it stands</h2>'
+python3 "$WORK/gen.py" "$WORK/bare.json" bare
+render "$WORK/bare.json"
+has "a one-step plan with no dependsOn still draws its node" "$OUT" 'data-step="A" data-col="0" data-lane="0"'
 
 # ---- bare plan and failures ---------------------------------------------------------------
 python3 "$WORK/gen.py" "$WORK/bare.json" bare

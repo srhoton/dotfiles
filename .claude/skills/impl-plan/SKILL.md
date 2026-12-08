@@ -31,7 +31,7 @@ Parse `$ARGUMENTS`: `--refresh <url>` goes to step 7; otherwise `<source>` (opti
    - Gaps and ambiguities in the source become `questions`, each with the step ids it `blocks`. Don't ask them interactively.
    - `plan.title` is a 2-4 word name. `plan.slug` names the scratch directory.
 4. **Validate and score:** `~/.claude/bin/impl-plan-status plan.json --discover --write`. Exit 2 names the bad field: fix the plan and rerun. `--discover` only prints suggested PRs; confirm each against its ticket before adding it to a step's `prs`, then rerun. Exit 1 means gh failed: the steps that need it are marked stale (never green unless every readable PR is merged and every unreadable PR was last seen merged) and each unreadable PR is a "PR state unknown" warning: report it, don't paper over it. Exit 2 can also mean `plan.json` changed while it was being scored: nothing was written, rerun.
-5. **Render:** `~/.claude/bin/impl-plan-render plan.json > index.html`.
+5. **Render:** `~/.claude/bin/impl-plan-render plan.json > index.html`. The page opens with a dependency graph built from each step's `dependsOn`, so keep those accurate.
 6. **Publish** with the Artifact tool. Include `plan.json` as a supporting file next to `index.html`, so a later session can refresh from the URL alone. Keep a local copy of both at `~/.claude/scratch/plans/<slug>/` (`mkdir -p`). Load `artifact-design` once, as the tool requires; the template is fixed, so no new design pass is needed.
 7. **`--refresh <url>`:**
    - `Artifact read path:"plan.json"` and save it to `~/.claude/scratch/plans/<slug>/plan.json`;
