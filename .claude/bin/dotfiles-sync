@@ -34,8 +34,11 @@
 # script; a path missing in the source is skipped). Each directory is rsynced
 # to its own destination and each file to its full destination path, with no
 # --delete. Never copied: __pycache__, settings.json, local-model.env,
-# local-model.key, knowledge/sfn-failure-patterns.md; skills/rex and
-# skills/synced are never touched, copied or deleted.
+# local-model.key, knowledge/sfn-failure-patterns.md; knowledge/repo-boards.json
+# (the impl-plan board map: machine-local runtime data written by
+# `impl-plan-boards --set`, so it is never copied, overwritten or deleted, and
+# never listed; the dotfiles copy is only a shareable mirror, back-ported by hand);
+# skills/rex and skills/synced are never touched, copied or deleted.
 #
 # The source is `git archive` of the ref, so `export-ignore` / `export-subst` in a
 # .gitattributes of the dotfiles repo would change the exported tree (there are none
@@ -115,6 +118,7 @@ SYNC_DIRS="agents archive bin commands hooks knowledge routines rules sandbox sc
 SYNC_FILES="CLAUDE.md statusline-command.sh settings.local.json"
 COMMON_EXCL="--exclude=__pycache__ --exclude=settings.json --exclude=local-model.env --exclude=local-model.key"
 SFN_REL="knowledge/sfn-failure-patterns.md"
+BOARDS_REL="knowledge/repo-boards.json"
 STATE_NAME=".dotfiles-sync-state"
 
 die() { echo "dotfiles-sync: $2" >&2; exit "$1"; }
@@ -166,7 +170,7 @@ is_synced() {
 is_protected() {
   local rel="$1"
   case "$rel" in
-    skills/rex|skills/rex/*|skills/synced|skills/synced/*|"$SFN_REL") return 0 ;;
+    skills/rex|skills/rex/*|skills/synced|skills/synced/*|"$SFN_REL"|"$BOARDS_REL") return 0 ;;
   esac
   case "/$rel/" in */__pycache__/*) return 0 ;; esac
   case "${rel##*/}" in settings.json|local-model.env|local-model.key) return 0 ;; esac
@@ -176,7 +180,7 @@ is_protected() {
 dir_excludes() {
   case "$1" in
     skills) echo "--exclude=/rex --exclude=/synced" ;;
-    knowledge) echo "--exclude=/sfn-failure-patterns.md" ;;
+    knowledge) echo "--exclude=/sfn-failure-patterns.md --exclude=/repo-boards.json" ;;
     *) echo "" ;;
   esac
 }

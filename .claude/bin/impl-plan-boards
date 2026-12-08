@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""impl-plan-boards: map an /impl-plan plan.json's repos to Jira boards, and split its steps per board.
+
+Usage:
+  impl-plan-boards PLAN.json [--map FILE]
+  impl-plan-boards --set REPO=KEY [REPO=KEY ...] [--map FILE] [--replace]
+
+The map is knowledge/repo-boards.json (default: <this script's dir>/../knowledge/repo-boards.json,
+resolved from the script's real path): {"version": 1, "repos": {"widgets-svc": "WID", "gadgets-": "GAD"}}.
+The map is machine-local runtime data (dotfiles-sync never copies it); a MISSING map is an empty map in
+plan mode (everything unmapped), and --set creates it. A malformed map is an error (exit 2).
+A key ending in "-" is a prefix. Lookup for a repo name: an exact key beats a prefix, and the longest
+prefix wins. A name of the form owner/repo is matched on the full string first, then on the part
+after the slash, but only by exact keys: a plain prefix key (no "/") applies to the part after the
+slash alone (so "acme-" never matches the owner of acme-org/widgets), and a prefix key that contains
+"/" (acme/widgets-) is matched against the full string. Values are Jira project keys (^[A-Z][A-Z0-9]*$).
+
+Plan mode prints JSON on stdout:
+  repos      every repo the plan names -> board key or null (sorted by name)
+  unmapped   the repos with no board (sorted)
+  boards     the distinct boards, most stories first, then by key (so boards[0] is the default epic home)
+  stories    one entry per (step, board), in plan order: {step, title, board, repos, existing,
+             otherTickets}. A step whose repos map to two boards yields two entries (boards in order of
+             first repo). Repos with no board make a board-null entry; a step with no repos is one
+             board-null entry. Nothing is dropped. existing is the step's tickets whose Jira project
+             equals the entry's board (a list, usually empty; always empty for a board-null entry): a
+             non-empty list means that (step, board) is already ticketed, so a re-run must not create it
+             again. otherTickets is the step's tickets on a board that has no story for this step (an
+             older single-board run ticketed it elsewhere); disjoint from existing, and for a board-null
+             entry all of the step's tickets. A ticket on a sibling story's board is not listed.
+  mixedSteps step ids that have both mapped and unmapped repos (they get a board entry plus a
+             board-null one). The caller must stop and map the repos, never ticket such a step.
+  epics      plan.epics (the epics already recorded on the plan)
+  crossBoard true when more than one board is involved
+
+--set writes the answers into the map atomically (the map path is resolved with realpath first, so a
+symlinked map keeps its link; temp file in the target's directory with the existing file's mode, then
+rename). It validates the key and the repo name (it does not load the plan validator), refuses to change
+an existing different mapping without --replace (nothing is written then), and aborts with exit 2 if the
+file's bytes changed between its read and the rename.
+
+Exit codes: 0 all repos mapped (or --set done), 1 some repos unmapped (the list is still printed),
+2 invalid plan, invalid map, unusable validator or usage. Standard library only. Tests: bin/tests/impl-plan-boards.sh.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import sys
+import tempfile
+from typing import Any
+
+BOARD_RE = re.compile(r"^[A-Z][A-Z0-9]*$")
+# The same pattern as impl-plan-status's REPO_RE (a test compares them), kept here so --set
+# does not need to load the validator.
+REPO_RE = re.compile(r"^(?:([A-Za-z0-9][A-Za-z0-9-]*)/)?([A-Za-z0-9._-]+)$")
+MAP_VERSION = 1
+
+
+class MapError(Exception):
+    """The map file is unreadable or malformed, a --set request is invalid, or the validator cannot be loaded."""
+
+
+def _load_validator() -> Any:
+    """The validator in impl-plan-status (one source of truth for the plan shape)."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "impl-plan-status")
+    sys.dont_write_bytecode = True
+    try:
+        loader = importlib.machinery.SourceFileLoader("impl_plan_status", path)
+        spec = importlib.util.spec_from_loader("impl_plan_status", loader)
+        if spec is None:
+            raise ImportError("no loader")
+        mod = importlib.util.module_from_spec(spec)
+        loader.exec_module(mod)
+    except (OSError, ImportError, SyntaxError) as e:
+        raise MapError(f"cannot load the plan validator {path} ({getattr(e, 'strerror', None) or e}); it must sit next to impl-plan-boards") from None
+    return mod
+
+
+def default_map_path() -> str:
+    here = os.path.dirname(os.path.realpath(__file__))
+    return os.path.normpath(os.path.join(here, "..", "knowledge", "repo-boards.json"))
+
+
+def parse_map(raw: Any, path: str, repo_re: re.Pattern[str]) -> dict[str, str]:
+    """Validate a parsed map document and return its repos table."""
+    if not isinstance(raw, dict) or set(raw) != {"version", "repos"}:
+        raise MapError(f"{path}: must be an object with exactly the keys version and repos")
+    if type(raw["version"]) is not int or raw["version"] != MAP_VERSION:
+        raise MapError(f"{path}: version must be {MAP_VERSION}")
+    repos = raw["repos"]
+    if not isinstance(repos, dict):
+        raise MapError(f"{path}: repos must be an object")
+    for name, board in repos.items():
+        if not repo_re.match(name):
+            raise MapError(f"{path}: repos key {name!r} is not a repo name")
+        if not isinstance(board, str) or not BOARD_RE.match(board):
+            raise MapError(f"{path}: repos[{name!r}] must be a Jira project key (A-Z, 0-9, starting with a letter)")
+    return dict(repos)
+
+
+def read_bytes(path: str) -> bytes | None:
+    """The file's bytes, or None when it does not exist."""
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        raise MapError(f"{path}: cannot read ({e.strerror or e})") from None
+
+
+def parse_bytes(data: bytes, path: str, repo_re: re.Pattern[str]) -> dict[str, str]:
+    try:
+        raw = json.loads(data.decode("utf-8"))
+    except ValueError as e:  # includes UnicodeDecodeError and json.JSONDecodeError
+        raise MapError(f"{path}: not valid JSON ({e})") from None
+    return parse_map(raw, path, repo_re)
+
+
+def read_map(path: str, repo_re: re.Pattern[str]) -> dict[str, str]:
+    """The map's repos table. A missing file is an empty map; a malformed one is an error."""
+    data = read_bytes(path)
+    return {} if data is None else parse_bytes(data, path, repo_re)
+
+
+def lookup(name: str, table: dict[str, str]) -> str | None:
+    """The board for a repo name: an exact key (the full string, then the part after the slash), else
+    the longest prefix key (a key ending in "-"). A prefix key with no "/" is matched against the part
+    after the slash only (never the owner); a prefix key with a "/" is matched against the full string."""
+    plain = name.split("/", 1)[1] if "/" in name else name
+    for form in (name, plain):
+        if form in table:
+            return table[form]
+    best: str | None = None
+    for key in table:
+        if not key.endswith("-"):
+            continue
+        if not (name.startswith(key) if "/" in key else plain.startswith(key)):
+            continue
+        if best is None or len(key) > len(best):
+            best = key
+    return table[best] if best is not None else None
+
+
+def build(doc: dict[str, Any], table: dict[str, str]) -> dict[str, Any]:
+    repos: dict[str, str | None] = {}
+    stories: list[dict[str, Any]] = []
+    mixed: list[str] = []
+    for step in doc["steps"]:
+        names = list(dict.fromkeys(r["name"] for r in step["repos"]))
+        have = step.get("tickets", [])
+        for n in names:
+            if n not in repos:
+                repos[n] = lookup(n, table)
+        groups: dict[str | None, list[str]] = {}
+        for n in names:
+            groups.setdefault(repos[n], []).append(n)
+        # Mapped boards first, in order of each board's first repo; unmapped repos last.
+        order = [b for b in groups if b is not None] + ([None] if None in groups else [])
+        if not order:
+            order, groups = [None], {None: []}
+        if None in groups and len(order) > 1:
+            mixed.append(step["id"])
+        for b in order:
+            existing = [t for t in have if b is not None and t.rsplit("-", 1)[0] == b]
+            # Tickets on a board with no story for this step (an older single-board run): they are not
+            # "existing" here, but the step may well be ticketed already. A ticket on a sibling story's
+            # board is that sibling's own, so it is not listed. A board-null story lists all of them.
+            other = [t for t in have if b is None or (t.rsplit("-", 1)[0] != b and t.rsplit("-", 1)[0] not in order)]
+            stories.append({"step": step["id"], "title": step["title"], "board": b, "repos": groups[b],
+                            "existing": existing, "otherTickets": other})
+    counts: dict[str, int] = {}
+    for s in stories:
+        if s["board"] is not None:
+            counts[s["board"]] = counts.get(s["board"], 0) + 1
+    boards = sorted(counts, key=lambda b: (-counts[b], b))
+    return {
+        "repos": {n: repos[n] for n in sorted(repos)},
+        "unmapped": sorted(n for n, b in repos.items() if b is None),
+        "boards": boards,
+        "stories": stories,
+        "mixedSteps": mixed,
+        "epics": list(doc["plan"].get("epics", [])),
+        "crossBoard": len(boards) > 1,
+    }
+
+
+def write_map_atomic(path: str, table: dict[str, str], expected: bytes | None) -> None:
+    """Replace the map at path (a symlink is followed, so the link survives) by temp file plus rename,
+    keeping the existing file's mode. expected is the bytes the caller read (None: no file); if the
+    file differs just before the rename, nothing is written."""
+    target = os.path.realpath(path)
+    directory = os.path.dirname(target)
+    try:
+        mode = os.stat(target).st_mode & 0o777
+    except FileNotFoundError:
+        mode = 0o644
+    fd, tmp = tempfile.mkstemp(prefix=".repo-boards-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"version": MAP_VERSION, "repos": {k: table[k] for k in sorted(table)}}, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        if read_bytes(target) != expected:
+            raise MapError(f"{target} changed while impl-plan-boards was updating it; nothing was written, rerun the command")
+        os.replace(tmp, target)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def set_mappings(pairs: list[str], path: str, replace: bool, repo_re: re.Pattern[str]) -> list[str]:
+    """Apply REPO=KEY pairs to the map at path (created if absent). Returns the lines to print."""
+    wanted: dict[str, str] = {}
+    for pair in pairs:
+        repo, sep, board = pair.partition("=")
+        if not sep:
+            raise MapError(f"{pair!r}: expected REPO=KEY")
+        if not repo_re.match(repo):
+            raise MapError(f"{pair!r}: {repo!r} is not a repo name")
+        if not BOARD_RE.match(board):
+            raise MapError(f"{pair!r}: {board!r} is not a Jira project key (A-Z, 0-9, starting with a letter)")
+        if wanted.get(repo, board) != board:
+            raise MapError(f"{repo!r} is given two boards ({wanted[repo]} and {board})")
+        wanted[repo] = board
+    data = read_bytes(path)
+    table = {} if data is None else parse_bytes(data, path, repo_re)
+    lines: list[str] = []
+    for repo in sorted(wanted):
+        old = table.get(repo)
+        if old is not None and old != wanted[repo] and not replace:
+            raise MapError(f"{repo!r} is already mapped to {old}, not {wanted[repo]}; nothing was written (use --replace to change it)")
+        lines.append(f"{repo}={wanted[repo]}" + ("" if old is None else " (unchanged)" if old == wanted[repo] else f" (was {old})"))
+        table[repo] = wanted[repo]
+    write_map_atomic(path, table, data)
+    return lines
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str) -> Any:
+        print(f"impl-plan-boards: {message}", file=sys.stderr)
+        raise SystemExit(2)
+
+
+def main(argv: list[str]) -> int:
+    ap = _Parser(prog="impl-plan-boards", usage="impl-plan-boards PLAN.json [--map FILE]\n"
+                 "       impl-plan-boards --set REPO=KEY [REPO=KEY ...] [--map FILE] [--replace]")
+    ap.add_argument("plan", nargs="?")
+    ap.add_argument("--map", dest="map_path")
+    ap.add_argument("--set", dest="pairs", action="append", nargs="+", metavar="REPO=KEY")
+    ap.add_argument("--replace", action="store_true")
+    args = ap.parse_args(argv)
+    map_path = args.map_path or default_map_path()
+    if args.pairs:
+        if args.plan is not None:
+            ap.error("--set takes no PLAN.json")
+        try:
+            lines = set_mappings([p for group in args.pairs for p in group], map_path, args.replace, REPO_RE)
+        except (MapError, OSError) as e:
+            print(f"impl-plan-boards: {e}", file=sys.stderr)
+            return 2
+        print("\n".join(lines))
+        return 0
+    if args.replace:
+        ap.error("--replace only applies to --set")
+    if args.plan is None:
+        ap.error("PLAN.json is required (or --set REPO=KEY ...)")
+    try:
+        mod = _load_validator()
+        try:
+            doc = mod.load(args.plan)
+        except mod.ValidationError as e:
+            raise MapError(str(e)) from None
+        table = read_map(map_path, REPO_RE)
+    except MapError as e:
+        print(f"impl-plan-boards: {e}", file=sys.stderr)
+        return 2
+    out = build(doc, table)
+    print(json.dumps(out, indent=2, ensure_ascii=False))
+    return 1 if out["unmapped"] else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

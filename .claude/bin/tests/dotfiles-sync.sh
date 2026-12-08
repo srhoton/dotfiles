@@ -727,6 +727,41 @@ ds --apply --ref no-such-branch
 eq "15 a refused apply exits 2" "$RC" 2
 absent "15 the lock is released when the run dies" "$C/.dotfiles-sync.lock"
 
+# ---- 16. knowledge/repo-boards.json is machine-local --------------------------------------
+mkenv
+put .claude/knowledge/note.md "shared note"
+put .claude/knowledge/repo-boards.json '{"version": 1, "repos": {}}'
+publish "base with an empty repo-boards mirror"
+ds
+lacks "16 the repo-boards mirror is not planned as NEW" "$OUT" "repo-boards"
+ds --apply --no-tests
+eq "16 first apply exits 0" "$RC" 0
+content "16 a normal knowledge file is copied" "$C/knowledge/note.md" "shared note"
+absent "16 the repo-boards mirror is not copied to the live dir" "$C/knowledge/repo-boards.json"
+LIVE_MAP='{"version": 1, "repos": {"widgets-svc": "WID"}}'
+live knowledge/repo-boards.json "$LIVE_MAP"
+ds
+lacks "16 a live-edited repo-boards.json is not listed (no KEEP)" "$OUT" "repo-boards"
+eq "16 and the dry run exits 0 (no conflict)" "$RC" 0
+has "16 SUMMARY has no keep and no conflicts" "$(summary)" "keep=0"
+put .claude/knowledge/repo-boards.json '{"version": 1, "repos": {"other-": "OTH"}}'
+put .claude/knowledge/note.md "shared note v2"
+publish "mirror changes upstream"
+ds --apply --no-tests
+eq "16 apply after an upstream mirror change exits 0" "$RC" 0
+content "16 the live repo-boards.json is not overwritten" "$C/knowledge/repo-boards.json" "$LIVE_MAP"
+content "16 the other knowledge file still updates" "$C/knowledge/note.md" "shared note v2"
+lacks "16 no KEEP is reported for repo-boards.json" "$OUT" "KEEP"
+ds --apply --no-tests --force-update knowledge/repo-boards.json
+content "16 --force-update does not overwrite it either" "$C/knowledge/repo-boards.json" "$LIVE_MAP"
+git -C "$D" rm -q .claude/knowledge/repo-boards.json
+publish "delete the mirror upstream"
+ds --apply --no-tests
+eq "16 an upstream delete of the mirror exits 0" "$RC" 0
+content "16 the live repo-boards.json is not deleted" "$C/knowledge/repo-boards.json" "$LIVE_MAP"
+lacks "16 no DELETE for repo-boards.json" "$OUT" "DELETE"
+lacks "16 it is not reported live-only" "$OUT" "LIVE-ONLY"
+
 echo
 echo "passed=$PASS failed=$FAIL"
 [ "$FAIL" = 0 ]
