@@ -10,6 +10,13 @@ green --ok (completed), yellow --pr (PR out), orange --gate (design gate), red -
 started); each is a left border, a soft background and the pill text, and the pill says it in
 words. Every string from the plan is HTML-escaped; backtick spans become <code>.
 
+The page opens with a "Development flow" section: a hand-built inline SVG dependency graph (no
+script, style or foreignObject inside it; colours come from the page CSS variables, so dark
+mode works). One lane per non-empty phase, in phase order; a step's column is its longest-path
+depth from the roots, so every arrow points right; steps sharing a lane and column stack,
+ordered by the barycentre of their dependencies. Only the transitive reduction of `dependsOn`
+is drawn (the step cards still list every dependency). A plan with no steps gets no section.
+
 Exit 0 rendered, 2 unreadable or invalid plan, or a step without a status (names the field).
 Standard library only. Tests: bin/tests/impl-plan-render.sh.
 """
@@ -88,6 +95,24 @@ section{display:flex;flex-direction:column;gap:16px;min-width:0}
 .sw.s-yellow{background:var(--pr)}
 .sw.s-orange{background:var(--gate)}
 .sw.s-red{background:var(--risk)}
+figure{margin:0;display:flex;flex-direction:column;gap:10px;min-width:0}
+figcaption{display:flex;flex-direction:column;gap:8px;color:var(--muted);font-size:.9rem;min-width:0}
+.graph{overflow-x:auto;background:var(--surface);border:1px solid var(--rule);border-radius:6px;padding:8px}
+.graph svg{display:block;max-width:none}
+.graph .lane-bg{fill:var(--bg);stroke:var(--rule)}
+.graph .lane-label{fill:var(--muted);font:600 12px var(--mono)}
+.graph .gedge{fill:none;stroke:currentColor;stroke-opacity:.45;stroke-width:1.5}
+.gnode{text-decoration:none}
+.graph .nbox{fill:var(--surface);stroke:var(--rule);stroke-width:1.5}
+.graph .nid{fill:var(--ink);font:600 12px var(--mono)}
+.graph .nttl{fill:var(--ink);font:400 11px var(--body)}
+.gnode.s-green .nbox{fill:var(--ok-soft);stroke:var(--ok)}
+.gnode.s-yellow .nbox{fill:var(--pr-soft);stroke:var(--pr)}
+.gnode.s-orange .nbox{fill:var(--gate-soft);stroke:var(--gate)}
+.gnode.s-red .nbox{fill:var(--risk-soft);stroke:var(--risk)}
+.gnode:hover .nbox{stroke-width:2.5}
+.gnode:focus-visible{outline:none}
+.gnode:focus-visible .nbox{stroke:var(--accent);stroke-width:3}
 .callout{background:var(--gate-soft);border:1px solid var(--gate);border-left-width:5px;border-radius:6px;padding:12px 16px;display:flex;flex-direction:column;gap:6px;min-width:0}
 .callout ul{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:4px;font-size:.92rem}
 .phase{display:flex;flex-direction:column;border:1px solid var(--rule);border-radius:6px;overflow:hidden;background:var(--surface)}
@@ -262,6 +287,143 @@ def render_question(q: dict[str, Any], resolved: bool) -> str:
             f'{extra}{blocked}{owner}</li>')
 
 
+# ---- development-flow graph ------------------------------------------------------------------
+
+NODE_W, NODE_H = 168, 44
+COL_GAP, ROW_GAP = 64, 12
+PAD_X, PAD_Y = 14, 8
+LANE_BAND, LANE_PAD_B, LANE_GAP = 28, 12, 10
+TITLE_MAX = 24
+MIN_W = 360
+ARROW_ID = "graph-arrow"
+
+
+def _deps(steps: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """step id -> its dependsOn, de-duplicated, in the plan's order."""
+    return {s["id"]: list(dict.fromkeys(s.get("dependsOn", []))) for s in steps}
+
+
+def _depths(deps: dict[str, list[str]]) -> dict[str, int]:
+    """Longest-path depth from the roots (0 with no deps). The plan is already known to be acyclic."""
+    memo: dict[str, int] = {}
+
+    def depth(i: str) -> int:
+        if i not in memo:
+            memo[i] = 1 + max(depth(d) for d in deps[i]) if deps[i] else 0
+        return memo[i]
+
+    return {i: depth(i) for i in deps}
+
+
+def _reduce(deps: dict[str, list[str]]) -> dict[str, list[str]]:
+    """Transitive reduction: drop the edge d -> i when another dependency b of i already depends on d."""
+    anc: dict[str, set[str]] = {}
+
+    def ancestors(i: str) -> set[str]:
+        if i not in anc:
+            out: set[str] = set()
+            for d in deps[i]:
+                out.add(d)
+                out |= ancestors(d)
+            anc[i] = out
+        return anc[i]
+
+    return {i: [d for d in ds if not any(d in ancestors(b) for b in ds if b != d)] for i, ds in deps.items()}
+
+
+def _layout(doc: dict[str, Any], reduced: dict[str, list[str]], depth: dict[str, int]) -> dict[str, Any]:
+    """Lanes (non-empty phases, in order), a (x, y, col, lane) per step, and the canvas size."""
+    steps: list[dict[str, Any]] = doc["steps"]
+    order = {s["id"]: n for n, s in enumerate(steps)}
+    lanes = [(ph, [s for s in steps if s["phase"] == ph["id"]]) for ph in doc["phases"]]
+    lanes = [(ph, mine) for ph, mine in lanes if mine]
+    ncols = max(depth.values()) + 1
+    groups: dict[tuple[int, int], list[dict[str, Any]]] = {}
+    for li, (_, mine) in enumerate(lanes):
+        for s in mine:
+            groups.setdefault((li, depth[s["id"]]), []).append(s)
+    tops: list[int] = []
+    heights: list[int] = []
+    y = PAD_Y
+    for li in range(len(lanes)):
+        rows = max(len(groups.get((li, c), [])) for c in range(ncols))
+        h = LANE_BAND + rows * NODE_H + (rows - 1) * ROW_GAP + LANE_PAD_B
+        tops.append(y)
+        heights.append(h)
+        y += h + LANE_GAP
+    pos: dict[str, dict[str, int]] = {}
+    for col in range(ncols):
+        x = PAD_X + col * (NODE_W + COL_GAP)
+        for li in range(len(lanes)):
+            def key(s: dict[str, Any]) -> tuple[float, int]:
+                ys = [pos[d]["y"] + NODE_H / 2 for d in reduced[s["id"]]]
+                return (sum(ys) / len(ys) if ys else 0.0, order[s["id"]])
+            for row, s in enumerate(sorted(groups.get((li, col), []), key=key)):
+                pos[s["id"]] = {"x": x, "y": tops[li] + LANE_BAND + row * (NODE_H + ROW_GAP), "col": col, "lane": li}
+    width = max(MIN_W, 2 * PAD_X + ncols * NODE_W + (ncols - 1) * COL_GAP)
+    return {"lanes": lanes, "tops": tops, "heights": heights, "pos": pos, "width": width,
+            "height": y - LANE_GAP + PAD_Y, "ncols": ncols}
+
+
+def _short(title: str) -> str:
+    t = title.replace("`", "")
+    return t if len(t) <= TITLE_MAX else t[:TITLE_MAX - 1].rstrip() + "…"
+
+
+def _node(s: dict[str, Any], p: dict[str, int]) -> str:
+    sid, status = s["id"], s["status"]
+    tip = f"{sid}: {s['title']}\n{STATUS_LABEL[status]}" + (f"\n{s['statusWhy']}" if s.get("statusWhy") else "")
+    dash = ' stroke-dasharray="5 3"' if s.get("stale") else ""
+    return (f'<a class="gnode {STATUS_CLASS[status]}" href="#step-{esc(sid)}" data-step="{esc(sid)}" '
+            f'data-col="{p["col"]}" data-lane="{p["lane"]}"><title>{esc(tip)}</title>'
+            f'<rect class="nbox" x="{p["x"]}" y="{p["y"]}" width="{NODE_W}" height="{NODE_H}" rx="6"{dash}/>'
+            f'<text class="nid" x="{p["x"] + 10}" y="{p["y"] + 18}">{esc(sid)}</text>'
+            f'<text class="nttl" x="{p["x"] + 10}" y="{p["y"] + 34}">{esc(_short(s["title"]))}</text></a>')
+
+
+def _edge(src: str, dst: str, pos: dict[str, dict[str, int]]) -> str:
+    x1, y1 = pos[src]["x"] + NODE_W, pos[src]["y"] + NODE_H // 2
+    x2, y2 = pos[dst]["x"], pos[dst]["y"] + NODE_H // 2
+    dx = max(24, (x2 - x1) // 2)
+    return (f'<path class="gedge" data-from="{esc(src)}" data-to="{esc(dst)}" '
+            f'd="M{x1},{y1} C{x1 + dx},{y1} {x2 - dx},{y2} {x2},{y2}" marker-end="url(#{ARROW_ID})"/>')
+
+
+def render_graph(doc: dict[str, Any]) -> str:
+    """The "Development flow" section, or "" for a plan with no steps."""
+    steps: list[dict[str, Any]] = doc["steps"]
+    if not steps:
+        return ""
+    deps = _deps(steps)
+    depth = _depths(deps)
+    reduced = _reduce(deps)
+    lay = _layout(doc, reduced, depth)
+    pos = lay["pos"]
+    lanes_svg = []
+    for li, (ph, _) in enumerate(lay["lanes"]):
+        label = ph["title"].replace("`", "")
+        label = label if len(label) <= (lay["width"] - 28) // 8 else label[:(lay["width"] - 28) // 8 - 1] + "…"
+        lanes_svg.append(f'<g class="lane" data-lane="{li}"><rect class="lane-bg" x="0.5" y="{lay["tops"][li]}" '
+                         f'width="{lay["width"] - 1}" height="{lay["heights"][li]}" rx="8"/>'
+                         f'<text class="lane-label" x="14" y="{lay["tops"][li] + 18}">{esc(label)}</text></g>')
+    edges = "".join(_edge(d, s["id"], pos) for s in steps for d in reduced[s["id"]])
+    nodes = "".join(_node(s, pos[s["id"]]) for s in steps)
+    n_edges = sum(len(v) for v in reduced.values())
+    w, h = lay["width"], lay["height"]
+    aria = (f"Development flow: {len(steps)} steps in {len(lay['lanes'])} phases, {n_edges} dependency arrows. "
+            "Read left to right; an arrow runs from a step to the step that depends on it. Each step is a link to its card below.")
+    svg = (f'<svg role="group" aria-label="{esc(aria)}" viewBox="0 0 {w} {h}" width="{w}" height="{h}">'
+           f'<defs><marker id="{ARROW_ID}" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="8" markerHeight="8" '
+           'markerUnits="userSpaceOnUse" orient="auto"><path d="M0,0 L8,4 L0,8 z" fill="currentColor" fill-opacity=".6"/>'
+           f'</marker></defs>{"".join(lanes_svg)}{edges}{nodes}</svg>')
+    key = "".join(f'<span><i class="sw {STATUS_CLASS[c]}"></i>{STATUS_LABEL[c]}</span>' for c in STATUS_CLASS)
+    cap = ("<figcaption><p>Steps by phase (one row each) and dependency order (left to right). Colour is status; "
+           "a dashed border marks a stale step; click a step to jump to its card. Implied (transitive) dependencies "
+           "are omitted here; each card still lists all of its dependencies.</p>"
+           f'<div class="legend">{key}</div></figcaption>')
+    return f'<section><h2>Development flow</h2><figure><div class="graph">{svg}</div>{cap}</figure></section>'
+
+
 def render(doc: dict[str, Any]) -> str:
     meta = doc["plan"]
     steps: list[dict[str, Any]] = doc["steps"]
@@ -322,6 +484,9 @@ def render(doc: dict[str, Any]) -> str:
                   f'{"".join(render_question(q, True) for q in doneq)}</ul></details>')
     qhtml += "</section>"
 
+    graph = render_graph(doc)
+    graph = graph + "\n" if graph else ""
+
     return (
         # A fragment, not a document: the claude.ai Artifact publisher supplies the doctype,
         # html, head and body (with charset and viewport-fit=cover). Keep <title> first.
@@ -331,7 +496,7 @@ def render(doc: dict[str, Any]) -> str:
         '<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,700'
         '&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">'
         f"<style>{CSS}</style>\n"
-        f'<div class="wrap">\n{head}\n{decisions}\n{status_sec}\n{path}\n{qhtml}\n</div>\n')
+        f'<div class="wrap">\n{head}\n{graph}{decisions}\n{status_sec}\n{path}\n{qhtml}\n</div>\n')
 
 
 def main(argv: list[str]) -> int:
