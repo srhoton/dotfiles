@@ -2,6 +2,7 @@
 """impl-plan-render: turn a scored /impl-plan plan.json into an HTML page.
 
 Usage: impl-plan-render PLAN.json > index.html
+       impl-plan-render PLAN.json --out PATH
 
 The plan must already be scored by `impl-plan-status --write` (every step needs `status`).
 Output on stdout is an HTML fragment for the claude.ai Artifact publisher (it adds the
@@ -17,7 +18,14 @@ depth from the roots, so every arrow points right; steps sharing a lane and colu
 ordered by the barycentre of their dependencies. Only the transitive reduction of `dependsOn`
 is drawn (the step cards still list every dependency). A plan with no steps gets no section.
 
-Exit 0 rendered, 2 unreadable or invalid plan, or a step without a status (names the field).
+--out PATH writes the page there instead of to stdout (nothing is printed): through a temp
+file in PATH's directory and a rename, so PATH is replaced whole or left alone. Use it where
+a shell redirect is not allowed (an unattended `claude` run under --permission-mode dontAsk).
+PATH may not be the plan itself (same realpath): that is refused, so the plan is never
+replaced by its own page.
+
+Exit 0 rendered, 2 unreadable or invalid plan, bad usage, --out the same file as the plan, or
+a step without a status (names the field), 1 PATH could not be written.
 Standard library only. Tests: bin/tests/impl-plan-render.sh.
 """
 
@@ -29,6 +37,7 @@ import importlib.util
 import os
 import re
 import sys
+import tempfile
 from typing import Any
 
 JIRA = "https://fullbay.atlassian.net/browse/"
@@ -499,20 +508,75 @@ def render(doc: dict[str, Any]) -> str:
         f'<div class="wrap">\n{head}\n{graph}{decisions}\n{status_sec}\n{path}\n{qhtml}\n</div>\n')
 
 
+def _usage() -> int:
+    print("usage: impl-plan-render PLAN.json [--out PATH] > index.html", file=sys.stderr)
+    return 2
+
+
+def _write_atomic(path: str, text: str) -> None:
+    """Write text to path through a temp file in the same directory and a rename, so a
+    reader never sees a half-written page and a failure leaves the old file alone."""
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=".impl-plan-render.", dir=d)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        mask = os.umask(0)
+        os.umask(mask)
+        os.chmod(tmp, 0o666 & ~mask)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) != 1 or argv[0].startswith("-"):
-        print("usage: impl-plan-render PLAN.json > index.html", file=sys.stderr)
+    plan = None
+    out = None
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--out":
+            if i + 1 >= len(argv) or out is not None:
+                return _usage()
+            out = argv[i + 1]
+            i += 2
+        elif a.startswith("--out="):
+            if out is not None:
+                return _usage()
+            out = a[len("--out="):]
+            i += 1
+        elif a.startswith("-") or plan is not None:
+            return _usage()
+        else:
+            plan = a
+            i += 1
+    if plan is None or out == "":
+        return _usage()
+    if out is not None and os.path.realpath(out) == os.path.realpath(plan):
+        print(f"impl-plan-render: --out would overwrite the plan itself: {plan}", file=sys.stderr)
         return 2
     mod = _load_validator()
     try:
-        doc = mod.load(argv[0])
-        for i, s in enumerate(doc["steps"]):
+        doc = mod.load(plan)
+        for n, s in enumerate(doc["steps"]):
             if "status" not in s:
-                raise mod.ValidationError(f"steps[{i}].status: is missing; run impl-plan-status --write first")
+                raise mod.ValidationError(f"steps[{n}].status: is missing; run impl-plan-status --write first")
     except mod.ValidationError as e:
         print(f"impl-plan-render: {e}", file=sys.stderr)
         return 2
-    sys.stdout.write(render(doc))
+    page = render(doc)
+    if out is None:
+        sys.stdout.write(page)
+        return 0
+    try:
+        _write_atomic(out, page)
+    except OSError as e:
+        print(f"impl-plan-render: cannot write {out}: {e}", file=sys.stderr)
+        return 1
     return 0
 
 
