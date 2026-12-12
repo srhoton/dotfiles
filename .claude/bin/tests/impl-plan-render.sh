@@ -468,6 +468,47 @@ rc_is "a missing file: exit 2" "$RC" 2
 reject "  no traceback" "$ERR" 'Traceback'
 OUT=$("$RENDER" 2>&1); RC=$?
 rc_is "no arguments: usage, exit 2" "$RC" 2
+# --out PATH: the page goes to the file (through a temp file and a rename), stdout stays empty
+OUTF="$WORK/outdir/page.html"; mkdir -p "$WORK/outdir"
+"$RENDER" "$WORK/plan.json" > "$WORK/stdout.html" 2>/dev/null   # raw stdout (the $(...) captures above drop the trailing newline)
+OUT=$("$RENDER" "$WORK/plan.json" --out "$OUTF" 2>"$WORK/err.txt"); RC=$?; ERR=$(cat "$WORK/err.txt")
+rc_is "--out: exit 0" "$RC" 0
+if [ -z "$OUT" ]; then ok "  --out prints nothing on stdout"; else bad "  --out printed on stdout" "$OUT"; fi
+if cmp -s "$OUTF" "$WORK/stdout.html"; then ok "  the file is byte-identical to the stdout rendering"; else bad "  the file differs from the stdout rendering" "$(head -c 200 "$OUTF")"; fi
+if [ -z "$(find "$WORK/outdir" -name '.impl-plan-render.*')" ]; then ok "  no temp file left behind"; else bad "  temp file left behind" "$(ls -A "$WORK/outdir")"; fi
+case "$(stat -f %Lp "$OUTF" 2>/dev/null || stat -c %a "$OUTF")" in 6[0-9][0-9]) ok "  the file is not an unreadable 0600 temp file (mode follows the umask)" ;; *) bad "  odd mode" "$(stat -f %Lp "$OUTF" 2>/dev/null)" ;; esac
+OUT=$("$RENDER" --out "$OUTF" "$WORK/plan.json" 2>"$WORK/err.txt"); RC=$?
+rc_is "--out before the plan: exit 0" "$RC" 0
+OUT=$("$RENDER" "$WORK/plan.json" --out="$WORK/outdir/eq.html" 2>"$WORK/err.txt"); RC=$?
+rc_is "--out=PATH: exit 0" "$RC" 0
+if cmp -s "$WORK/outdir/eq.html" "$WORK/stdout.html"; then ok "  --out=PATH wrote the page"; else bad "  --out=PATH page differs" ""; fi
+# a replace is whole: an existing file is overwritten, and a failed render leaves it alone
+printf 'OLD PAGE' > "$OUTF"
+render "$WORK/nostatus.json"
+OUT=$("$RENDER" "$WORK/nostatus.json" --out "$OUTF" 2>"$WORK/err.txt"); RC=$?; ERR=$(cat "$WORK/err.txt")
+rc_is "--out with an unscored plan: exit 2" "$RC" 2
+has "  names the field" "$ERR" 'steps[0].status: is missing'
+if [ "$(cat "$OUTF")" = "OLD PAGE" ]; then ok "  the old file is left alone"; else bad "  the old file was changed" "$(head -c 100 "$OUTF")"; fi
+OUT=$("$RENDER" "$WORK/plan.json" --out "$OUTF" 2>"$WORK/err.txt"); RC=$?
+if cmp -s "$OUTF" "$WORK/stdout.html"; then ok "  an existing file is replaced by the new page"; else bad "  existing file not replaced" "$(head -c 100 "$OUTF")"; fi
+OUT=$("$RENDER" "$WORK/plan.json" --out "$WORK/no-such-dir/p.html" 2>"$WORK/err.txt"); RC=$?; ERR=$(cat "$WORK/err.txt")
+rc_is "--out into a missing directory: exit 1" "$RC" 1
+has "  says it could not write" "$ERR" "cannot write $WORK/no-such-dir/p.html"
+reject "  no traceback" "$ERR" 'Traceback'
+# --out the plan itself (directly, by a different spelling, or through a symlink) is refused and the plan survives
+cp "$WORK/plan.json" "$WORK/self.json"; ln -sf "$WORK/self.json" "$WORK/self-link.json"
+for selfout in "$WORK/self.json" "$WORK/outdir/../self.json" "$WORK/self-link.json"; do
+  OUT=$("$RENDER" "$WORK/self.json" --out "$selfout" 2>"$WORK/err.txt"); RC=$?; ERR=$(cat "$WORK/err.txt")
+  rc_is "--out the plan itself [$selfout]: exit 2" "$RC" 2
+  has "  says it would overwrite the plan" "$ERR" "would overwrite the plan itself"
+  if cmp -s "$WORK/self.json" "$WORK/plan.json"; then ok "  the plan is untouched"; else bad "  the plan was overwritten" "$(head -c 100 "$WORK/self.json")"; fi
+done
+for badargs in "--out" "--out $WORK/x.html" "$WORK/plan.json --out" "$WORK/plan.json --out a --out b" "$WORK/plan.json $WORK/plan.json --out a"; do
+  # shellcheck disable=SC2086  # the words are split on purpose
+  OUT=$("$RENDER" $badargs 2>"$WORK/err.txt"); RC=$?
+  rc_is "bad --out usage [$badargs]: exit 2" "$RC" 2
+done
+if [ ! -e "$WORK/x.html" ]; then ok "  a usage error writes nothing"; else bad "  a usage error wrote a file" ""; fi
 if ls "$HERE"/../__pycache__ >/dev/null 2>&1; then bad "importing the validator left bytecode in bin/" "$(ls "$HERE"/../__pycache__)"; else ok "importing the validator leaves no bytecode in bin/"; fi
 
 echo
