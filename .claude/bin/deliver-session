@@ -16,7 +16,7 @@
 # repo, so the pane (or session) survives.
 #
 # Usage:
-#   deliver-session <repo> <ticket> [-d|--detach] [--new-session] [--local] [--dry-run] [-h|--help]
+#   deliver-session <repo> <ticket> [-d|--detach] [--new-session] [--local] [--dry-run] [--repo-key] [-h|--help]
 #
 #   <repo>        bare directory name (no "/") of a git work tree under
 #                 ${DELIVER_SESSION_GIT_ROOT:-$HOME/git}.
@@ -35,6 +35,14 @@
 #                 or session for the key is focused or selected instead, nothing is
 #                 restarted, so a note on stderr says --local did not apply (with
 #                 --dry-run the dry-run message says so).
+#   --repo-key    name the session after the ticket and the repo: <KEY> below becomes
+#                 <TICKET>_<repo> (HUB-841_myrepo; a "." or ":" in the repo name becomes
+#                 "_", because tmux session names cannot hold them). It is the Rex label,
+#                 the tmux @deliver_ticket tag, pane title and session name, and claude's
+#                 -n name, so two repos for one ticket get two panes instead of the second
+#                 run finding the first. /deliver still gets the bare ticket's URL. Without
+#                 the flag the key is the bare ticket, exactly as before (so an existing
+#                 pane started without it is not found by a run with it, and vice versa).
 #   --dry-run     print the tmux split-window (pane mode) or new-session command
 #                 (shell-quoted) and exit 0. Only the read-only `list-panes` and
 #                 `has-session` are run; nothing is created, set or focused.
@@ -102,7 +110,7 @@ SELF="${BASH_SOURCE[0]}"
 usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
 die_usage() {
   echo "deliver-session: $1" >&2
-  echo "usage: deliver-session <repo> <ticket> [-d|--detach] [--new-session] [--local] [--dry-run] [-h|--help]" >&2
+  echo "usage: deliver-session <repo> <ticket> [-d|--detach] [--new-session] [--local] [--dry-run] [--repo-key] [-h|--help]" >&2
   exit 3
 }
 die() { echo "deliver-session: $1" >&2; exit 1; }
@@ -113,13 +121,14 @@ CLAUDE_CMD="${CLAUDE_BIN:-claude}"
 GIT_ROOT="${DELIVER_SESSION_GIT_ROOT:-$HOME/git}"
 JIRA_BROWSE="https://fullbay.atlassian.net/browse"
 
-POS=(); DETACH=0; DRY=0; ONLY_POS=0; NEW_SESSION=0; LOCAL=0
+POS=(); DETACH=0; DRY=0; ONLY_POS=0; NEW_SESSION=0; LOCAL=0; REPO_KEY=0
 while [ $# -gt 0 ]; do
   if [ "$ONLY_POS" -eq 1 ]; then POS+=("$1"); shift; continue; fi
   case "$1" in
     -d|--detach) DETACH=1 ;;
     --new-session) NEW_SESSION=1 ;;
     --local) LOCAL=1 ;;
+    --repo-key) REPO_KEY=1 ;;
     --dry-run) DRY=1 ;;
     -h|--help) usage; exit 0 ;;
     --) ONLY_POS=1 ;;
@@ -135,6 +144,9 @@ TICKET="${POS[1]}"
 
 # ---- ticket ------------------------------------------------------------------
 # parse_ticket VALUE : sets KEY, or returns 1 when VALUE is not a key or a Jira URL.
+# KEY is the session identity (Rex label, tmux tag and session name, claude -n); TICKET
+# becomes the bare Jira key below and is what the /deliver URL is built from. They are
+# equal unless --repo-key is given.
 KEY=""
 parse_ticket() {
   local LC_ALL=C   # keep [A-Z] ASCII-only; local, so it never reaches tmux or claude
@@ -152,7 +164,8 @@ parse_ticket() {
   KEY=$t
 }
 parse_ticket "$TICKET" || die "not a Jira key or /browse/ URL: $TICKET (expected e.g. HUB-841)"
-URL="$JIRA_BROWSE/$KEY"
+TICKET=$KEY
+URL="$JIRA_BROWSE/$TICKET"
 
 # ---- repo --------------------------------------------------------------------
 case "$REPO" in
@@ -168,6 +181,12 @@ fi
 # subdirectory of some other work tree.
 if [ ! -e "$DIR/.git" ] || ! git -C "$DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   die "not a git work tree: $DIR"
+fi
+
+# --repo-key: one session per ticket and repo. tmux turns "." and ":" in a session name
+# into "_" (and then has-session =<name> no longer matches), so do it here, for every mode.
+if [ "$REPO_KEY" -eq 1 ]; then
+  KEY="${TICKET}_${REPO//[.:]/_}"
 fi
 
 # The pane command is a fixed script that takes the claude binary as $1, so
