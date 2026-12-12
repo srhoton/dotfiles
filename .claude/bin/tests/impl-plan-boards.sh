@@ -2,7 +2,8 @@
 #
 # Tests for impl-plan-boards. The inputs are a synthetic plan.json and synthetic board maps
 # (made-up repos and boards only: widgets-svc -> WID, gadgets- -> GAD, ...). Nothing here
-# touches the network or the real knowledge/repo-boards.json (every run passes --map).
+# touches the network or the real knowledge/repo-boards.json (every run passes --map), except the
+# last section, which only reads the default map (its validity; its emptiness only in the git copy).
 #
 # Usage: bin/tests/impl-plan-boards.sh        (exit 1 if any case fails)
 
@@ -52,6 +53,11 @@ if variant == "unmapped-only":
     steps = [step("S4", ["zeta-thing"])]
 if variant == "owner":
     steps = [step("S1", ["acme-org/widgets"])]
+if variant == "frommap":
+    # argv[3] is a valid map: one step naming every key (a prefix key gets a suffix), plus one unmapped repo
+    keys = sorted(json.load(open(sys.argv[3]))["repos"])
+    names = [k + "probe" if k.endswith("-") else k for k in keys] + ["zzz-unmapped-probe"]
+    steps = [step("S1", names)]
 epics = None
 if variant == "ticketed":
     epics = ["WID-100"]
@@ -430,9 +436,48 @@ is "the helper's REPO_RE is the validator's REPO_RE" "$same" 'True'
 # ---- the shipped map ---------------------------------------------------------------
 SHIPPED="$HERE/../../knowledge/repo-boards.json"
 if [ -f "$SHIPPED" ]; then
-  is "the shipped map is a valid, empty version 1 map" "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), sort_keys=True))' "$SHIPPED")" '{"repos": {}, "version": 1}'
-  run "$WORK/single.json"
-  rc_is "the default map (the shipped one) is read when --map is absent: all unmapped, exit 1" "$RC" 1
+  # The file is machine-local in a live ~/.claude (it holds saved mappings), so its contents are only
+  # checked for validity there. Emptiness is asserted only for the copy tracked and unmodified in git.
+  SHIPPED_DIR=$(dirname "$SHIPPED")
+  if git -C "$SHIPPED_DIR" ls-files --error-unmatch -- "$SHIPPED" >/dev/null 2>&1 \
+     && git -C "$SHIPPED_DIR" diff --quiet -- "$SHIPPED" 2>/dev/null; then
+    MAP_MODE=shipped
+  else
+    MAP_MODE=live
+  fi
+  echo "note  shipped-map checks: $MAP_MODE mode ($( [ "$MAP_MODE" = shipped ] && echo 'tracked and unmodified in git: must be the empty map' || echo 'not a pristine git copy: must be a valid version 1 map, contents not asserted'))"
+  # Validity: the script's own loader (version 1, exactly the keys version and repos, repos an object of
+  # repo name -> Jira project key), so the test cannot accept a map the script would reject.
+  valid=$(python3 - "$BOARDS" "$SHIPPED" <<'EOS'
+import importlib.machinery, importlib.util, sys
+sys.dont_write_bytecode = True
+loader = importlib.machinery.SourceFileLoader("ipb", sys.argv[1])
+mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("ipb", loader))
+loader.exec_module(mod)
+try:
+    mod.read_map(sys.argv[2], mod.REPO_RE)
+    print("valid")
+except mod.MapError as e:
+    print("invalid: " + str(e))
+EOS
+)
+  is "the map file is a valid version 1 map" "$valid" 'valid'
+  if [ "$valid" = valid ]; then
+    if [ "$MAP_MODE" = shipped ]; then
+      is "the shipped map is empty" "$(python3 -c 'import json,sys; print(json.dumps(json.load(open(sys.argv[1])), sort_keys=True))' "$SHIPPED")" '{"repos": {}, "version": 1}'
+      run "$WORK/single.json"
+      rc_is "the default map (the shipped one) is read when --map is absent: all unmapped, exit 1" "$RC" 1
+    fi
+    # Contents-independent: a plan naming every mapped repo and one unmapped repo reads the same with and
+    # without --map pointing at the default file (a different file would give a different answer).
+    python3 "$WORK/gen.py" "$WORK/frommap.json" frommap "$SHIPPED"
+    run "$WORK/frommap.json"; def_out=$OUT; def_rc=$RC
+    run "$WORK/frommap.json" --map "$SHIPPED"
+    is "the default map is the shipped file: same output with and without --map" "$def_out" "$OUT"
+    is "  and the same exit code" "$def_rc" "$RC"
+    has "  and the probe repo with no mapping is unmapped" "$OUT" '"zzz-unmapped-probe"'
+    rc_is "  and so the run exits 1" "$RC" 1
+  fi
 else
   bad "the shipped knowledge/repo-boards.json exists" "$SHIPPED"
 fi
