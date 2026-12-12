@@ -1,0 +1,206 @@
+#!/bin/bash
+#
+# impl-plan-next - which steps of an /impl-plan plan.json can be started now.
+#
+# Usage:
+#   impl-plan-next PLAN.json [--json]
+#   impl-plan-next -h|--help
+#
+# Pure and read-only: it never writes PLAN.json or any other file, makes no network call and
+# starts no process other than jq and git. Run `impl-plan-status PLAN.json --write` first so
+# the step colours reflect GitHub (/plan-next does).
+#
+# A step is READY when
+#   - its status is red or orange,
+#   - it is not stale (stale: true means gh failed and the colour is only the last known one), and
+#   - every dependsOn id names a step whose status is green and that is not stale.
+# A missing, null or empty dependsOn means no dependencies. A dependsOn id that names no step
+# is an error (exit 2, step and id named): it never counts as satisfied.
+#
+# Order: the position of the step's phase in phases[] (a phase that is not listed sorts last),
+# then the step's position in steps[].
+#
+# --json prints one object:
+#   ready    every ready step: {id, title, phase, status, tickets, repos:[{name, exists, cloned}]}
+#   blocked  the first 5 (same order) red or orange steps that are not ready, with the same
+#            fields plus waitingOn:[{id, status, stale}] (the dependencies that are not green
+#            and fresh; status is null when the dependency has none) and selfStale (true when
+#            the step itself is stale), so an empty ready list still shows what is in the way.
+# cloned is true when ${IMPL_PLAN_NEXT_GIT_ROOT:-$HOME/git}/<repo> is a git work tree; for an
+# owner/repo name the part after the last slash is the directory name. A directory name that is
+# empty, "." or "..", starts with "-" or has a character outside [A-Za-z0-9._-] (deliver-session
+# refuses such a name too) is never cloned.
+# Without --json it prints the same content as a readable table (a missing title shows as
+# "(no title)" and a missing phase as "-"; --json keeps the raw values).
+#
+# Exit codes: 0 ok (an empty ready list is still 0), 2 unreadable or invalid plan (not JSON,
+# no steps or phases array, a step with no id, a duplicate step id, an unknown dependsOn id,
+# tickets that are not an array of strings, repos that are not an array of objects with a
+# string name and a boolean-or-missing exists, a phase or title that is not a string) or a jq
+# failure while evaluating it, 3 usage error or jq missing.
+#
+# Environment (also the test hook):
+#   IMPL_PLAN_NEXT_GIT_ROOT  directory holding the clones (default $HOME/git)
+#
+# Tests: bin/tests/impl-plan-next.sh
+#
+set -uo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
+die_usage() {
+  echo "impl-plan-next: $1" >&2
+  echo "usage: impl-plan-next PLAN.json [--json] [-h|--help]" >&2
+  exit 3
+}
+die() { echo "impl-plan-next: $1" >&2; exit 2; }
+
+GIT_ROOT="${IMPL_PLAN_NEXT_GIT_ROOT:-$HOME/git}"
+
+PLAN=""; AS_JSON=0; ONLY_POS=0
+while [ $# -gt 0 ]; do
+  if [ "$ONLY_POS" -eq 1 ]; then
+    [ -z "$PLAN" ] || die_usage "too many arguments: $1"
+    PLAN=$1; shift; continue
+  fi
+  case "$1" in
+    --json) AS_JSON=1 ;;
+    -h|--help) usage; exit 0 ;;
+    --) ONLY_POS=1 ;;
+    -*) die_usage "unknown option: $1" ;;
+    *)
+      [ -z "$PLAN" ] || die_usage "too many arguments: $1"
+      PLAN=$1 ;;
+  esac
+  shift
+done
+[ -n "$PLAN" ] || die_usage "expected PLAN.json"
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "impl-plan-next: jq not found" >&2
+  exit 3
+fi
+
+[ -f "$PLAN" ] && [ -r "$PLAN" ] || die "cannot read $PLAN"
+jq -e . "$PLAN" >/dev/null 2>&1 || die "$PLAN is not valid JSON"
+
+# ---- validation -------------------------------------------------------------------------
+# One message per line; any output means exit 2.
+PROBLEMS=$(jq -r '
+  if type != "object" then "top level must be an object"
+  elif (.steps | type) != "array" then "steps must be an array"
+  elif (.phases | type) != "array" then "phases must be an array"
+  elif any(.phases[]; type != "object") then "every phases[] entry must be an object"
+  else
+    ( [.steps | to_entries[] | select((.value | type) != "object" or (.value.id | type) != "string")
+       | "steps[\(.key)] must be an object with a string id"][]?),
+    ( if all(.steps[]; type == "object" and (.id | type) == "string") then
+        ( ([.steps[].id] | group_by(.) | map(select(length > 1) | .[0])[] | "duplicate step id \(.)"),
+          ( (.steps | map({key: .id, value: true}) | from_entries) as $known
+            | .steps[] | .id as $sid
+            | (.dependsOn // []) as $deps
+            | if ($deps | type) != "array" then "step \($sid): dependsOn must be an array"
+              else ($deps[] | select(type != "string" or ($known[.] | not))
+                    | "step \($sid): unknown dependsOn id \(tojson)") end ),
+          # field shapes the selection and the table rely on
+          ( .steps[] | .id as $sid
+            | ( if ((.tickets // []) | (type == "array" and all(.[]; type == "string"))) then empty
+                else "step \($sid): tickets must be an array of strings" end ),
+              ( if ((.phase // "") | type) == "string" then empty
+                else "step \($sid): phase must be a string" end ),
+              ( if ((.title // "") | type) == "string" then empty
+                else "step \($sid): title must be a string" end ),
+              ( (.repos // []) as $r
+                | if ($r | type) != "array" then "step \($sid): repos must be an array of objects"
+                  else ( $r | to_entries[]
+                         | if (.value | type) != "object" or (.value.name | type) != "string"
+                           then "step \($sid): repos[\(.key)] must be an object with a string name"
+                           elif ((.value.exists // false) | type) != "boolean"
+                           then "step \($sid): repos[\(.key)].exists must be a boolean"
+                           else empty end ) end ) )
+        )
+      else empty end )
+  end' "$PLAN" 2>&1) || die "cannot evaluate $PLAN: $PROBLEMS"
+if [ -n "$PROBLEMS" ]; then
+  printf '%s\n' "$PROBLEMS" | while IFS= read -r line; do echo "impl-plan-next: $line" >&2; done
+  exit 2
+fi
+
+# ---- selection --------------------------------------------------------------------------
+# Result without `cloned` (it needs the file system).
+RESULT=$(jq '
+  (.phases | map(.id)) as $pids
+  | .steps as $steps
+  | ($steps | map({key: .id, value: .}) | from_entries) as $byid
+  | def phase_rank($p): ([$pids | to_entries[] | select(.value == $p) | .key][0]) // ($pids | length);
+    def done($s): $s.status == "green" and ($s.stale != true);
+    def base: {id, title, phase, status, tickets: (.tickets // []),
+               repos: [(.repos // [])[] | {name, exists}]};
+  [ $steps | to_entries[]
+    | select(.value.status == "red" or .value.status == "orange")
+    | .value as $s
+    | { rank: [phase_rank($s.phase), .key],
+        item: ($s | base),
+        waiting: [($s.dependsOn // [])[] | $byid[.] | select(done(.) | not)
+                  | {id, status: (.status // null), stale: (.stale == true)}],
+        stale: ($s.stale == true) } ]
+  | sort_by(.rank) as $cands
+  | { ready: [$cands[] | select(.stale == false and (.waiting | length) == 0) | .item],
+      blocked: [$cands[] | select(.stale or (.waiting | length) > 0)
+                | .item + {waitingOn: .waiting, selfStale: .stale}][:5] }
+' "$PLAN") || die "cannot evaluate $PLAN"
+
+# ---- cloned -----------------------------------------------------------------------------
+NAMES=$(printf '%s' "$RESULT" | jq -r '[.ready[], .blocked[] | .repos[].name] | unique[]') \
+  || die "cannot evaluate $PLAN"
+CLONED='{}'
+while IFS= read -r name; do
+  [ -n "$name" ] || continue
+  # The directory is the part after the last slash. Same bare-name rule as deliver-session
+  # (not empty, not . or .., no leading dash), and only [A-Za-z0-9._-]: anything else is not cloned.
+  bare=${name##*/}
+  yes=false
+  case "$bare" in
+    ''|.|..|-*|*[!A-Za-z0-9._-]*) ;;
+    *)
+      dir="$GIT_ROOT/$bare"
+      if [ -d "$dir" ] && [ "$(git -C "$dir" rev-parse --is-inside-work-tree 2>/dev/null)" = "true" ] && [ -e "$dir/.git" ]; then
+        yes=true
+      fi ;;
+  esac
+  CLONED=$(printf '%s' "$CLONED" | jq -c --arg n "$name" --argjson v "$yes" '. + {($n): $v}') \
+    || die "cannot evaluate $PLAN"
+done <<< "$NAMES"
+
+RESULT=$(printf '%s' "$RESULT" | jq --argjson c "$CLONED" '
+  def addcl: .repos |= map(. + {cloned: ($c[.name] // false)});
+  {ready: (.ready | map(addcl)), blocked: (.blocked | map(addcl))}') || die "cannot evaluate $PLAN"
+
+# A plan that was never scored has no statuses: say so rather than showing an empty answer.
+UNSCORED=$(jq '[.steps[] | select((.status // null) == null)] | length' "$PLAN") || die "cannot evaluate $PLAN"
+if [ "$UNSCORED" -gt 0 ]; then
+  echo "impl-plan-next: $UNSCORED step(s) have no status; run impl-plan-status PLAN.json --write first" >&2
+fi
+
+if [ "$AS_JSON" -eq 1 ]; then
+  printf '%s\n' "$RESULT"
+  exit 0
+fi
+
+# ---- table ------------------------------------------------------------------------------
+TABLE=$(printf '%s' "$RESULT" | jq -r '
+  def repo_label: .name + (if .cloned then "" elif .exists then " (not cloned)" else " (new repo)" end);
+  def lines($waiting):
+    "  \(.id)  [\(.phase // "-")] \(.status)  \(.title // "(no title)")"
+    , "      tickets: \(if (.tickets | length) > 0 then (.tickets | join(", ")) else "none" end)"
+    , "      repos:   \(if (.repos | length) > 0 then ([.repos[] | repo_label] | join(", ")) else "none" end)"
+    , (if $waiting then
+         "      waiting on: \(if (.waitingOn | length) > 0 then ([.waitingOn[] | "\(.id) (\(.status // "no status")\(if .stale then ", stale" else "" end))"] | join(", ")) else "nothing" end)\(if .selfStale then "; this step is stale (gh failed)" else "" end)"
+       else empty end);
+  "Ready (\(.ready | length)):",
+  (if (.ready | length) == 0 then "  none" else (.ready[] | lines(false)) end),
+  "",
+  "Blocked (\(.blocked | length) shown, max 5):",
+  (if (.blocked | length) == 0 then "  none" else (.blocked[] | lines(true)) end)') \
+  || die "cannot evaluate $PLAN"
+printf '%s\n' "$TABLE"

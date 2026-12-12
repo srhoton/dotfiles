@@ -888,6 +888,160 @@ assert_out_has "help - usage line lists --local" "[--new-session] [--local] [--d
 OUT=$("$DS" myrepo -h 2>&1); RC=$?
 assert_out_has "-h - mentions --local" "--local"
 
+# ---- 15. --repo-key ---------------------------------------------------------------------------------------
+# KEY becomes <TICKET>_<repo> everywhere it is an identity (Rex label, tmux tag, pane title, tmux
+# session name, claude -n); the /deliver prompt keeps the bare ticket's URL. Without the flag
+# nothing changes (the whole suite above runs without it).
+git init -q "$GIT_ROOT/other" || exit 1
+git init -q "$GIT_ROOT/dot.repo" || exit 1
+RK="HUB-841_myrepo"
+RK_TAIL="[--][bash][-lc][$BASHC][_][claude][--model][opus][--permission-mode][plan][-n][$RK][/deliver $URL1]"
+RK_NEW="[new-session][-d][-s][$RK][-c][$GIT_ROOT/myrepo]$RK_TAIL"
+
+# tmux session mode
+new_case k10
+run_ds myrepo HUB-841 --detach --repo-key
+assert_eq "--repo-key tmux session - exit 0" 0 "$RC"
+assert_eq "--repo-key tmux session - session name, -n and tag are <TICKET>_<repo>; the prompt URL is bare" "$RK_NEW" "$(line_of new-session)"
+assert_eq "--repo-key tmux session - existing-session check uses the repo key" "[has-session][-t][=$RK]" "$(line_of has-session)"
+new_case k10b
+run_ds myrepo HUB-841 --detach
+assert_eq "no --repo-key tmux session - key is the bare ticket" "$NEW_HUB" "$(line_of new-session)"
+new_case k10c
+FAKE_HAS_SESSION=1 run_ds myrepo HUB-841 --repo-key
+assert_eq "--repo-key existing tmux session - attaches to the repo-key session" "[attach-session][-t][=$RK]" "$(line_of attach-session)"
+assert_err_has "--repo-key existing tmux session - message names the repo key" "session $RK already exists, attaching"
+assert_eq "--repo-key existing tmux session - nothing created" 0 "$(calls new-session)"
+new_case k10d
+run_ds myrepo HUB-841 --dry-run --repo-key
+assert_out_has "--repo-key --dry-run - prints the repo-key session name" "-s $RK "
+eval "DRY_ARGV=($OUT)"
+assert_eq "--repo-key --dry-run - last argument is the bare-ticket prompt" "/deliver $URL1" "${DRY_ARGV[${#DRY_ARGV[@]}-1]}"
+assert_eq "--repo-key --dry-run - argument count unchanged" 20 "${#DRY_ARGV[@]}"
+new_case k10e
+run_ds --repo-key myrepo HUB-841 --detach
+assert_eq "--repo-key before the positionals" "$RK_NEW" "$(line_of new-session)"
+new_case k10f
+run_ds myrepo --repo-key "$URL1" --detach
+assert_eq "--repo-key with a URL ticket - the key is still <KEY>_<repo>" "$RK_NEW" "$(line_of new-session)"
+new_case k10g
+run_ds myrepo HUB-841 --detach --repo-key --local
+assert_eq "--repo-key with --local - key and prompt both" "${RK_NEW%]} --local]" "$(line_of new-session)"
+
+# two repos, one ticket: two distinct keys
+new_case k11
+run_ds myrepo HUB-841 --detach --repo-key
+run_ds other HUB-841 --detach --repo-key
+assert_eq "two repos, one ticket - two new-session calls" 2 "$(calls new-session)"
+assert_eq "two repos, one ticket - first key" "[new-session][-d][-s][HUB-841_myrepo][-c][$GIT_ROOT/myrepo]${RK_TAIL}" "$(grep -F -- '[HUB-841_myrepo]' "$ARGV_LOG" | grep -F '[new-session]' | head -1)"
+assert_eq "two repos, one ticket - second key (own dir, own -n, same bare URL)" \
+  "[new-session][-d][-s][HUB-841_other][-c][$GIT_ROOT/other][--][bash][-lc][$BASHC][_][claude][--model][opus][--permission-mode][plan][-n][HUB-841_other][/deliver $URL1]" \
+  "$(grep -F -- '[HUB-841_other]' "$ARGV_LOG" | grep -F '[new-session]' | head -1)"
+# a dot or colon in the repo name cannot be in a tmux session name
+new_case k11b
+run_ds dot.repo HUB-841 --detach --repo-key
+assert_eq "repo name with a dot - '.' becomes '_' in the key (tmux would rewrite it and has-session would miss)" \
+  "[new-session][-d][-s][HUB-841_dot_repo][-c][$GIT_ROOT/dot.repo]${RK_TAIL/$RK/HUB-841_dot_repo}" "$(line_of new-session)"
+assert_eq "repo name with a dot - existence check uses the same sanitized key" "[has-session][-t][=HUB-841_dot_repo]" "$(line_of has-session)"
+
+# tmux pane mode
+RK_SPLIT_TAIL="[-P][-F][#{pane_id}][-c][$GIT_ROOT/myrepo]$RK_TAIL"
+new_case k20
+TMUX="$INSIDE" run_ds myrepo HUB-841 --repo-key
+assert_eq "--repo-key pane - exit 0" 0 "$RC"
+assert_eq "--repo-key pane - split-window argv has the repo key in -n and the bare URL" "$SPLIT_HEAD$RK_SPLIT_TAIL" "$(line_of split-window)"
+assert_eq "--repo-key pane - tags the pane with the repo key" "[set-option][-p][-t][%42][@deliver_ticket][$RK]" "$(line_of set-option)"
+assert_eq "--repo-key pane - titles the pane with the repo key" "[select-pane][-t][%42][-T][$RK]" "$(line_of select-pane)"
+assert_err_has "--repo-key pane - reports the repo key" "deliver-session: started $RK in pane %42"
+new_case k20b
+TMUX="$INSIDE" FAKE_LIST_PANES=$'%9 HUB-841_myrepo' run_ds myrepo HUB-841 --repo-key
+assert_eq "--repo-key pane - an existing pane with that key is selected" "[switch-client][-t][%9]" "$(line_of switch-client)"
+assert_eq "--repo-key pane - no second pane" 0 "$(calls split-window)"
+assert_err_has "--repo-key pane - message names the repo key" "pane %9 already running $RK, selecting it"
+new_case k20c
+TMUX="$INSIDE" FAKE_LIST_PANES=$'%9 HUB-841_other' run_ds myrepo HUB-841 --repo-key
+assert_eq "--repo-key pane - another repo's pane for the same ticket is not a match" 1 "$(calls split-window)"
+new_case k20d
+TMUX="$INSIDE" FAKE_LIST_PANES=$'%9 HUB-841' run_ds myrepo HUB-841 --repo-key
+assert_eq "--repo-key pane - a bare-ticket pane is not a match either" 1 "$(calls split-window)"
+new_case k20e
+TMUX="$INSIDE" FAKE_LIST_PANES=$'%9 HUB-841_myrepo' run_ds myrepo HUB-841
+assert_eq "no --repo-key pane - a repo-key pane is not a match for the bare ticket" 1 "$(calls split-window)"
+new_case k20f
+TMUX="$INSIDE" run_ds myrepo HUB-841 --repo-key --dry-run -d
+eval "DRY_ARGV=($OUT)"
+assert_eq "--repo-key pane --dry-run - -n value" "$RK" "${DRY_ARGV[$((${#DRY_ARGV[@]} - 2))]}"
+assert_eq "--repo-key pane --dry-run - last argument is the bare-ticket prompt" "/deliver $URL1" "${DRY_ARGV[${#DRY_ARGV[@]}-1]}"
+new_case k20g
+TMUX="$INSIDE" run_ds myrepo HUB-841 --repo-key --new-session --detach
+assert_eq "--repo-key inside tmux with --new-session - session named by the repo key" "$RK_NEW" "$(line_of new-session)"
+new_case k20h
+TMUX="$INSIDE" run_ds myrepo HUB-841 --repo-key --detach
+TMUX="$INSIDE" run_ds other HUB-841 --repo-key --detach
+assert_eq "--repo-key pane, two repos - two split-windows" 2 "$(calls split-window)"
+assert_eq "--repo-key pane, two repos - two distinct tags" "[set-option][-p][-t][%42][@deliver_ticket][HUB-841_myrepo]
+[set-option][-p][-t][%42][@deliver_ticket][HUB-841_other]" "$(grep -F '[set-option]' "$ARGV_LOG")"
+
+# Rex split and Rex session
+RK_RX_TAIL="[--][bash][-lc][$BASHC][_][claude][--model][opus][--permission-mode][plan][-n][$RK][/deliver $URL1]"
+RK_RX_SPLIT="[split][-s][$RS][-b][$RB][--split=right][--label][$RK][-c][$GIT_ROOT/myrepo][--shell=none]"
+new_case k30
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841 --repo-key
+assert_eq "--repo-key rex split - exit 0" 0 "$RC"
+assert_eq "--repo-key rex split - label and -n are the repo key, prompt URL is bare" "$RK_RX_SPLIT[--json]$RK_RX_TAIL" "$(rline_of split)"
+assert_err_has "--repo-key rex split - reports the new block" "deliver-session: started $RK in block block:new1"
+new_case k30b
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_BLOCKS='{"blocks":[{"block_id":"block:b9","label":"HUB-841_myrepo","window_id":"window:w1"}]}' run_ds myrepo HUB-841 --repo-key
+assert_eq "--repo-key rex split - a block labelled with the repo key is focused" "[focus][-s][$RS][block:b9]" "$(rline_of focus)"
+assert_eq "--repo-key rex split - no second block" 0 "$(rcalls split)"
+assert_err_has "--repo-key rex split - message names the repo key" "block block:b9 already running $RK, focusing it"
+new_case k30c
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_BLOCKS="$BLK_MINE" run_ds myrepo HUB-841 --repo-key
+assert_eq "--repo-key rex split - a block labelled with the bare ticket is not a match" 1 "$(rcalls split)"
+new_case k30d
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_BLOCKS='{"blocks":[{"block_id":"block:b9","label":"HUB-841_other","window_id":"window:w1"}]}' run_ds myrepo HUB-841 --repo-key
+assert_eq "--repo-key rex split - another repo's block for the same ticket is not a match" 1 "$(rcalls split)"
+new_case k30e
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_BLOCKS='{"blocks":[{"block_id":"block:b9","label":"HUB-841_myrepo","window_id":"window:w1"}]}' run_ds myrepo HUB-841
+assert_eq "no --repo-key rex split - a repo-key block is not a match for the bare ticket" 1 "$(rcalls split)"
+new_case k30f
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841 --repo-key --detach
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds other HUB-841 --repo-key --detach
+assert_eq "--repo-key rex split, two repos - two splits" 2 "$(rcalls split)"
+assert_eq "--repo-key rex split, two repos - two distinct labels" "$RK
+HUB-841_other" "$(grep -F '[split]' "$REX_LOG" | sed 's/.*\[--label\]\[\([^]]*\)\].*/\1/')"
+new_case k30g
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841 --repo-key --new-session --detach
+assert_eq "--repo-key rex new - session labelled with the repo key, prompt URL bare" "[new][$RK][-c][$GIT_ROOT/myrepo][--shell=none][--json]$RK_RX_TAIL" "$(rline_of new)"
+new_case k30h
+REX_SESSION="$RS" REX_BLOCK="$RB" FAKE_REX_LS='{"sessions":[{"session_id":"session:cur","label":"main"},{"session_id":"session:k1","label":"HUB-841_myrepo"}]}' run_ds myrepo HUB-841 --repo-key
+assert_eq "--repo-key rex - an existing Rex session labelled with the repo key is selected" "[do][session.select][session_id=session:k1]" "$(rline_of do)"
+assert_eq "--repo-key rex - no split" 0 "$(rcalls split)"
+new_case k30i
+REX_SESSION="$RS" REX_BLOCK="$RB" run_ds myrepo HUB-841 --repo-key --dry-run
+assert_out_has "--repo-key rex --dry-run - prints the repo-key label" "--label $RK "
+eval "DRY_ARGV=($OUT)"
+assert_eq "--repo-key rex --dry-run - last argument is the bare-ticket prompt" "/deliver $URL1" "${DRY_ARGV[${#DRY_ARGV[@]}-1]}"
+assert_eq "--repo-key rex --dry-run - argument count unchanged" 26 "${#DRY_ARGV[@]}"
+
+# --repo-key does not relax any check, and the repo key is never built from a bad ticket
+new_case k40
+run_ds myrepo "hub-841" --repo-key
+assert_eq "--repo-key with a bad ticket - exit 1" 1 "$RC"
+run_ds nope HUB-841 --repo-key
+assert_eq "--repo-key with a missing repo - exit 1" 1 "$RC"
+assert_eq "--repo-key with bad input - no tmux call" 0 "$(total_calls)"
+new_case k40b
+run_ds -- myrepo HUB-841 --repo-key
+assert_eq "--repo-key after -- is a third positional - exit 3" 3 "$RC"
+
+# help and usage document it
+OUT=$("$DS" --help 2>&1); RC=$?
+assert_out_has "help - documents --repo-key" "--repo-key    name the session after the ticket and the repo"
+assert_out_has "help - usage line lists --repo-key" "[--dry-run] [--repo-key] [-h|--help]"
+run_ds myrepo HUB-841 --bogus
+assert_err_has "usage error - usage line lists --repo-key" "[--repo-key]"
+
 echo
 echo "passed=$PASS failed=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

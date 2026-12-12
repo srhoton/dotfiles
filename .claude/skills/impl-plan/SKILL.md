@@ -13,6 +13,8 @@ The plan is **data**: you write `plan.json` once (schema: `~/.claude/skills/impl
 
 Status rules (script, in order): orange design gate (required and not approved, even with PRs) > green (`doneWhen: merged` with every PR merged, or `doneWhen: manual` with `done: true`) > yellow (any PR open, or a manual step with PRs not marked done) > red (no PRs). Merged means green, so a deploy or live check is its own `doneWhen: manual` step.
 
+To start the next ready step of a published plan, run `/plan-next <url>`: it opens one `/deliver` session per ticket and repo you pick.
+
 Parse `$ARGUMENTS`: `--refresh <url>` goes to step 7; otherwise `<source>` (optional) and `--ticket <key>`.
 
 ## Workflow
