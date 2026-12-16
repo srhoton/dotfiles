@@ -58,6 +58,7 @@
 #
 # Prints one line per PR ("STATUS  repo#N  detail"), then a count summary.
 # Exit 1 if any PR FAILED, else 0.
+# To run on an interval from a Rex tab, see pr-queue-loop.
 #
 # Usage: pr-fix-queue [-n] [-f] [-m N] [-d DIR] [-o ORG ...] [--include-bots]
 #                     [--retry OWNER/REPO#N] [--clean] [--local]
