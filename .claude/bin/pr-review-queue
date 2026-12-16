@@ -55,6 +55,8 @@
 #                      the defaults). Default: $PR_REVIEW_SLACK_CHANNELS
 #                      (space-separated), else #peo-hub-team, #peo-data-platform
 #                      and #peo-principals.
+#
+# To run on an interval from a Rex tab, see pr-queue-loop.
 
 set -uo pipefail
 
@@ -65,7 +67,11 @@ SLACK=1; SLACK_HOURS=24; SLACK_CHANNELS=""
 DEFAULT_SLACK_CHANNELS="${PR_REVIEW_SLACK_CHANNELS:-C09BP4Y6N81 C0BFKM2DKNX C07SU6VV47L}"
 SUMMARY_EXTRA=""
 
-usage() { sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'; }
+# The header comment is the help text: everything from line 2 to the first
+# non-comment line, so it cannot fall out of step with a hardcoded line range.
+# A blank line is a non-comment line: it ends the help text, so keep any text that
+# belongs in --help above the blank line that ends the header.
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
 first_line() { printf '%s' "$1" | sed -n '1p'; }
 
 while [ $# -gt 0 ]; do

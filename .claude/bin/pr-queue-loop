@@ -1,0 +1,788 @@
+#!/bin/bash
+#
+# pr-queue-loop — run pr-review-queue and pr-fix-queue on a timer from a background
+# Rex tab, so new PRs needing a review or a fix get their sessions without you
+# remembering to look.
+#
+# The loop only schedules and caps. Dedupe stays in the two queue scripts (review:
+# head SHA in state/pr-review-queue.json; fix: blocking-reason fingerprint plus an
+# in-flight cooldown), and each queue skips a PR whose tab is already open.
+#
+# Each cycle, inside the window (default weekdays 1-5, 08:00-18:00 local time, end
+# hour exclusive):
+#   1. count the open Rex tabs across every session (`rex window ls --json`, the same
+#      lookup the queues use): review tabs are <repo>#<N>, fix tabs fix-<repo>#<N>.
+#      Free slots are cap - open (caps: review 4, fix 2; fix 1 when --local is among
+#      the fix args). A queue with no free slot is skipped and logged. If Rex cannot
+#      be listed, both queues are skipped that cycle: the loop never launches blind.
+#   2. pr-review-queue -m <free> <review args>. The Slack sweep runs at most hourly:
+#      --no-slack is added unless the last successful sweep was 60+ minutes ago (or
+#      never), then --slack-hours 2 is added. pr-review-queue prints its
+#      summary line only after the sweep (its no-PRs path prints one "no open PRs are
+#      waiting" line instead), so a sweep is recorded only when that run exited 0 or 1,
+#      printed the summary line (or the no-PRs line, exit 0) and reported neither
+#      slack=partial nor "slack sweep incomplete". A run that ended before the sweep is
+#      logged, not recorded. With --no-slack among the review args it never sweeps.
+#   3. pr-fix-queue -m <free> <fix args>.
+#   4. log each queue's command, summary line, LAUNCHED/FAILED lines and exit code to
+#      stdout and to <log dir>/<YYYY-MM-DD>.log; the full output goes to that file only.
+# Each queue call is wrapped in gtimeout/timeout when one is installed (default 20
+# minutes) and runs in the background so a TERM ends the loop at once (the queue call and
+# what it started are killed). Both real queues print a final "summary:" line (see
+# report()) once they have done their work, except that a run with nothing to launch
+# prints one "no open PRs" / "none of your open PRs are blocked" line and exits 0. They
+# exit 1 for a usage error, a missing tool or a gh failure too, and then print no summary
+# line (a "no-summary failure"). Usage errors are caught before the first cycle (see
+# below), so what is left is mostly a transient gh or network failure. So:
+#   exit 0                          continue; resets the no-summary count of that queue
+#   exit 1 WITH a summary: line     some PR FAILED: logged, the cycle counts as failing;
+#                                   resets the no-summary count
+#   exit 124 (the time limit hit)   logged, the cycle counts as failing, the loop goes on
+#   exit 1 WITHOUT a summary line   logged with the last output lines, the cycle counts as
+#                                   failing, the loop goes on; the first one in a row posts
+#                                   a macOS notification, and the loop stops with exit 4
+#                                   after the 3rd cycle in a row in which that queue had
+#                                   one (a count per queue, kept in the state file)
+#   any other exit                  fatal: the last output lines are logged, one macOS
+#                                   notification is posted and the loop stops with exit 4,
+#                                   so it never spins on a broken configuration
+# The first failing cycle after a clean one posts one macOS notification. Outside the
+# window the loop logs once on entering idle and sleeps to the next window start. It
+# sleeps in chunks of at most 60 seconds and re-reads the wall clock after each, because
+# on macOS a sleep does not advance while the machine sleeps. On the first cycle of each
+# day it deletes *.log files older than 14 days from the log directory (that directory
+# only).
+#
+# Slots are multiples of --every minutes from the top of the local hour, so with the
+# default 15 runs land at :00 :15 :30 :45. A run is never started before its slot.
+#
+# Usage: pr-queue-loop start     [options] [--dry-run]
+#        pr-queue-loop run       [options] [--once]
+#        pr-queue-loop status
+#        pr-queue-loop next-slot [--every/--hours/--days]
+#   start       open one background Rex tab labelled pr-queue-loop (cwd ~/.claude/scratch,
+#               --focus=false, --env SKIP_SETUP_ENV=1 so an expired SSO token cannot hang
+#               the tab's shell) running `pr-queue-loop run` with the same options. Refuses
+#               (exit 1) while a tab with that label is open in any session; outside Rex
+#               it exits 3. --dry-run prints the rex argv and opens nothing.
+#   run         the loop itself, in this terminal. Holds a pid-aware lock (a dead holder's
+#               lock is taken over). --once runs one cycle (if inside the window) and exits.
+#               The forwarded --review-arg/--fix-arg values are checked once first (see below).
+#   status      whether the tab is open, the lock holder, the last cycle and its summaries.
+#   next-slot   print "<epoch> <local time>" of the next run, from now.
+#   Options (start, run, next-slot):
+#   --every MIN        minutes between runs, 1-60 (default 15)
+#   --hours H1-H2      run from hour H1 up to, not including, H2 (default 8-18)
+#   --days SPEC        ISO weekdays, 1=Mon..7=Sun; ranges and commas (default 1-5)
+#   --review-cap N     most open review tabs (default 4)
+#   --fix-cap N        most open fix tabs (default 2; 1 when --local is in the fix args)
+#   --review-arg A     extra argument for pr-review-queue (repeatable)
+#   --fix-arg A        extra argument for pr-fix-queue (repeatable)
+#   -m is owned by the loop (cap minus open tabs): a -m in --review-arg/--fix-arg is a
+#   usage error (exit 3). next-slot takes only --every, --hours and --days; any other
+#   option is a usage error (exit 3), as is any option to status.
+#   Before the first cycle (run) or before opening the tab (start, also --dry-run) each
+#   queue is run once as `<queue> <forwarded args> -m 0 -h`: that prints its help and
+#   exits 0 without touching the network, so an option the queue does not know is a usage
+#   error (exit 3) there instead of a stopped loop later. An option cut off before its
+#   value swallows the -m, and the 0 is then an unknown option, so that is caught too;
+#   otherwise -m 0 is harmless (both queues take it) and -h exits at once. (A real dry
+#   run, -n, is not used: pr-review-queue -n still calls gh and runs the Slack sweep, a
+#   model call.) Value checks (a non-numeric --slack-hours, a bad --retry) stay with the
+#   queue: they fail at run time as no-summary failures, and stop the loop after 3 cycles.
+#
+# Exit codes: 0 ok (run --once: a cycle ran or was outside the window), 1 refused (a loop
+# is already running, or its tab is open, or its lock cannot be written), 3 usage error,
+# not inside Rex (start), or a missing tool, 4 the loop stopped (a queue had a no-summary
+# failure 3 cycles in a row or exited other than 0, 1 or 124, Rex or the sleep command
+# failed, the state file is unreadable).
+#
+# Environment (test hooks): PR_REVIEW_QUEUE_BIN, PR_FIX_QUEUE_BIN (default: the scripts
+# next to this one), REX_BIN, REX_ENV_LIB, OSASCRIPT_BIN, PR_QUEUE_LOOP_NOW (epoch
+# seconds: the clock starts there and advances only by the sleeps the loop completes),
+# PR_QUEUE_LOOP_SLEEP_BIN (default sleep; given the seconds), PR_QUEUE_LOOP_SLEEP_CHUNK
+# (longest single sleep in seconds, default 60), PR_QUEUE_LOOP_TIMEOUT_BIN (the timeout
+# binary; set empty for none; default gtimeout, else timeout, else none, which is logged
+# once at startup), PR_QUEUE_LOOP_QUEUE_TIMEOUT (seconds per queue call, default 1200),
+# PR_QUEUE_LOOP_STATE (default ~/.claude/state/pr-queue-loop.json; the lock is the same
+# path with .lock), PR_QUEUE_LOOP_LOG_DIR (default ~/.claude/scratch/pr-queue-loop).
+# TZ is honoured for every local-time decision.
+
+# shellcheck disable=SC2016
+# (SC2016: the jq filters are single-quoted on purpose; $t, $n are jq variables)
+set -uo pipefail
+
+PROG=pr-queue-loop
+SELF=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
+HERE=$(cd "$(dirname "$SELF")" && pwd)
+SELF="$HERE/$(basename "$SELF")"
+
+REX_CMD="${REX_BIN:-rex}"
+REVIEW_BIN="${PR_REVIEW_QUEUE_BIN:-$HERE/pr-review-queue}"
+FIX_BIN="${PR_FIX_QUEUE_BIN:-$HERE/pr-fix-queue}"
+STATE="${PR_QUEUE_LOOP_STATE:-$HOME/.claude/state/pr-queue-loop.json}"
+LOCK="${STATE%.json}.lock"; [ "$LOCK" != "$STATE" ] || LOCK="$STATE.lock"
+LOG_DIR="${PR_QUEUE_LOOP_LOG_DIR:-$HOME/.claude/scratch/pr-queue-loop}"
+SLEEP_BIN="${PR_QUEUE_LOOP_SLEEP_BIN:-sleep}"
+SLEEP_CHUNK="${PR_QUEUE_LOOP_SLEEP_CHUNK:-60}"
+QUEUE_TIMEOUT="${PR_QUEUE_LOOP_QUEUE_TIMEOUT:-1200}"
+if [ -n "${PR_QUEUE_LOOP_TIMEOUT_BIN+set}" ]; then   # set (even empty) wins; empty means none
+  TIMEOUT_BIN=$PR_QUEUE_LOOP_TIMEOUT_BIN
+else
+  TIMEOUT_BIN=$(command -v gtimeout 2>/dev/null || command -v timeout 2>/dev/null || true)
+fi
+OSASCRIPT="${OSASCRIPT_BIN:-osascript}"
+TAB_LABEL=pr-queue-loop
+WORKDIR="$HOME/.claude/scratch"
+SLACK_INTERVAL=3600
+REVIEW_RE='^[A-Za-z0-9._-]+#[0-9]+$'
+FIX_RE='^fix-[A-Za-z0-9._-]+#[0-9]+$'
+
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
+die()       { echo "$PROG: $*" >&2; exit 1; }
+usage_err() { echo "$PROG: $*" >&2; exit 3; }
+is_int()    { case "${1:-}" in ''|*[!0-9]*) return 1 ;; esac; return 0; }
+
+# ---- clock ---------------------------------------------------------------------------
+SIM_ADV=0   # test clock only: seconds the loop has slept since PR_QUEUE_LOOP_NOW
+now_epoch() { if [ -n "${PR_QUEUE_LOOP_NOW:-}" ]; then printf '%s' $((PR_QUEUE_LOOP_NOW + SIM_ADV)); else date +%s; fi; }
+fmt_epoch() { date -r "$2" +"$1" 2>/dev/null || date -d "@$2" +"$1"; }   # BSD, then GNU
+local_epoch() { date -j -f '%Y-%m-%d %H:%M:%S' "$1" +%s 2>/dev/null || date -d "$1" +%s; }
+
+# ---- options ---------------------------------------------------------------------------
+EVERY=15; HOURS_SPEC=8-18; DAYS_SPEC=1-5
+REVIEW_CAP=4; REVIEW_CAP_SET=0; FIX_CAP=""; FIX_CAP_SET=0
+REVIEW_ARGS=(); FIX_ARGS=()
+DRY=0; ONCE=0
+HOUR_START=8; HOUR_END=18; DAYSET=",1,2,3,4,5,"
+
+has_arg() { local n=$1 a; shift; for a in "$@"; do [ "$a" = "$n" ] && return 0; done; return 1; }
+
+reject_m() { # SIDE ARG
+  case "$2" in
+    -m|-m[0-9]*) usage_err "$1 contains '$2': the loop owns -m (cap minus open tabs); drop it" ;;
+  esac
+}
+
+need_val() { # OPTION WHAT ARGC: usage error (exit 3) when the option has no value after it
+  [ "$3" -ge 2 ] || usage_err "$1 needs $2"
+}
+
+# ONLY_OPTS: when set (next-slot), the one list of options the command accepts.
+ONLY_OPTS=""
+only_opt() { # OPTION: usage error (exit 3) when ONLY_OPTS is set and does not list it
+  [ -z "$ONLY_OPTS" ] && return 0
+  case " $ONLY_OPTS " in *" $1 "*) return 0 ;; esac
+  usage_err "'$1' is not an option of this command (it takes: $ONLY_OPTS)"
+}
+
+parse_opts() {
+  while [ $# -gt 0 ]; do
+    only_opt "$1"
+    case "$1" in
+      --every) need_val --every "minutes" $#; EVERY=$2; shift ;;
+      --hours) need_val --hours "H1-H2" $#; HOURS_SPEC=$2; shift ;;
+      --days) need_val --days "a weekday list" $#; DAYS_SPEC=$2; shift ;;
+      --review-cap) need_val --review-cap "a number" $#; REVIEW_CAP=$2; REVIEW_CAP_SET=1; shift ;;
+      --fix-cap) need_val --fix-cap "a number" $#; FIX_CAP=$2; FIX_CAP_SET=1; shift ;;
+      --review-arg) need_val --review-arg "a value" $#; reject_m "--review-arg" "$2"; REVIEW_ARGS+=("$2"); shift ;;
+      --fix-arg) need_val --fix-arg "a value" $#; reject_m "--fix-arg" "$2"; FIX_ARGS+=("$2"); shift ;;
+      --dry-run) DRY=1 ;;
+      --once) ONCE=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) echo "$PROG: unknown option '$1'" >&2; usage >&2; exit 3 ;;
+    esac
+    shift
+  done
+  is_int "$EVERY" && [ "$EVERY" -ge 1 ] && [ "$EVERY" -le 60 ] || usage_err "--every needs a number of minutes from 1 to 60 (got '$EVERY')"
+  if [[ $HOURS_SPEC =~ ^([0-9]{1,2})-([0-9]{1,2})$ ]]; then
+    HOUR_START=$((10#${BASH_REMATCH[1]})); HOUR_END=$((10#${BASH_REMATCH[2]}))
+  else
+    usage_err "--hours needs H1-H2, for example 8-18 (got '$HOURS_SPEC')"
+  fi
+  [ "$HOUR_START" -lt "$HOUR_END" ] && [ "$HOUR_END" -le 24 ] || usage_err "--hours needs 0 <= H1 < H2 <= 24 (got '$HOURS_SPEC')"
+  parse_days "$DAYS_SPEC" || usage_err "--days needs ISO weekdays 1-7 as ranges or a comma list, for example 1-5 or 1,3,5 (got '$DAYS_SPEC')"
+  is_int "$REVIEW_CAP" || usage_err "--review-cap needs a number (got '$REVIEW_CAP')"
+  if [ -z "$FIX_CAP" ]; then
+    if has_arg --local ${FIX_ARGS[@]+"${FIX_ARGS[@]}"}; then FIX_CAP=1; else FIX_CAP=2; fi
+  fi
+  is_int "$FIX_CAP" || usage_err "--fix-cap needs a number (got '$FIX_CAP')"
+  return 0
+}
+
+parse_days() { # sets DAYSET to ",1,2,3," style
+  local spec=$1 part lo hi i out="," parts
+  IFS=, read -ra parts <<<"$spec"
+  [ "${#parts[@]}" -gt 0 ] || return 1
+  for part in "${parts[@]}"; do
+    if [[ $part =~ ^([1-7])-([1-7])$ ]]; then
+      lo=${BASH_REMATCH[1]}; hi=${BASH_REMATCH[2]}
+      [ "$lo" -le "$hi" ] || return 1
+      for ((i = lo; i <= hi; i++)); do out="$out$i,"; done
+    elif [[ $part =~ ^[1-7]$ ]]; then
+      out="$out$part,"
+    else
+      return 1
+    fi
+  done
+  DAYSET=$out
+}
+
+# ---- the window and the next slot ------------------------------------------------------
+day_allowed() { case "$DAYSET" in *",$1,"*) return 0 ;; esac; return 1; }
+in_window() { # EPOCH: 0 when its local hour and ISO weekday are inside the window
+  local h dow
+  read -r h dow < <(fmt_epoch '%H %u' "$1")
+  h=$((10#$h))
+  [ "$h" -ge "$HOUR_START" ] && [ "$h" -lt "$HOUR_END" ] && day_allowed "$dow"
+}
+
+# next_slot NOW: sets NEXT_E (the next run, strictly after NOW and inside the window)
+# and NEXT_SKIPPED (1 when the plain next slot was outside the window and the next
+# window start was taken instead).
+NEXT_E=0; NEXT_SKIPPED=0
+next_slot() {
+  local now=$1 y mo d h mi s dow m cand noon i day ddate ddow start
+  read -r y mo d h mi s dow < <(fmt_epoch '%Y %m %d %H %M %S %u' "$now")
+  mi=$((10#$mi)); s=$((10#$s))
+  m=$(( (mi / EVERY + 1) * EVERY )); [ "$m" -le 60 ] || m=60
+  cand=$(( now - mi * 60 - s + m * 60 ))
+  NEXT_SKIPPED=0
+  if in_window "$cand"; then NEXT_E=$cand; return 0; fi
+  NEXT_SKIPPED=1
+  noon=$(local_epoch "$y-$mo-$d 12:00:00") || return 1   # noon: safe against DST shifts when stepping days
+  for ((i = 0; i <= 8; i++)); do
+    day=$(fmt_epoch '%Y-%m-%d %u' $((noon + i * 86400)))
+    ddate=${day% *}; ddow=${day#* }
+    day_allowed "$ddow" || continue
+    start=$(local_epoch "$ddate $(printf '%02d' "$HOUR_START"):00:00") || return 1
+    if [ "$start" -ge "$cand" ]; then NEXT_E=$start; return 0; fi
+  done
+  return 1
+}
+
+# ---- log ---------------------------------------------------------------------------------
+log() { # one timestamped line to stdout and the day's log file
+  local n line
+  n=$(now_epoch)
+  line="[$(fmt_epoch '%Y-%m-%d %H:%M:%S' "$n")] $*"
+  printf '%s\n' "$line"
+  if mkdir -p "$LOG_DIR" 2>/dev/null; then
+    printf '%s\n' "$line" >> "$LOG_DIR/$(fmt_epoch %Y-%m-%d "$n").log" 2>/dev/null
+  fi
+  return 0
+}
+log_file_only() { # TEXT: appended to the day's log file only
+  local n; n=$(now_epoch)
+  mkdir -p "$LOG_DIR" 2>/dev/null && printf '%s\n' "$1" >> "$LOG_DIR/$(fmt_epoch %Y-%m-%d "$n").log" 2>/dev/null
+  return 0
+}
+
+notify() { # MESSAGE: one macOS notification; a failure to notify is not an error
+  "$OSASCRIPT" -e "display notification \"$1\" with title \"$PROG\"" >/dev/null 2>&1 </dev/null || true
+}
+
+# ---- state (one JSON object, written atomically) -----------------------------------------
+state_check() { # exit 4 when the file exists but is not a JSON object (never reset silently)
+  [ -s "$STATE" ] || return 0
+  jq -e 'type == "object"' "$STATE" >/dev/null 2>&1 \
+    || { echo "$PROG: the state file is not a JSON object: $STATE (move it aside to start fresh)" >&2; exit 4; }
+}
+state_get() { # JQ-PATH: the value, or empty
+  [ -s "$STATE" ] || return 0
+  jq -r "$1 // empty" "$STATE" 2>/dev/null
+}
+state_set() { # jq args... FILTER (filter last)
+  local cur tmp dir
+  dir=$(dirname "$STATE")
+  mkdir -p "$dir" || return 1
+  if [ -s "$STATE" ]; then
+    cur=$(jq -c 'if type == "object" then . else error("not an object") end' "$STATE") || return 1
+  else
+    cur='{}'
+  fi
+  tmp=$(mktemp "$dir/.pr-queue-loop.XXXXXX") || return 1
+  if printf '%s' "$cur" | jq "$@" > "$tmp" && mv "$tmp" "$STATE"; then return 0; fi
+  rm -f "$tmp"; return 1
+}
+state_warn() { log "WARNING: could not write the state file $STATE"; }
+
+# ---- lock (pid-aware mkdir) --------------------------------------------------------------
+LOCK_HELD=0
+lock_release() {
+  if [ "$LOCK_HELD" = 1 ] && [ "$(cat "$LOCK/pid" 2>/dev/null)" = "$$" ]; then rm -rf "$LOCK"; fi
+  LOCK_HELD=0
+}
+# lock_take_stale HOLDER N: remove a lock believed stale (held by HOLDER, possibly empty).
+# The dir is renamed to a name only this process uses (mv is atomic), and the rename is
+# kept only if the moved dir still holds HOLDER's pid: a lock another process took in
+# the meantime is put back, never deleted. 0 removed or already gone, 1 not removable.
+lock_take_stale() {
+  local holder=$1 aside="$LOCK.stale.$$.$2" seen
+  [ ! -e "$aside" ] || { echo "$PROG: $aside already exists; not touching the lock $LOCK" >&2; return 1; }
+  mv "$LOCK" "$aside" 2>/dev/null || return 0   # gone already: the next mkdir decides
+  seen=$(cat "$aside/pid" 2>/dev/null || true)
+  if [ "$seen" = "$holder" ]; then rm -rf "$aside"; return 0; fi
+  if [ ! -e "$LOCK" ] && mv "$aside" "$LOCK" 2>/dev/null; then
+    echo "$PROG: the lock $LOCK was taken by pid ${seen:-unknown} while it was being checked; left alone" >&2
+  else
+    echo "$PROG: the lock $LOCK was taken by pid ${seen:-unknown} while it was being checked, and could not be put back; it is kept at $aside" >&2
+  fi
+  return 1
+}
+lock_acquire() { # 0 taken, 1 held by a live pid or not takeable
+  local holder tries=0
+  mkdir -p "$(dirname "$LOCK")" || usage_err "cannot create $(dirname "$LOCK")"
+  while ! mkdir "$LOCK" 2>/dev/null; do
+    holder=$(cat "$LOCK/pid" 2>/dev/null || true)
+    if is_int "$holder" && kill -0 "$holder" 2>/dev/null; then
+      echo "$PROG: another loop is already running (pid $holder, lock $LOCK)" >&2
+      return 1
+    fi
+    if [ -z "$holder" ] && [ "$tries" -lt 2 ]; then   # a holder may not have written its pid yet
+      tries=$((tries + 1)); sleep 0.2; continue
+    fi
+    echo "$PROG: removing a stale lock (pid ${holder:-unknown} is not running): $LOCK" >&2
+    tries=$((tries + 1))
+    lock_take_stale "$holder" "$tries" || { echo "$PROG: cannot take the lock $LOCK" >&2; return 1; }
+    [ "$tries" -le 4 ] || { echo "$PROG: cannot take the lock $LOCK" >&2; return 1; }
+  done
+  # The dir is ours (mkdir just made it) but it is not a held lock until its pid is written:
+  # without the pid another loop would call it stale and take it.
+  if ! { echo $$ > "$LOCK/pid"; } 2>/dev/null; then
+    rm -rf "$LOCK"
+    echo "$PROG: cannot write the pid into the lock $LOCK; not running without a lock" >&2
+    return 1
+  fi
+  LOCK_HELD=1
+  return 0
+}
+
+# ---- Rex -----------------------------------------------------------------------------------
+need_jq() { command -v jq >/dev/null 2>&1 || usage_err "'jq' is required"; }
+
+# list_labels: sets LABELS (one tab label per line, every session). Returns 1 when Rex
+# or its answer cannot be read: a failed listing must never read as "no tabs".
+LABELS=""
+list_labels() {
+  local sids sid wins l
+  LABELS=""
+  sids=$("$REX_CMD" ls --json 2>/dev/null </dev/null | jq -r '.sessions[].session_id') || return 1
+  while IFS= read -r sid; do
+    [ -n "$sid" ] || continue
+    wins=$("$REX_CMD" window ls -s "$sid" --json 2>/dev/null </dev/null) || return 1
+    l=$(printf '%s' "$wins" | jq -r '.windows[] | .label // empty') || return 1
+    [ -z "$l" ] || LABELS="$LABELS$l"$'\n'
+  done <<< "$sids"
+  return 0
+}
+
+OPEN_REVIEW=0; OPEN_FIX=0
+count_tabs() {
+  local l
+  OPEN_REVIEW=0; OPEN_FIX=0
+  while IFS= read -r l; do
+    [ -n "$l" ] || continue
+    if [[ $l =~ $FIX_RE ]]; then OPEN_FIX=$((OPEN_FIX + 1))
+    elif [[ $l =~ $REVIEW_RE ]]; then OPEN_REVIEW=$((OPEN_REVIEW + 1)); fi
+  done <<< "$LABELS"
+}
+
+# resolve_session: sets REX_SES. Returns 0 ok, 1 not inside Rex, 3 rex/jq/lib missing, 4 rex failed.
+resolve_session() {
+  local lib rrc
+  command -v "$REX_CMD" >/dev/null 2>&1 || { echo "$PROG: rex not found ($REX_CMD)" >&2; return 3; }
+  command -v jq >/dev/null 2>&1 || { echo "$PROG: jq not found" >&2; return 3; }
+  lib="${REX_ENV_LIB:-$HERE/lib/rex_env.sh}"
+  # shellcheck source=lib/rex_env.sh disable=SC1091
+  . "$lib" || { echo "$PROG: cannot read $lib" >&2; return 3; }
+  rex_resolve_session "$PROG"; rrc=$?
+  case "$rrc" in
+    0) REX_SES=$REX_SESSION; return 0 ;;
+    1) echo "$PROG: start must be run from inside Rex (no REX_SESSION or REX_BLOCK)" >&2; return 1 ;;
+    3) return 3 ;;
+    *) return 4 ;;
+  esac
+}
+
+# ---- one cycle -----------------------------------------------------------------------------
+CYCLE_NOW=0; STEP_RAN=0; STEP_RC=0; STEP_OUT=""; STEP_STREAK=0
+NOSUM_LIMIT=3          # no-summary failures of one queue, in consecutive cycles, that stop the loop
+# the running counts ("" = not read from the state file yet); queue_step reads them as ${!var}
+# shellcheck disable=SC2034
+NOSUM_review=""
+# shellcheck disable=SC2034
+NOSUM_fix=""
+QCHILD=""; QOUT=""     # the queue call in progress (pid, output file), for a TERM
+
+# queue_step NAME BIN CAP OPEN ARGS...: runs one queue when it has a free slot. Returns 0
+# (ran or skipped, exit 0), 1 (the cycle fails but the loop goes on: exit 1 with a
+# summary line, meaning some PR FAILED, or the time limit hit), 2 (the cycle fails but
+# the loop goes on: exit 1 with no summary line, fewer than NOSUM_LIMIT cycles in a row)
+# or 4 (fatal: the NOSUM_LIMIT'th no-summary failure in a row, or any other exit; stop).
+# The summary line is what tells a finished run that had a failed PR from a queue that
+# never got to work (usage error, missing tool, gh failure), since both exit 1. The count
+# of no-summary failures is per queue, in memory and in the state file (.nosum), and any
+# run that exits 0 or prints a summary line resets it. The queue runs in the background
+# and is waited for, so a TERM is handled at once (see on_signal).
+queue_step() {
+  local name=$1 bin=$2 cap=$3 open=$4 free out rc summary has_summary=0 qcmd tail_lines line
+  local var prev streak nosum=0
+  shift 4
+  free=$((cap - open))
+  STEP_RAN=0; STEP_RC=0; STEP_OUT=""; STEP_STREAK=0
+  if [ "$free" -le 0 ]; then
+    log "$name: cap $cap reached ($open open)"
+    state_set --arg n "$name" --argjson t "$CYCLE_NOW" --arg s "cap $cap reached ($open open)" \
+      '.[$n] = {at: $t, skipped: $s}' || state_warn
+    return 0
+  fi
+  log "$name: $(basename "$bin") -m $free $*"
+  qcmd=("$bin" -m "$free" "$@")
+  [ -z "$TIMEOUT_BIN" ] || qcmd=("$TIMEOUT_BIN" "$QUEUE_TIMEOUT" "${qcmd[@]}")
+  QOUT=$(mktemp "${TMPDIR:-/tmp}/pr-queue-loop.XXXXXX") || {
+    QOUT=""; log "$name: cannot create a temp file for the queue output; stopping the loop"; return 4
+  }
+  "${qcmd[@]}" >"$QOUT" 2>&1 </dev/null & QCHILD=$!
+  wait "$QCHILD"; rc=$?
+  QCHILD=""
+  out=$(cat "$QOUT"); rm -f "$QOUT"; QOUT=""
+  STEP_RAN=1; STEP_RC=$rc; STEP_OUT=$out
+  summary=$(printf '%s\n' "$out" | grep '^summary:' | tail -n 1)
+  [ -z "$summary" ] || has_summary=1
+  [ -n "$summary" ] || summary=$(printf '%s\n' "$out" | grep . | tail -n 1)
+  var=NOSUM_$name; prev=${!var}
+  [ -n "$prev" ] || prev=$(state_get ".nosum.$name")
+  is_int "$prev" || prev=0
+  streak=$prev
+  if [ "$rc" = 1 ] && [ "$has_summary" = 0 ]; then nosum=1; streak=$((prev + 1))
+  elif [ "$rc" = 0 ] || [ "$has_summary" = 1 ]; then streak=0; fi
+  printf -v "$var" %s "$streak"
+  STEP_STREAK=$streak
+  log "$name: exit $rc${summary:+ - $summary}"
+  printf '%s\n' "$out" | grep -E '^(LAUNCHED|FAILED)[[:space:]]' | while IFS= read -r line; do log "$name: $line"; done
+  log_file_only "--- $name full output (exit $rc) ---"
+  log_file_only "$out"
+  log_file_only "--- end $name ---"
+  state_set --arg n "$name" --argjson t "$CYCLE_NOW" --argjson rc "$rc" --arg s "$summary" --argjson k "$streak" \
+    '.[$n] = {at: $t, exit: $rc, summary: $s} | .nosum[$n] = $k' || state_warn
+  if [ "$rc" = 0 ]; then return 0; fi
+  if [ "$rc" = 1 ] && [ "$has_summary" = 1 ]; then return 1; fi
+  if [ "$rc" = 124 ] && [ -n "$TIMEOUT_BIN" ]; then
+    log "$name: timed out after ${QUEUE_TIMEOUT}s; counting the cycle as failing, the loop goes on"
+    return 1
+  fi
+  if [ "$nosum" = 1 ]; then
+    log "$name: exit 1 without a summary line (usage error, missing tool or gh failure, not failed PRs): no-summary failure $streak of $NOSUM_LIMIT in a row"
+  else
+    log "$name: exit $rc is not 0, 1 or 124 (usage error or missing tool): stopping the loop"
+  fi
+  tail_lines=$(printf '%s\n' "$out" | grep . | tail -n 5)
+  while IFS= read -r line; do [ -z "$line" ] || log "$name: | $line"; done <<< "$tail_lines"
+  if [ "$nosum" = 1 ]; then
+    if [ "$streak" -lt "$NOSUM_LIMIT" ]; then
+      log "$name: the loop goes on and tries again next cycle"
+      return 2
+    fi
+    log "$name: $NOSUM_LIMIT no-summary failures in a row: stopping the loop"
+  fi
+  return 4
+}
+
+# prune_logs: on the first cycle of each local day, delete *.log files older than 14 days
+# from LOG_DIR (that directory only, no subdirectories). The day is kept in the state file.
+prune_logs() {
+  local today last f n=0
+  today=$(fmt_epoch %Y-%m-%d "$CYCLE_NOW")
+  last=$(state_get '.pruned_on')
+  [ "$last" != "$today" ] || return 0
+  if [ -d "$LOG_DIR" ]; then
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      if rm -f -- "$f"; then n=$((n + 1)); else log "WARNING: could not delete the old log $f"; fi
+    # -mtime +13: whole days of age greater than 13, so a file 14 days old or more goes
+    done < <(find "$LOG_DIR" -maxdepth 1 -type f -name '*.log' -mtime +13 -print)
+    [ "$n" -eq 0 ] || log "pruned $n log file(s) older than 14 days from $LOG_DIR"
+  fi
+  state_set --arg d "$today" '.pruned_on = $d' || state_warn
+}
+
+# run_cycle: 0 continue, 4 stop the loop
+run_cycle() {
+  local failing=0 notified=0 rc last_slack sweep=0 prev_failing
+  local slack_args=()
+  CYCLE_NOW=$(now_epoch)
+  log "cycle: begin"
+  state_set --argjson t "$CYCLE_NOW" '.last_cycle = $t' || state_warn
+  prune_logs
+  if ! list_labels; then
+    log "rex: cannot list tabs; skipping review and fix this cycle"
+    state_set --argjson t "$CYCLE_NOW" \
+      '.review = {at: $t, skipped: "rex listing failed"} | .fix = {at: $t, skipped: "rex listing failed"}' || state_warn
+    return 0
+  fi
+  count_tabs
+  prev_failing=$(state_get '.failing')
+
+  # Slack: at most one sweep per hour, otherwise --no-slack. The user's own --no-slack wins.
+  if has_arg --no-slack ${REVIEW_ARGS[@]+"${REVIEW_ARGS[@]}"}; then
+    :
+  else
+    last_slack=$(state_get '.last_slack')
+    if ! is_int "$last_slack" || [ $((CYCLE_NOW - last_slack)) -ge "$SLACK_INTERVAL" ]; then
+      sweep=1
+      has_arg --slack-hours ${REVIEW_ARGS[@]+"${REVIEW_ARGS[@]}"} || slack_args=(--slack-hours 2)
+    else
+      slack_args=(--no-slack)
+    fi
+  fi
+
+  queue_step review "$REVIEW_BIN" "$REVIEW_CAP" "$OPEN_REVIEW" \
+    ${REVIEW_ARGS[@]+"${REVIEW_ARGS[@]}"} ${slack_args[@]+"${slack_args[@]}"}
+  rc=$?
+  if [ "$rc" -ne 4 ] && [ "$STEP_RAN" = 1 ] && [ "$sweep" = 1 ] && { [ "$STEP_RC" = 0 ] || [ "$STEP_RC" = 1 ]; }; then
+    # pr-review-queue prints its summary line only after the Slack sweep, and its no-PRs
+    # path (exit 0) prints one "no open PRs are waiting" line instead. Anything else did
+    # not get past the sweep, so it is not recorded.
+    if printf '%s\n' "$STEP_OUT" | grep -Eq '^summary:.* slack=partial|^pr-review-queue: .*slack sweep incomplete'; then
+      log "review: slack sweep was partial; it will run again next cycle"
+    elif printf '%s\n' "$STEP_OUT" | grep -q '^summary:' \
+        || { [ "$STEP_RC" = 0 ] && printf '%s\n' "$STEP_OUT" | grep -q '^pr-review-queue: no open PRs are waiting on your review'; }; then
+      state_set --argjson t "$CYCLE_NOW" '.last_slack = $t' || state_warn
+    else
+      log "review: the run ended before the slack sweep was confirmed (no summary line); it will run again next cycle"
+    fi
+  fi
+  if [ "$rc" -eq 4 ]; then stop_notify review; return 4; fi
+  [ "$rc" -eq 1 ] || [ "$rc" -eq 2 ] && failing=1
+  nosum_notice review "$rc" && notified=1
+
+  queue_step fix "$FIX_BIN" "$FIX_CAP" "$OPEN_FIX" ${FIX_ARGS[@]+"${FIX_ARGS[@]}"}
+  rc=$?
+  if [ "$rc" -eq 4 ]; then stop_notify fix; return 4; fi
+  [ "$rc" -eq 1 ] || [ "$rc" -eq 2 ] && failing=1
+  nosum_notice fix "$rc" && notified=1
+
+  if [ "$failing" = 1 ]; then
+    log "cycle: a queue reported failed PRs (exit 1), failed without a summary line, or timed out; see $LOG_DIR"
+    if [ "$prev_failing" != true ] && [ "$notified" = 0 ]; then
+      notify "A queue run reported failed PRs or timed out. See the pr-queue-loop log."
+    fi
+    state_set '.failing = true' || state_warn
+  else
+    state_set '.failing = false' || state_warn
+  fi
+  log "cycle: end"
+  return 0
+}
+stop_notify() { notify "pr-$1-queue failed unexpectedly; the loop has stopped."; }
+# nosum_notice NAME RC: after a queue_step that returned 2 (a no-summary failure the loop
+# goes on from), post one notification for the first of a run of them. 0 when it notified.
+nosum_notice() {
+  [ "$2" -eq 2 ] && [ "$STEP_STREAK" -eq 1 ] || return 1
+  notify "pr-$1-queue exited 1 without a summary line (a usage error, missing tool or gh failure). The loop keeps trying and stops after $NOSUM_LIMIT cycles in a row."
+}
+
+# ---- sleeping ----------------------------------------------------------------------------------
+SLEEP_PID=""
+# kill_tree PID: TERM a process and everything it started (the children are listed first,
+# so none is lost when their parent dies).
+kill_tree() {
+  local c
+  for c in $(pgrep -P "$1" 2>/dev/null); do kill_tree "$c"; done
+  kill "$1" 2>/dev/null
+  return 0
+}
+on_signal() { # EXITCODE: stop a sleep or a queue call in progress, then exit (the EXIT trap releases the lock)
+  [ -z "$SLEEP_PID" ] || kill "$SLEEP_PID" 2>/dev/null
+  [ -z "$QCHILD" ] || kill_tree "$QCHILD"
+  [ -z "$QOUT" ] || rm -f "$QOUT"
+  exit "$1"
+}
+# sleep_until EPOCH: sleep in chunks of at most SLEEP_CHUNK seconds, reading the wall
+# clock before each, until now >= EPOCH. On macOS a sleep does not advance while the
+# machine sleeps, so one long sleep would overshoot the slot by the whole time the lid
+# was shut. Each chunk runs in the background and is waited for, so a TERM or INT trap
+# runs at once instead of after the chunk. Returns 1 when the sleep command fails.
+sleep_until() {
+  local target=$1 n chunk src
+  while :; do
+    n=$(now_epoch)
+    [ "$n" -lt "$target" ] || return 0
+    chunk=$((target - n)); [ "$chunk" -le "$SLEEP_CHUNK" ] || chunk=$SLEEP_CHUNK
+    "$SLEEP_BIN" "$chunk" </dev/null & SLEEP_PID=$!
+    wait "$SLEEP_PID"; src=$?
+    SLEEP_PID=""
+    if [ "$src" -ne 0 ]; then
+      log "the sleep command ($SLEEP_BIN) failed (exit $src): stopping"
+      return 1
+    fi
+    SIM_ADV=$((SIM_ADV + chunk))
+  done
+}
+
+# validate_queue_args: each queue is run as `<queue> <forwarded args> -m 0 -h`, which prints
+# its help and exits 0 before any work (offline, nothing launched); a non-zero exit means
+# it rejected an option. -m 0 comes before -h because an option that wants a value at the
+# end of the forwarded args swallows the -m, and then the 0 is an unknown option: a value
+# that is missing cannot pass. (A -h there would be swallowed instead, and the check would
+# pass.) Both queues take -m and read their other values only after parsing. Usage error
+# (exit 3) on a failure.
+validate_queue_args() {
+  local pair name bin out rc
+  local -a qargs
+  for pair in "review:$REVIEW_BIN" "fix:$FIX_BIN"; do
+    name=${pair%%:*}; bin=${pair#*:}
+    [ -x "$bin" ] || usage_err "the $name queue is not an executable file: $bin"
+    if [ "$name" = review ]; then
+      qargs=(${REVIEW_ARGS[@]+"${REVIEW_ARGS[@]}"})
+    else
+      qargs=(${FIX_ARGS[@]+"${FIX_ARGS[@]}"})
+    fi
+    out=$("$bin" ${qargs[@]+"${qargs[@]}"} -m 0 -h 2>&1 </dev/null); rc=$?
+    [ "$rc" -eq 0 ] || usage_err "$(basename "$bin") rejected the --$name-arg values (exit $rc): $(printf '%s\n' "$out" | grep . | head -n 1)"
+  done
+}
+
+# ---- commands --------------------------------------------------------------------------------
+cmd_run() {
+  local now
+  parse_opts "$@"
+  [ "$DRY" = 0 ] || usage_err "--dry-run belongs to start"
+  need_jq
+  if [ -n "${PR_QUEUE_LOOP_NOW:-}" ]; then is_int "$PR_QUEUE_LOOP_NOW" || usage_err "PR_QUEUE_LOOP_NOW must be epoch seconds"; fi
+  is_int "$SLEEP_CHUNK" && [ "$SLEEP_CHUNK" -ge 1 ] || usage_err "PR_QUEUE_LOOP_SLEEP_CHUNK must be a number of seconds, 1 or more (got '$SLEEP_CHUNK')"
+  is_int "$QUEUE_TIMEOUT" && [ "$QUEUE_TIMEOUT" -ge 1 ] || usage_err "PR_QUEUE_LOOP_QUEUE_TIMEOUT must be a number of seconds, 1 or more (got '$QUEUE_TIMEOUT')"
+  validate_queue_args
+  state_check
+  lock_acquire || exit 1
+  trap lock_release EXIT
+  trap 'on_signal 130' INT
+  trap 'on_signal 143' TERM
+  log "started (pid $$): every $EVERY min, hours $HOURS_SPEC, days $DAYS_SPEC, caps review $REVIEW_CAP fix $FIX_CAP"
+  if [ -n "$TIMEOUT_BIN" ]; then
+    log "queue calls are limited to ${QUEUE_TIMEOUT}s each ($TIMEOUT_BIN)"
+  else
+    log "no gtimeout or timeout found: queue calls run without a time limit"
+  fi
+
+  if [ "$ONCE" = 1 ]; then
+    now=$(now_epoch)
+    if ! in_window "$now"; then
+      log "outside the window (hours $HOURS_SPEC, days $DAYS_SPEC): nothing to do"
+      exit 0
+    fi
+    run_cycle || exit 4
+    exit 0
+  fi
+
+  local idle=0
+  while :; do
+    now=$(now_epoch)
+    if in_window "$now"; then
+      idle=0
+      run_cycle || { log "stopped"; exit 4; }
+    fi
+    now=$(now_epoch)
+    next_slot "$now" || { log "cannot compute the next slot (hours $HOURS_SPEC, days $DAYS_SPEC)"; exit 4; }
+    if [ "$NEXT_SKIPPED" = 1 ] && [ "$idle" = 0 ]; then
+      log "idle: outside the window (hours $HOURS_SPEC, days $DAYS_SPEC); next run $(fmt_epoch '%Y-%m-%d %H:%M:%S' "$NEXT_E")"
+      idle=1
+    fi
+    sleep_until "$NEXT_E" || exit 4
+  done
+}
+
+cmd_start() {
+  parse_opts "$@"
+  [ "$ONCE" = 0 ] || usage_err "--once belongs to run"
+  validate_queue_args
+  local rexargv session="<session>" rc runargs
+  runargs=(run --every "$EVERY" --hours "$HOURS_SPEC" --days "$DAYS_SPEC")
+  [ "$REVIEW_CAP_SET" = 0 ] || runargs+=(--review-cap "$REVIEW_CAP")
+  [ "$FIX_CAP_SET" = 0 ] || runargs+=(--fix-cap "$FIX_CAP")
+  local a
+  for a in ${REVIEW_ARGS[@]+"${REVIEW_ARGS[@]}"}; do runargs+=(--review-arg "$a"); done
+  for a in ${FIX_ARGS[@]+"${FIX_ARGS[@]}"}; do runargs+=(--fix-arg "$a"); done
+  if [ "$DRY" = 1 ]; then
+    [ -z "${REX_SESSION:-}" ] || session=$REX_SESSION
+  else
+    resolve_session; rc=$?
+    case "$rc" in 0) ;; 1) exit 3 ;; *) exit "$rc" ;; esac
+    session=$REX_SES
+  fi
+  # SKIP_SETUP_ENV=1 goes through --env: the tab's command runs through the login shell,
+  # whose profile (SSO login, keychain unlock) would otherwise run first and could hang.
+  rexargv=("$REX_CMD" window new -s "$session" "$TAB_LABEL" -c "$WORKDIR" --focus=false --env SKIP_SETUP_ENV=1 -- "$SELF" "${runargs[@]}")
+  if [ "$DRY" = 1 ]; then
+    printf '%q ' "${rexargv[@]}"; printf '\n'
+    exit 0
+  fi
+  list_labels || { echo "$PROG: cannot list Rex tabs; not opening a second loop blind" >&2; exit 4; }
+  if grep -Fxq "$TAB_LABEL" <<<"$LABELS"; then
+    echo "$PROG: a '$TAB_LABEL' tab is already open: not opening a second one (see: $PROG status)" >&2
+    exit 1
+  fi
+  mkdir -p "$WORKDIR" || exit 1
+  "${rexargv[@]}" </dev/null || { echo "$PROG: rex window new failed" >&2; exit 4; }
+  echo "opened the '$TAB_LABEL' tab in $session (in the background); check it with: $PROG status"
+}
+
+cmd_status() {
+  need_jq
+  local holder now tab at last_slack k line n
+  now=$(now_epoch)
+  if list_labels; then
+    if grep -Fxq "$TAB_LABEL" <<<"$LABELS"; then tab="open"; else tab="not open"; fi
+  else
+    tab="unknown (could not list Rex tabs)"
+  fi
+  echo "tab '$TAB_LABEL': $tab"
+  holder=$(cat "$LOCK/pid" 2>/dev/null || true)
+  if [ ! -d "$LOCK" ]; then echo "lock: none (no loop running)"
+  elif is_int "$holder" && kill -0 "$holder" 2>/dev/null; then echo "lock: held by pid $holder (running)"
+  else echo "lock: stale, pid ${holder:-unknown} is not running ($LOCK)"; fi
+  if [ ! -s "$STATE" ]; then echo "last cycle: never"; return 0; fi
+  at=$(state_get '.last_cycle')
+  if is_int "$at"; then
+    echo "last cycle: $(fmt_epoch '%Y-%m-%d %H:%M:%S' "$at") ($(((now - at) / 60)) min ago)"
+  else
+    echo "last cycle: never"
+  fi
+  last_slack=$(state_get '.last_slack')
+  if is_int "$last_slack"; then
+    echo "last slack sweep: $(fmt_epoch '%Y-%m-%d %H:%M:%S' "$last_slack") ($(((now - last_slack) / 60)) min ago)"
+  else
+    echo "last slack sweep: never"
+  fi
+  for k in review fix; do
+    line=$(jq -r --arg k "$k" '.[$k] // empty | if .skipped then "skipped: \(.skipped)" else "exit \(.exit): \(.summary)" end' "$STATE" 2>/dev/null)
+    echo "$k: ${line:-no run yet}"
+  done
+  [ "$(state_get '.failing')" != true ] || echo "failing: the last cycle had failed PRs, a queue exit 1 without a summary line, or a timeout"
+  for k in review fix; do
+    n=$(state_get ".nosum.$k")
+    if is_int "$n" && [ "$n" -gt 0 ]; then echo "$k: $n no-summary failure(s) in a row (the loop stops at $NOSUM_LIMIT)"; fi
+  done
+  return 0
+}
+
+cmd_next_slot() {
+  ONLY_OPTS="--every --hours --days -h --help"
+  parse_opts "$@"
+  local now
+  now=$(now_epoch)
+  next_slot "$now" || die "cannot compute the next slot (hours $HOURS_SPEC, days $DAYS_SPEC)"
+  printf '%s %s\n' "$NEXT_E" "$(fmt_epoch '%Y-%m-%d %H:%M:%S' "$NEXT_E")"
+}
+
+[ $# -gt 0 ] || { usage >&2; exit 3; }
+cmd=$1; shift
+case "$cmd" in
+  start) cmd_start "$@" ;;
+  run) cmd_run "$@" ;;
+  status) [ $# -eq 0 ] || usage_err "status takes no options"; cmd_status ;;
+  next-slot) cmd_next_slot "$@" ;;
+  -h|--help|help) usage; exit 0 ;;
+  *) echo "$PROG: unknown command '$cmd'" >&2; usage >&2; exit 3 ;;
+esac
