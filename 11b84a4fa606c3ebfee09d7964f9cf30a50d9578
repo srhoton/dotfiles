@@ -1,0 +1,5 @@
+Found by the `local-implement --probe p1` parity sweep across ~/git svc/fun repos.
+Gradle: pilot repos failed parity with host counts {} on up-to-date test tasks.
+Terraform: ath-member-fun failed parity on gitignored terraform/_backend.tf.
+Verified live: ath-member-fun host gate now terraform LINT PASS (1 ignored file(s) skipped).
+Mutation probe on the new terraform cases: VALID.
