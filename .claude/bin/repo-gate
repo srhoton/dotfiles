@@ -524,6 +524,14 @@ run_gradle() {
   local build_rc=$RC build_secs=$SECS build_log=$LOG
   find "$ROOT" -type d \( -name node_modules -o -name .git \) -prune -o \
     -type f -name '*.xml' -path '*/build/test-results/*' -newer "$marker" -print > "$list" 2>/dev/null
+  # A passing build with no fresh XML means Gradle skipped `test` as UP-TO-DATE (inputs unchanged), so the
+  # existing results are the current ones. Never done for a failing build: stale results must not read as green.
+  local uptodate=""
+  if [ ! -s "$list" ] && [ "$build_rc" -eq 0 ]; then
+    find "$ROOT" -type d \( -name node_modules -o -name .git \) -prune -o \
+      -type f -name '*.xml' -path '*/build/test-results/*' -print > "$list" 2>/dev/null
+    if [ -s "$list" ]; then uptodate=" (up to date)"; fi
+  fi
   local detail="" counts t=0 f=0 e=0 s=0 u=0 ex="$build_log.excerpt"
   if [ -s "$list" ]; then
     counts="$(python3 -c "$GRADLE_PY" "$list" "$ex" 2>/dev/null)"
@@ -532,7 +540,7 @@ run_gradle() {
       : > "$ex"
     else
       read -r t f e s u <<< "$counts"
-      detail="${t:-0} tests, ${f:-0} failures, ${e:-0} errors, ${s:-0} skipped"
+      detail="${t:-0} tests, ${f:-0} failures, ${e:-0} errors, ${s:-0} skipped$uptodate"
       if [ "${u:-0}" -gt 0 ]; then detail="$detail, ${u} unparseable result file(s)"; fi
     fi
   else
@@ -645,12 +653,34 @@ run_terraform_dir() {
   if [ "$RC" -eq 0 ]; then
     emit terraform LINT PASS "$SECS" "${label}terraform fmt -check"
   else
-    local n; n="$(grep -c . "$LOG")"
-    head -20 "$LOG" > "$LOG.excerpt"
-    if [ "$RC" -eq 3 ]; then
-      emit terraform LINT FAIL "$SECS" "${label:+$label: }$n file(s) need formatting" "$LOG.excerpt"
+    local fmt_rc=$RC listed="$LOG" ignored=0
+    if [ "$fmt_rc" -eq 3 ] && git -C "$RUN_DIR" rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+      # fmt -check exit 3 lists the unformatted files, one per line relative to RUN_DIR. Gitignored files
+      # (e.g. a generated _backend.tf) are not part of the code under review and the local-implement sandbox,
+      # which seeds from git, never sees them, so they must not fail LINT. Only check-ignore exit 0 means
+      # ignored: exit 1 (not ignored) and 128 (error) keep the line, and a tracked file is never reported ignored.
+      local kept="$LOG.kept" line
+      : > "$kept"
+      while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        if git -C "$RUN_DIR" check-ignore -q -- "$line" 2> /dev/null; then
+          ignored=$((ignored + 1))
+        else
+          printf '%s\n' "$line" >> "$kept"
+        fi
+      done < "$LOG"
+      if [ "$ignored" -gt 0 ]; then listed="$kept"; fi
+    fi
+    local n; n="$(grep -c . "$listed")"
+    if [ "$fmt_rc" -eq 3 ] && [ "$ignored" -gt 0 ] && [ "$n" -eq 0 ]; then
+      emit terraform LINT PASS "$SECS" "${label}terraform fmt -check ($ignored ignored file(s) skipped)"
     else
-      emit terraform LINT FAIL "$SECS" "${label:+$label: }fmt exit $RC" "$LOG.excerpt"
+      head -20 "$listed" > "$LOG.excerpt"
+      if [ "$fmt_rc" -eq 3 ]; then
+        emit terraform LINT FAIL "$SECS" "${label:+$label: }$n file(s) need formatting" "$LOG.excerpt"
+      else
+        emit terraform LINT FAIL "$SECS" "${label:+$label: }fmt exit $fmt_rc" "$LOG.excerpt"
+      fi
     fi
   fi
 

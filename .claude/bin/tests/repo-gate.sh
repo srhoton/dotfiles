@@ -333,6 +333,62 @@ assert_eq "gradle stale - exit 1" 1 "$RC"
 assert_has "gradle stale - old XML ignored" "no test results found"
 assert_lacks "gradle stale - old counts absent" "9 tests"
 assert_has "gradle stale - log tail shown" "cannot find symbol"
+assert_lacks "gradle stale - failing build never gets the up-to-date marker" "(up to date)"
+
+# (a) test task UP-TO-DATE: gradle exits 0 and writes no XML, so the earlier results are the current ones
+gradle_repo g_utd no '#!/bin/bash
+echo "> Task :test UP-TO-DATE"
+exit 0'
+mkdir -p "$WORK/g_utd/build/test-results/test" "$WORK/g_utd/mod/build/test-results/test"
+echo '<testsuite name="old.OneTest" tests="5" skipped="1" failures="0" errors="0"/>' > "$WORK/g_utd/build/test-results/test/TEST-old.OneTest.xml"
+echo '<testsuite name="old.TwoTest" tests="2" skipped="0" failures="0" errors="0"/>' > "$WORK/g_utd/mod/build/test-results/test/TEST-old.TwoTest.xml"
+touch -t 202001010000 "$WORK/g_utd/build/test-results/test/TEST-old.OneTest.xml" "$WORK/g_utd/mod/build/test-results/test/TEST-old.TwoTest.xml"
+run_gate g_utd
+assert_eq "gradle up-to-date - exit 0" 0 "$RC"
+assert_has "gradle up-to-date - counts from the existing XML, marked" "gradle BUILD PASS"
+assert_has "gradle up-to-date - detail has summed counts and the marker" "7 tests, 0 failures, 0 errors, 1 skipped (up to date)"
+assert_lacks "gradle up-to-date - not reported as missing results" "no test results found"
+
+# (b) failing build with only old XML: the old counts are not used
+gradle_repo g_utd_fail no '#!/bin/bash
+echo "FAILURE: Build failed with an exception" >&2
+exit 1'
+mkdir -p "$WORK/g_utd_fail/build/test-results/test"
+echo '<testsuite name="old.OldTest" tests="9" skipped="0" failures="0" errors="0"/>' > "$WORK/g_utd_fail/build/test-results/test/TEST-old.OldTest.xml"
+touch -t 202001010000 "$WORK/g_utd_fail/build/test-results/test/TEST-old.OldTest.xml"
+run_gate g_utd_fail
+assert_eq "gradle failing build, old XML - exit 1" 1 "$RC"
+assert_has "gradle failing build, old XML - no results found" "no test results found"
+assert_lacks "gradle failing build, old XML - old counts absent" "9 tests"
+assert_lacks "gradle failing build, old XML - no up-to-date marker" "(up to date)"
+
+# (c) passing build with fresh XML: unchanged, no marker (g_plain above)
+run_gate g_plain
+assert_lacks "gradle fresh XML - no up-to-date marker" "(up to date)"
+assert_has "gradle fresh XML - detail unchanged" "5 tests, 0 failures, 0 errors, 0 skipped"
+
+# (d) up to date, but the existing results hold a failure: still FAIL
+gradle_repo g_utd_red no '#!/bin/bash
+echo "> Task :test UP-TO-DATE"
+exit 0'
+mkdir -p "$WORK/g_utd_red/build/test-results/test"
+echo '<testsuite name="old.RedTest" tests="4" skipped="0" failures="1" errors="0"><testcase name="breaks" classname="old.RedTest"><failure message="boom">java.lang.AssertionError: boom</failure></testcase></testsuite>' > "$WORK/g_utd_red/build/test-results/test/TEST-old.RedTest.xml"
+touch -t 202001010000 "$WORK/g_utd_red/build/test-results/test/TEST-old.RedTest.xml"
+run_gate g_utd_red
+assert_eq "gradle up-to-date with a failure - exit 1" 1 "$RC"
+assert_has "gradle up-to-date with a failure - FAIL" "gradle BUILD FAIL"
+assert_has "gradle up-to-date with a failure - counts" "4 tests, 1 failures, 0 errors, 0 skipped (up to date)"
+assert_has "gradle up-to-date with a failure - test named" "- old.RedTest.breaks"
+
+# up to date and an old result file that cannot be parsed: still counts as bad
+gradle_repo g_utd_bad no '#!/bin/bash
+exit 0'
+mkdir -p "$WORK/g_utd_bad/build/test-results/test"
+echo 'not xml' > "$WORK/g_utd_bad/build/test-results/test/TEST-old.BadTest.xml"
+touch -t 202001010000 "$WORK/g_utd_bad/build/test-results/test/TEST-old.BadTest.xml"
+run_gate g_utd_bad
+assert_eq "gradle up-to-date unparseable XML - exit 1" 1 "$RC"
+assert_has "gradle up-to-date unparseable XML - detail" "1 unparseable result file(s)"
 
 # ---- 9. terraform ---------------------------------------------------------------
 write_tf_stub() { # bindir
@@ -341,7 +397,11 @@ write_tf_stub() { # bindir
 echo "terraform $*" >> "$STUB_LOG"
 case "$1" in
   init) mkdir -p .terraform; touch .terraform/fresh; exit "${STUB_INIT_RC:-0}" ;;
-  fmt) [ "${STUB_FMT_RC:-0}" -ne 0 ] && echo "main.tf"; exit "${STUB_FMT_RC:-0}" ;;
+  fmt)
+    if [ "${STUB_FMT_RC:-0}" -ne 0 ]; then
+      if [ -n "${STUB_FMT_FILES:-}" ]; then printf '%s\n' "$STUB_FMT_FILES"; else echo "main.tf"; fi
+    fi
+    exit "${STUB_FMT_RC:-0}" ;;
   validate)
     if [ -n "${STUB_STALE:-}" ] && [ ! -f .terraform/fresh ]; then
       echo "Error: Missing required provider"
@@ -382,6 +442,44 @@ assert_eq "terraform fmt fail - exit 1" 1 "$RC"
 assert_has "terraform fmt fail - LINT FAIL for terraform/ dir" "terraform LINT FAIL"
 assert_has "terraform fmt fail - needs formatting detail" "terraform/: 1 file(s) need formatting"
 assert_has "terraform fmt fail - file listed" "main.tf"
+
+# fmt -check lists a gitignored generated file (e.g. _backend.tf): not code under review, must not fail LINT
+d=$(newrepo tf_ign); write_tf_stub "$WORK/bin-tf_ign"
+printf '_backend.tf\n' > "$d/.gitignore"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; echo 'terraform {}' > "$d/_backend.tf"
+STUB_FMT_RC=3 STUB_FMT_FILES='_backend.tf' run_gate tf_ign
+assert_eq "terraform fmt ignored only - exit 0" 0 "$RC"
+assert_has "terraform fmt ignored only - LINT PASS with skipped note" "terraform fmt -check (1 ignored file(s) skipped)"
+assert_lacks "terraform fmt ignored only - no LINT FAIL" "terraform LINT FAIL"
+
+# ignored plus a tracked unformatted file: still FAIL, counting and naming only the tracked one
+d=$(newrepo tf_ign_trk); write_tf_stub "$WORK/bin-tf_ign_trk"
+printf '_backend.tf\n' > "$d/.gitignore"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; echo 'terraform {}' > "$d/_backend.tf"
+git -C "$d" add .gitignore main.tf
+STUB_FMT_RC=3 STUB_FMT_FILES=$'_backend.tf\nmain.tf' run_gate tf_ign_trk
+assert_eq "terraform fmt ignored+tracked - exit 1" 1 "$RC"
+assert_has "terraform fmt ignored+tracked - LINT FAIL counts only the tracked file" "1 file(s) need formatting"
+assert_has "terraform fmt ignored+tracked - tracked file in excerpt" "    main.tf"
+assert_lacks "terraform fmt ignored+tracked - ignored file not in excerpt" "_backend.tf"
+
+# untracked but not ignored: still FAIL (never downgraded)
+d=$(newrepo tf_untrk); write_tf_stub "$WORK/bin-tf_untrk"
+printf '_backend.tf\n' > "$d/.gitignore"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; echo 'terraform {}' > "$d/extra.tf"
+STUB_FMT_RC=3 STUB_FMT_FILES='extra.tf' run_gate tf_untrk
+assert_eq "terraform fmt untracked non-ignored - exit 1" 1 "$RC"
+assert_has "terraform fmt untracked non-ignored - LINT FAIL" "1 file(s) need formatting"
+assert_has "terraform fmt untracked non-ignored - file in excerpt" "    extra.tf"
+assert_lacks "terraform fmt untracked non-ignored - no skipped note" "ignored file(s) skipped"
+
+# a real fmt error (exit 2) is never downgraded, even when output names an ignored file
+d=$(newrepo tf_fmt_err); write_tf_stub "$WORK/bin-tf_fmt_err"
+printf '_backend.tf\n' > "$d/.gitignore"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; echo 'terraform {}' > "$d/_backend.tf"
+STUB_FMT_RC=2 STUB_FMT_FILES='_backend.tf' run_gate tf_fmt_err
+assert_eq "terraform fmt exit 2 - exit 1" 1 "$RC"
+assert_has "terraform fmt exit 2 - LINT FAIL with exit code" "fmt exit 2"
 
 d=$(newrepo tf_val); write_tf_stub "$WORK/bin-tf_val"
 echo 'resource "null_resource" "x" {}' > "$d/main.tf"
