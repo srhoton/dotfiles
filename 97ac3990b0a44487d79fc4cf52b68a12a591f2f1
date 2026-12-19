@@ -1,0 +1,4 @@
+Tests: tests/harness-mcp.sh 121/0; test_claude_to_opencode 19 OK; shellcheck -x clean.
+Mutation probes: 15 mutants (token leak in --check/argv, version check dropped, remove-before-add skipped, toolsets default changed, -e added, dry-run runs npm, partial-install checks, generator override) all caught.
+Review: review-fanout round 1, 0 CRITICAL/HIGH; 1 MEDIUM + 3 LOW fixed in one round.
+Not verified live: real npm install, real server start, claude mcp add (after merge + dotfiles-sync).
