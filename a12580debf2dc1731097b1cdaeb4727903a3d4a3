@@ -1,0 +1,6 @@
+Why: the parity sweep on the JDK 25 image found repos needing Gradle on 25
+(Java 25 source level, wrapper 9.1+) next to 129 repos on Gradle 8.x, which
+cannot run on 25. Across the local repos the rule picks 25 for 22 and 21 for
+141, with no warnings. Mutation probe VALID on bin/local-implement; six hand
+mutants (fixed PATH, fixed JAVA_HOME, no pick, host path leak, no
+--print-level, wrong mapping) all fail the J2 tests.
