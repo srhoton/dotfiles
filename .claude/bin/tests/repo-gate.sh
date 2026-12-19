@@ -403,6 +403,10 @@ case "$1" in
     fi
     exit "${STUB_FMT_RC:-0}" ;;
   validate)
+    if [ -n "${STUB_STALE_CACHED:-}" ] && [ ! -f .terraform/fresh ]; then
+      echo "Error: registry.terraform.io/hashicorp/aws: there is no package for registry.terraform.io/hashicorp/aws 6.31.0 cached in .terraform/providers"
+      exit 1
+    fi
     if [ -n "${STUB_STALE:-}" ] && [ ! -f .terraform/fresh ]; then
       echo "Error: Missing required provider"
       echo "This configuration requires provider registry.terraform.io/hashicorp/null, but that provider isn't available. You may be able to install it automatically by running: terraform init"
@@ -506,6 +510,25 @@ assert_eq "terraform stale --no-install - exit 0" 0 "$RC"
 assert_has "terraform stale --no-install - SKIPPED with reason" "terraform TYPECHECK SKIPPED"
 assert_has "terraform stale --no-install - detail" "needs terraform init (stale .terraform)"
 assert_file_lacks "terraform stale --no-install - init never run" "$WORK/bin-tf_stale_ni/calls.log" "terraform init"
+
+# stale provider cache ("no package ... cached in .terraform/providers"): same re-init path
+d=$(newrepo tf_cached); write_tf_stub "$WORK/bin-tf_cached"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; mkdir -p "$d/.terraform"
+STUB_STALE_CACHED=1 run_gate tf_cached
+assert_eq "terraform cached-provider stale - exit 0 after re-init" 0 "$RC"
+assert_has "terraform cached-provider stale - TYPECHECK PASS" "terraform TYPECHECK PASS"
+assert_has "terraform cached-provider stale - detail notes re-initialised" "(re-initialised)"
+assert_file_has "terraform cached-provider stale - init -backend=false ran" "$WORK/bin-tf_cached/calls.log" "terraform init -backend=false -input=false"
+assert_eq "terraform cached-provider stale - validate ran exactly twice" 2 "$(grep -c '^terraform validate' "$WORK/bin-tf_cached/calls.log")"
+assert_eq "terraform cached-provider stale - init ran exactly once" 1 "$(grep -c '^terraform init' "$WORK/bin-tf_cached/calls.log")"
+
+d=$(newrepo tf_cached_ni); write_tf_stub "$WORK/bin-tf_cached_ni"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; mkdir -p "$d/.terraform"
+STUB_STALE_CACHED=1 run_gate tf_cached_ni --no-install
+assert_eq "terraform cached-provider stale --no-install - exit 0" 0 "$RC"
+assert_has "terraform cached-provider stale --no-install - SKIPPED" "terraform TYPECHECK SKIPPED"
+assert_has "terraform cached-provider stale --no-install - detail" "needs terraform init (stale .terraform)"
+assert_file_lacks "terraform cached-provider stale --no-install - init never run" "$WORK/bin-tf_cached_ni/calls.log" "terraform init"
 
 # genuine validate error in an initialised dir still FAILs and is not re-inited
 d=$(newrepo tf_real); write_tf_stub "$WORK/bin-tf_real"

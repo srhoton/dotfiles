@@ -644,7 +644,7 @@ run_python() {
 
 # ---- Terraform ---------------------------------------------------------------
 # validate output that means "run terraform init", not "your code is wrong"
-TF_INIT_HINT='Missing required provider|Module not installed|Inconsistent dependency lock file|terraform init|Required plugins are not installed|Module source has changed'
+TF_INIT_HINT='Missing required provider|Module not installed|Inconsistent dependency lock file|terraform init|Required plugins are not installed|Module source has changed|there is no package for .* cached in \.terraform/providers'
 run_terraform_dir() {
   local d=$1 label=""
   if [ "$d" = "." ]; then RUN_DIR="$ROOT"; LOGTAG="root"; else RUN_DIR="$ROOT/$d"; LOGTAG="$d"; label="$d/"; fi
