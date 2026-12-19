@@ -1,0 +1,3 @@
+Found by the p1 parity sweep: ath-rebac-svc FALLBACK baseline-drift on terraform/.terraform.lock.hcl.
+Verified in the sandbox image: -lockfile=readonly init exits 0 and leaves the lock byte-identical.
+Mutation probe VALID (repo-gate); I5 block fails 2 tests against HEAD stage A.
