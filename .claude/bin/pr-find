@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""pr-find: the pull requests that name each Jira key, with the rate-limit pacing built in.
+
+Usage: pr-find KEY... [--owner OWNER] [--state open|merged|closed|all] [--json]
+  KEY      a Jira key, [A-Z][A-Z0-9]+-[0-9]+ (anything else exits 2; case is ignored, rc-226 is RC-226)
+  --owner  GitHub user or org whose repositories are searched (default: fullbay)
+  --state  open, merged, closed (closed without merging) or all (default: all)
+  --json   print a JSON array instead of the table
+
+One GitHub search per key (`"KEY" is:pr user:OWNER in:title,body`, through `gh api graphql`, so
+the head branch, merged flag and body come back with each hit). The search is fuzzy, so every
+hit is checked: a PR is kept only when the key is a whole token (case-insensitive, so RC-226
+does not match RC-2261) in its title or head branch, or in its body. `match` says which, first
+of title, branch, body. GitHub search does not index branch names: a PR is found through its
+title or body, and the branch is only used to label the match.
+
+Table columns: KEY, PR (owner/repo#N, usable by pr-status), STATE (OPEN, MERGED, CLOSED),
+MATCH, BRANCH, TITLE. A key with no PR is `none`. JSON: one object per PR with key, repo
+(owner/repo), number, state, merged, headRefName, title, url, match; a key with no PR is
+{"key": K, "state": "none"}, an unreadable one {"key": K, "state": "UNREADABLE", "error": ...}.
+
+Pacing (the search API allows about 30 requests a minute): PR_FIND_SLEEP seconds (default 2)
+between keys, and between the pages of one key; a rate-limit answer (a 429, or text such as
+"rate limit", "secondary", "abuse", a Retry-After or x-ratelimit hint; a 403 without such text is
+a permission error and fails at once) or a 5xx is retried up to 3 times after PR_FIND_BACKOFF
+seconds (default 20, doubled each retry). A key still failing then is `UNREADABLE <reason>`, never
+an empty result; the other keys still print. So is a key whose answer carried GraphQL errors or a
+null hit (partial data), and one with more than 300 hits (narrow it with --state). The two
+variables must be finite numbers, 0 or more (else exit 2).
+
+Exit 0 every key read, 1 at least one unreadable, 2 bad usage. Read-only: only GraphQL queries
+are sent. Standard library only. Testing: GH=<command> replaces the gh binary, PR_FIND_SLEEP=0
+and PR_FIND_BACKOFF=0 skip the waits (bin/tests/pr-find.sh).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import re
+import sys
+import time
+from typing import Any
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
+from gh_prs import TRANSIENT_RE, Failure, first_line, gh_cmd, run, ticket_re  # noqa: E402
+
+DEFAULT_OWNER = "fullbay"
+KEY_RE = re.compile(r"[A-Z][A-Z0-9]+-[0-9]+")
+OWNER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*")
+STATES = ("open", "merged", "closed", "all")
+STATE_QUALIFIER = {"open": "is:open", "merged": "is:merged", "closed": "is:closed is:unmerged", "all": ""}
+RETRIES = 3
+PAGE = 100
+MAX_PAGES = 3
+# A rate limit is announced by its text (or a 429, or a Retry-After / x-ratelimit hint). A bare
+# 403 is a permission problem and fails fast.
+RATE_RE = re.compile(r"rate limit|secondary|abuse|HTTP 429|Too Many Requests|RATE_LIMITED|retry-after|x-ratelimit",
+                     re.IGNORECASE)
+SEARCH_QUERY = (
+    "query($q:String!,$after:String){search(query:$q,type:ISSUE,first:%d,after:$after){"
+    "pageInfo{hasNextPage endCursor} "
+    "nodes{... on PullRequest{number title state merged headRefName body url repository{nameWithOwner}}}}}" % PAGE
+)
+COLUMNS = ("KEY", "PR", "STATE", "MATCH", "BRANCH", "TITLE")
+
+
+class UsageError(Exception):
+    pass
+
+
+def seconds_from_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise UsageError(f"{name} must be a number of seconds, got {raw!r}") from None
+    if not math.isfinite(value) or value < 0:
+        raise UsageError(f"{name} must be a finite number of seconds, 0 or more, got {raw!r}")
+    return value
+
+
+def search_page(query: str, after: str, backoff: float) -> dict[str, Any]:
+    """One search call, with the retries. Returns the `search` object or raises Failure."""
+    cmd = [*gh_cmd(), "api", "graphql", "-f", f"query={SEARCH_QUERY}", "-f", f"q={query}"]
+    if after:
+        cmd += ["-f", f"after={after}"]
+    for attempt in range(RETRIES + 1):
+        proc = run(cmd)
+        try:
+            doc = json.loads(proc.stdout)
+        except ValueError:
+            doc = None
+        search = ((doc or {}).get("data") or {}).get("search") if isinstance(doc, dict) else None
+        errors = doc.get("errors") if isinstance(doc, dict) else None
+        if isinstance(search, dict) and not errors:
+            return search
+        # Anything else is a failure, including data that came with errors (GraphQL partial data:
+        # some hits may be missing), which is never read as a complete answer.
+        message = (errors[0].get("message", "?") if errors and isinstance(errors[0], dict) else "") \
+            or first_line(proc.stderr or proc.stdout) or f"exit {proc.returncode}"
+        # classify on gh's stderr and the error parts of a JSON answer (its `errors`, or the
+        # `message` of a REST-style error body), never on the hits themselves, which hold PR text
+        text = f"{proc.stderr}\n{json.dumps(errors) if errors else ''}\n{doc.get('message') or ''}" \
+            if isinstance(doc, dict) else f"{proc.stderr}\n{proc.stdout}"
+        limited = bool(RATE_RE.search(text))
+        if not (limited or TRANSIENT_RE.search(text)):
+            raise Failure(f"search failed: {message}")
+        if attempt == RETRIES:
+            raise Failure(f"search {'rate limited' if limited else 'failed'} after {RETRIES} retries: {message}")
+        time.sleep(backoff * 2 ** attempt)
+    raise AssertionError("unreachable")
+
+
+def hits_for(key: str, owner: str, state: str, pace: float, backoff: float) -> list[dict[str, Any]]:
+    """The PRs that name `key`, as rows. Raises Failure when the search could not be read. Each
+    page after the first waits `pace` seconds, like each key does."""
+    query = " ".join(x for x in (f'"{key}"', "is:pr", f"user:{owner}", "in:title,body", STATE_QUALIFIER[state]) if x)
+    pattern = ticket_re(key)
+    rows: list[dict[str, Any]] = []
+    after = ""
+    for page in range(MAX_PAGES):
+        if page and pace:
+            time.sleep(pace)
+        search = search_page(query, after, backoff)
+        nodes = search.get("nodes")
+        if not isinstance(nodes, list):
+            raise Failure("search failed: unexpected response")
+        for n in nodes:
+            if n is None:  # GraphQL could not resolve this hit; an issue is {} and is skipped below
+                raise Failure("search failed: a hit could not be read (null node)")
+            if not isinstance(n, dict) or not isinstance(n.get("number"), int):
+                continue  # not a pull request
+            repo = (n.get("repository") or {}).get("nameWithOwner")
+            if not isinstance(repo, str) or n.get("state") not in ("OPEN", "MERGED", "CLOSED"):
+                raise Failure(f"search failed: unexpected hit {repo}#{n.get('number')}")
+            title, branch, body = (n.get(k) or "" for k in ("title", "headRefName", "body"))
+            match = next((m for m, text in (("title", title), ("branch", branch), ("body", body))
+                          if pattern.search(text)), None)
+            if match is None:
+                continue
+            rows.append({"key": key, "repo": repo, "number": n["number"], "state": n["state"],
+                         "merged": n["state"] == "MERGED", "headRefName": branch, "title": title,
+                         "url": n.get("url") or "", "match": match})
+        info = search.get("pageInfo") or {}
+        if not info.get("hasNextPage"):
+            break
+        after = str(info.get("endCursor") or "")
+        if not after or page == MAX_PAGES - 1:
+            raise Failure(f"search failed: more than {PAGE * MAX_PAGES} hits (narrow it with --state)")
+    rows.sort(key=lambda r: (r["repo"].lower(), r["number"]))
+    return rows
+
+
+def collect(keys: list[str], owner: str, state: str, pace: float, backoff: float) -> list[dict[str, Any]]:
+    """One group of rows per key, flattened in key order: its PRs, or one `none` or UNREADABLE row."""
+    out: list[dict[str, Any]] = []
+    for i, key in enumerate(keys):
+        if i and pace:
+            time.sleep(pace)
+        try:
+            found = hits_for(key, owner, state, pace, backoff)
+        except Failure as e:
+            out.append({"key": key, "state": "UNREADABLE", "error": str(e)})
+            continue
+        out.extend(found or [{"key": key, "state": "none"}])
+    return out
+
+
+def table(rows: list[dict[str, Any]]) -> list[str]:
+    """Header plus one line per row. `none` and UNREADABLE rows are [key, PR-column text, message]:
+    their text runs on without widening the columns after the PR column."""
+    grid: list[list[str]] = []
+    for r in rows:
+        if r["state"] == "UNREADABLE":
+            grid.append([r["key"], "UNREADABLE", r["error"]])
+        elif r["state"] == "none":
+            grid.append([r["key"], "none"])
+        else:
+            grid.append([r["key"], f"{r['repo']}#{r['number']}", r["state"], r["match"],
+                         r["headRefName"] or "-", r["title"]])
+    widths = [len(h) for h in COLUMNS]
+    for cells in grid:
+        # a PR row widens every column; a none or UNREADABLE row widens KEY and PR (its text
+        # starts in the PR column), and its message runs on past STATE
+        for i, c in enumerate(cells if len(cells) == 6 else cells[:2]):
+            widths[i] = max(widths[i], len(c))
+    lines = []
+    for cells in [list(COLUMNS), *grid]:
+        padded = [f"{c:<{widths[i]}}" for i, c in enumerate(cells[:-1])] + [cells[-1]]
+        lines.append("  ".join(padded).rstrip())
+    return lines
+
+
+def main(argv: list[str]) -> int:
+    p = argparse.ArgumentParser(
+        prog="pr-find", description="The pull requests that name each Jira key (rate-limit pacing built in).",
+        epilog="Exit 0 every key read, 1 some unreadable, 2 usage.")
+    p.add_argument("keys", nargs="+", metavar="KEY", help="Jira key such as RC-226")
+    p.add_argument("--owner", default=DEFAULT_OWNER, help=f"user or org to search (default {DEFAULT_OWNER})")
+    p.add_argument("--state", default="all", choices=STATES, help="open, merged, closed (unmerged) or all (default)")
+    p.add_argument("--json", action="store_true", help="print a JSON array instead of the table")
+    args = p.parse_args(argv)  # exits 2 on bad usage, 0 on -h
+    try:
+        keys = [k.upper() for k in args.keys]  # rc-226 is RC-226
+        bad = [k for k, up in zip(args.keys, keys) if not KEY_RE.fullmatch(up)]
+        if bad:
+            raise UsageError(f"not a Jira key (want e.g. RC-226): {', '.join(bad)}")
+        if not OWNER_RE.fullmatch(args.owner):
+            raise UsageError(f"not a GitHub owner: {args.owner}")
+        pace = seconds_from_env("PR_FIND_SLEEP", 2.0)
+        backoff = seconds_from_env("PR_FIND_BACKOFF", 20.0)
+    except UsageError as e:
+        p.error(str(e))
+    rows = collect(list(dict.fromkeys(keys)), args.owner, args.state, pace, backoff)
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        print("\n".join(table(rows)))
+    return 1 if any(r["state"] == "UNREADABLE" for r in rows) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -21,7 +21,7 @@
 # swallow it); every argument is printf %q-quoted into one bash -c string. Under
 # dontAsk a tool that is not on the allow list is refused: THE ALLOW LIST IS THE
 # BOUNDARY (subagents inherit it). It holds the impl-plan-status/-render/-sync, pr-status,
-# pr-context, repo-peek and plan-schedule helpers (not all of ~/.claude/bin), gh read
+# pr-find, pr-context, repo-peek and plan-schedule helpers (not all of ~/.claude/bin), gh read
 # verbs, jq, mkdir -p under scratch, Read/Glob/Grep of scratch, skills, commands and
 # knowledge, Write/Edit of scratch, Skill, Agent, CronCreate/CronList/CronDelete, the
 # artifact tools and three read-only Jira tools. No git, no aws. The deny list is a
@@ -353,7 +353,7 @@ build_tool_lists() {
   # the helpers the commands use (not all of ~/.claude/bin), in both path forms.
   # impl-plan-show and impl-plan-set are deliberately NOT here: an unattended run reads and
   # refreshes a plan (status, render, sync), it never edits the fields the model owns.
-  for h in impl-plan-status impl-plan-render impl-plan-sync pr-status pr-context repo-peek plan-schedule; do
+  for h in impl-plan-status impl-plan-render impl-plan-sync pr-status pr-find pr-context repo-peek plan-schedule; do
     ALLOW+=("Bash(~/.claude/bin/$h:*)" "Bash($HOME/.claude/bin/$h:*)")
   done
   ALLOW+=("Bash(command -v ~/.claude/bin/repo-peek)" "Bash(command -v $HOME/.claude/bin/repo-peek)")

@@ -1,10 +1,22 @@
 #!/usr/bin/env python3
 """pr-status: one aligned status row per pull request, from one GraphQL call per repository.
 
-Usage: pr-status [--org ORG] [--json] REF...
+Usage: pr-status [--org ORG] [--json] [--fields LIST] REF...
   REF      repo:N, repo#N, owner/repo:N or owner/repo#N (the owner defaults to --org)
   --org    owner for refs without one (default: fullbay)
   --json   print a JSON array (one object per REF, in input order) instead of the table
+  --fields comma list of extra fields, fetched in the same per-repo GraphQL call and only when
+           asked for (without it the query and the output are exactly the default ones):
+             files      table: number of changed files; json: files (paths, at most 100),
+                        filesCount, filesTruncated
+             reviews    table: counts by state (APPROVED:2,COMMENTED:1); json: reviews
+                        ({state: count} over the first 100 reviews), reviewsTruncated
+             approvers  table and json: logins whose latest opinionated review is APPROVED
+                        (a reviewer who approved and later requested changes is not listed)
+             mergeState mergeStateStatus (CLEAN, BLOCKED, BEHIND, DIRTY, UNSTABLE, ...)
+             labels     label names (first 50)
+             author     login of the PR author
+           The table gets one column per field after UPDATED, in the order above.
 
 Columns: ref, state (OPEN, DRAFT, MERGED, CLOSED), reviewDecision (APPROVED, CHANGES_REQUESTED,
 REVIEW_REQUIRED or -), checks rollup of the head commit (SUCCESS, FAILURE, PENDING or -),
@@ -42,6 +54,19 @@ FIELDS = ("state isDraft reviewDecision mergeable headRefOid baseRefName updated
 CHECKS = {"SUCCESS": "SUCCESS", "FAILURE": "FAILURE", "ERROR": "FAILURE",
           "PENDING": "PENDING", "EXPECTED": "PENDING"}
 COLUMNS = ("REF", "STATE", "REVIEW", "CHECKS", "MERGEABLE", "HEAD", "BASE", "UPDATED")
+# --fields name -> (GraphQL selection added to the per-PR query, table column header). Order is
+# the order of the extra columns. `reviews` is every review (first 100); `approvers` comes from
+# latestOpinionatedReviews, which holds one review per reviewer and skips plain comments, so an
+# approval later followed by changes-requested (or by a comment) is judged by its latest verdict.
+EXTRA = {
+    "files": ("files(first:100){totalCount nodes{path}}", "FILES"),
+    "reviews": ("reviews(first:100){totalCount nodes{state}}", "REVIEWS"),
+    "approvers": ("latestOpinionatedReviews(first:100){nodes{state author{login}}}", "APPROVERS"),
+    "mergeState": ("mergeStateStatus", "MERGESTATE"),
+    "labels": ("labels(first:50){nodes{name}}", "LABELS"),
+    "author": ("author{login}", "AUTHOR"),
+}
+REVIEW_ORDER = ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "DISMISSED", "PENDING")
 
 
 class UsageError(Exception):
@@ -55,6 +80,17 @@ def parse_ref(text: str, org: str) -> tuple[str, str, int]:
     return m.group(1) or org, m.group(2), int(m.group(3))
 
 
+def parse_fields(text: str | None) -> tuple[str, ...]:
+    """The --fields names in EXTRA order, without repeats; None (option absent) means none."""
+    if text is None:
+        return ()
+    asked = [x.strip() for x in text.split(",")]
+    unknown = [x for x in asked if x not in EXTRA]
+    if unknown:
+        raise UsageError(f"unknown --fields {', '.join(repr(x) for x in unknown)} (known: {', '.join(EXTRA)})")
+    return tuple(f for f in EXTRA if f in asked)
+
+
 def checks_of(node: dict[str, Any]) -> str | None:
     commits = (node.get("commits") or {}).get("nodes") or []
     if not commits or not isinstance(commits[0], dict):
@@ -63,13 +99,64 @@ def checks_of(node: dict[str, Any]) -> str | None:
     return CHECKS.get(rollup.get("state") or "")
 
 
-def describe(owner: str, name: str, number: int, node: dict[str, Any]) -> dict[str, Any]:
+def nodes_of(node: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    conn = node.get(key) or {}
+    items = conn.get("nodes") if isinstance(conn, dict) else None
+    return [x for x in items or [] if isinstance(x, dict)]
+
+
+def extras_of(node: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
+    """The JSON values of the requested --fields, read from one PR node."""
+    out: dict[str, Any] = {}
+    for f in fields:
+        if f == "files":
+            paths = [x["path"] for x in nodes_of(node, "files") if isinstance(x.get("path"), str)]
+            total = (node.get("files") or {}).get("totalCount")
+            out["files"] = paths
+            out["filesCount"] = total if isinstance(total, int) else len(paths)
+            out["filesTruncated"] = out["filesCount"] > len(paths)
+        elif f == "reviews":
+            counts: dict[str, int] = {}
+            for x in nodes_of(node, "reviews"):
+                if isinstance(x.get("state"), str):
+                    counts[x["state"]] = counts.get(x["state"], 0) + 1
+            total = (node.get("reviews") or {}).get("totalCount")
+            out["reviews"] = counts
+            out["reviewsTruncated"] = isinstance(total, int) and total > sum(counts.values())
+        elif f == "approvers":
+            logins = {(x.get("author") or {}).get("login") for x in nodes_of(node, "latestOpinionatedReviews")
+                      if x.get("state") == "APPROVED"}
+            out["approvers"] = sorted(x for x in logins if x)
+        elif f == "mergeState":
+            out["mergeState"] = node.get("mergeStateStatus") or "UNKNOWN"
+        elif f == "labels":
+            out["labels"] = [x["name"] for x in nodes_of(node, "labels") if isinstance(x.get("name"), str)]
+        elif f == "author":
+            out["author"] = (node.get("author") or {}).get("login") or None
+    return out
+
+
+def extra_cell(r: dict[str, Any], field: str) -> str:
+    """One table cell for a --fields column."""
+    if field == "files":
+        return str(r["filesCount"])
+    if field == "reviews":
+        counts = r["reviews"]
+        order = [s for s in REVIEW_ORDER if s in counts] + sorted(s for s in counts if s not in REVIEW_ORDER)
+        return ",".join(f"{s}:{counts[s]}" for s in order) or "-"
+    if field in ("approvers", "labels"):
+        return ",".join(r[field]) or "-"
+    return r[field] or "-"
+
+
+def describe(owner: str, name: str, number: int, node: dict[str, Any],
+             fields: tuple[str, ...] = ()) -> dict[str, Any]:
     state = node.get("state")
     if state not in ("OPEN", "MERGED", "CLOSED"):
         raise Failure(f"unexpected state {state!r}")
     if state == "OPEN" and node.get("isDraft"):
         state = "DRAFT"
-    return {
+    row = {
         "ref": f"{owner}/{name}#{number}", "owner": owner, "repo": name, "number": number,
         "state": state,
         "reviewDecision": node.get("reviewDecision") or None,
@@ -79,6 +166,8 @@ def describe(owner: str, name: str, number: int, node: dict[str, Any]) -> dict[s
         "baseRef": node.get("baseRefName") or "",
         "updatedAt": node.get("updatedAt") or "",
     }
+    row.update(extras_of(node, fields))
+    return row
 
 
 def unreadable(owner: str, name: str, number: int, why: str) -> dict[str, Any]:
@@ -86,8 +175,10 @@ def unreadable(owner: str, name: str, number: int, why: str) -> dict[str, Any]:
             "state": "UNREADABLE", "error": why}
 
 
-def collect(refs: list[tuple[str, str, int]]) -> list[dict[str, Any]]:
-    """One result per ref, in input order. One gh call per repo (GitHub names are case-insensitive)."""
+def collect(refs: list[tuple[str, str, int]], fields: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+    """One result per ref, in input order. One gh call per repo (GitHub names are case-insensitive).
+    `fields` (names from EXTRA) add their selections to that same call; none adds nothing."""
+    selection = " ".join([FIELDS, *(EXTRA[f][0] for f in fields)])
     by_repo: dict[tuple[str, str], list[int]] = {}
     spelling: dict[tuple[str, str], tuple[str, str]] = {}
     for o, n, num in refs:
@@ -99,7 +190,7 @@ def collect(refs: list[tuple[str, str, int]]) -> list[dict[str, Any]]:
     for key, nums in by_repo.items():
         o, n = spelling[key]
         try:
-            nodes, missing = fetch_prs(o, n, nums, FIELDS, retries=RETRIES)
+            nodes, missing = fetch_prs(o, n, nums, selection, retries=RETRIES)
         except Failure as e:
             for num in nums:
                 found[(*key, num)] = {"error": str(e)}
@@ -119,7 +210,7 @@ def collect(refs: list[tuple[str, str, int]]) -> list[dict[str, Any]]:
             out.append(unreadable(o, n, num, hit["error"]))
             continue
         try:
-            out.append(describe(o, n, num, hit["node"]))
+            out.append(describe(o, n, num, hit["node"], fields))
         except Failure as e:
             out.append(unreadable(o, n, num, f"gh api graphql for {o}/{n}#{num}: {e}"))
     return out
@@ -135,22 +226,25 @@ def counts_line(rows: list[dict[str, Any]]) -> str:
             f"{n('UNREADABLE')} unreadable")
 
 
-def table(rows: list[dict[str, Any]]) -> list[str]:
-    """Header plus one row per result. An unreadable row is [ref, UNREADABLE, message]: the message
-    runs on past the state column and does not widen any column."""
+def table(rows: list[dict[str, Any]], fields: tuple[str, ...] = ()) -> list[str]:
+    """Header plus one row per result, with one extra column per --fields name. An unreadable row
+    is [ref, UNREADABLE, message]: the message runs on past the state column and does not widen
+    any column."""
+    header = [*COLUMNS, *(EXTRA[f][1] for f in fields)]
     grid: list[list[str]] = []
     for r in rows:
         if r["state"] == "UNREADABLE":
             grid.append([r["ref"], r["state"], r["error"]])
         else:
             grid.append([r["ref"], r["state"], r["reviewDecision"] or "-", r["checks"] or "-", r["mergeable"],
-                         r["headSha"][:7] or "-", r["baseRef"] or "-", r["updatedAt"][:10] or "-"])
-    widths = [len(h) for h in COLUMNS]
+                         r["headSha"][:7] or "-", r["baseRef"] or "-", r["updatedAt"][:10] or "-",
+                         *(extra_cell(r, f) for f in fields)])
+    widths = [len(h) for h in header]
     for cells in grid:
         for i, c in enumerate(cells[: 2 if len(cells) == 3 else len(cells)]):
             widths[i] = max(widths[i], len(c))
     lines = []
-    for cells in [list(COLUMNS), *grid]:
+    for cells in [header, *grid]:
         padded = [f"{c:<{widths[i]}}" for i, c in enumerate(cells[:-1])] + [cells[-1]]
         lines.append("  ".join(padded).rstrip())
     return lines
@@ -163,16 +257,19 @@ def main(argv: list[str]) -> int:
     p.add_argument("refs", nargs="+", metavar="REF")
     p.add_argument("--org", default=DEFAULT_ORG, help=f"owner for refs without one (default {DEFAULT_ORG})")
     p.add_argument("--json", action="store_true", help="print a JSON array instead of the table")
+    p.add_argument("--fields", default=None, metavar="LIST",
+                   help="comma list of extra fields: " + ", ".join(EXTRA))
     args = p.parse_args(argv)  # exits 2 on bad usage, 0 on -h
     try:
         refs = [parse_ref(r, args.org) for r in args.refs]
+        fields = parse_fields(args.fields)
     except UsageError as e:
         p.error(str(e))
-    rows = collect(refs)
+    rows = collect(refs, fields)
     if args.json:
         print(json.dumps(rows, indent=2))
     else:
-        print("\n".join(table(rows)))
+        print("\n".join(table(rows, fields)))
         print(counts_line(rows))
     return 1 if any(r["state"] == "UNREADABLE" for r in rows) else 0
 
