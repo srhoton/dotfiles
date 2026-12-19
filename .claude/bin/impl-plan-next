@@ -42,6 +42,9 @@
 # Environment (also the test hook):
 #   IMPL_PLAN_NEXT_GIT_ROOT  directory holding the clones (default $HOME/git)
 #
+# The shape check behind exit 2 is lib/impl_plan_shape.jq, shared with impl-plan-show and
+# impl-plan-set.
+#
 # Tests: bin/tests/impl-plan-next.sh
 #
 set -uo pipefail
@@ -56,6 +59,8 @@ die_usage() {
 die() { echo "impl-plan-next: $1" >&2; exit 2; }
 
 GIT_ROOT="${IMPL_PLAN_NEXT_GIT_ROOT:-$HOME/git}"
+# realpath-style lookup so a symlinked or PATH-invoked script still finds lib/.
+SHAPE_JQ="$(cd "$(dirname "$(readlink -f "$SELF" 2>/dev/null || printf '%s' "$SELF")")" && pwd)/lib/impl_plan_shape.jq"
 
 PLAN=""; AS_JSON=0; ONLY_POS=0
 while [ $# -gt 0 ]; do
@@ -86,41 +91,8 @@ jq -e . "$PLAN" >/dev/null 2>&1 || die "$PLAN is not valid JSON"
 
 # ---- validation -------------------------------------------------------------------------
 # One message per line; any output means exit 2.
-PROBLEMS=$(jq -r '
-  if type != "object" then "top level must be an object"
-  elif (.steps | type) != "array" then "steps must be an array"
-  elif (.phases | type) != "array" then "phases must be an array"
-  elif any(.phases[]; type != "object") then "every phases[] entry must be an object"
-  else
-    ( [.steps | to_entries[] | select((.value | type) != "object" or (.value.id | type) != "string")
-       | "steps[\(.key)] must be an object with a string id"][]?),
-    ( if all(.steps[]; type == "object" and (.id | type) == "string") then
-        ( ([.steps[].id] | group_by(.) | map(select(length > 1) | .[0])[] | "duplicate step id \(.)"),
-          ( (.steps | map({key: .id, value: true}) | from_entries) as $known
-            | .steps[] | .id as $sid
-            | (.dependsOn // []) as $deps
-            | if ($deps | type) != "array" then "step \($sid): dependsOn must be an array"
-              else ($deps[] | select(type != "string" or ($known[.] | not))
-                    | "step \($sid): unknown dependsOn id \(tojson)") end ),
-          # field shapes the selection and the table rely on
-          ( .steps[] | .id as $sid
-            | ( if ((.tickets // []) | (type == "array" and all(.[]; type == "string"))) then empty
-                else "step \($sid): tickets must be an array of strings" end ),
-              ( if ((.phase // "") | type) == "string" then empty
-                else "step \($sid): phase must be a string" end ),
-              ( if ((.title // "") | type) == "string" then empty
-                else "step \($sid): title must be a string" end ),
-              ( (.repos // []) as $r
-                | if ($r | type) != "array" then "step \($sid): repos must be an array of objects"
-                  else ( $r | to_entries[]
-                         | if (.value | type) != "object" or (.value.name | type) != "string"
-                           then "step \($sid): repos[\(.key)] must be an object with a string name"
-                           elif ((.value.exists // false) | type) != "boolean"
-                           then "step \($sid): repos[\(.key)].exists must be a boolean"
-                           else empty end ) end ) )
-        )
-      else empty end )
-  end' "$PLAN" 2>&1) || die "cannot evaluate $PLAN: $PROBLEMS"
+# The check itself is lib/impl_plan_shape.jq, shared with impl-plan-show and impl-plan-set.
+PROBLEMS=$(jq -r -f "$SHAPE_JQ" "$PLAN" 2>&1) || die "cannot evaluate $PLAN: $PROBLEMS"
 if [ -n "$PROBLEMS" ]; then
   printf '%s\n' "$PROBLEMS" | while IFS= read -r line; do echo "impl-plan-next: $line" >&2; done
   exit 2

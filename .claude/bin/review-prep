@@ -1,0 +1,324 @@
+#!/bin/bash
+#
+# review-prep - the Step 1 preamble of /reviewit and /fixit, in one call.
+#
+# Replaces the hand-typed `pr-context N --json [--body --diff] > file`, the python
+# json.load digest, `git fetch origin <base>`, `risk-score --base origin/<base> --md`
+# and `review-context`. It runs those helpers (pr-context, risk-score, review-context)
+# and reimplements none of them.
+#
+# Usage: review-prep <PR#|URL> [-R owner/repo] [--out DIR] [--no-diff] [--no-risk]
+#                    [--live] [--risk-only] [--json]
+#   -R owner/repo   repository, passed to pr-context (default: the URL's, else the clone's)
+#   --out DIR       where the files go (default ~/.claude/scratch/<repo-name>/review-<PR#>/,
+#                   or fixit-<PR#>/ with --no-diff, so a /fixit run cannot overwrite the files
+#                   of a /reviewit run; created; <repo-name> is the name part of
+#                   pr-context's `repo`)
+#   --no-diff       do not fetch the numbered diff (/fixit does not need it)
+#   --no-risk       skip the risk score and review-context (no `git fetch` either)
+#   --live          pass --live to risk-score (a read-only CloudWatch query)
+#   --risk-only     run only the fetch + risk-score + review-context step against the
+#                   pr-context.json already in --out (which is then required), without
+#                   calling pr-context again. For after the PR checkout: the first call
+#                   cannot score a PR head that is not checked out yet. Whether the current
+#                   directory is a checkout of the repo (origin's URL against the saved
+#                   `repo`) and whether HEAD is the saved pr.headRefOid are both re-derived;
+#                   the saved uncommitted/unpushed counts are the first call's and are
+#                   labelled so. If HEAD differs from the saved head but is the upstream's
+#                   tip (git rev-parse @{u}, no network), the PR head moved since the saved
+#                   context: skipped, and the context must be re-fetched by re-running
+#                   WITHOUT --risk-only. The PR argument must carry a PR number (a number or
+#                   a PR URL) that matches the saved PR, else exit 2.
+#   --json          print the digest as one JSON object instead of text
+#   -h, --help      this text
+#
+# Steps:
+#   1. `pr-context <PR> [-R repo] --json --body [--diff]` once, saved to <out>/pr-context.json.
+#      A pr-context failure ends review-prep with its exit code, its stderr passed through.
+#      A null diff is not a failure: the digest records `diff_error`.
+#   2. When the current directory is a checkout of the repo (pr-context's local.inRepo) AND
+#      its HEAD is the PR head (local.headMatchesPr; risk-score and review-context score
+#      the CURRENT checkout, so any other HEAD would score the wrong code):
+#        git fetch origin <baseRefName>
+#        risk-score --base origin/<baseRefName> --md [--live]       -> <out>/risk-pre.md
+#        review-context --base origin/<baseRefName> --no-defects    -> <out>/review-context.txt
+#      Otherwise both are skipped and the digest says why, e.g.
+#      `risk: skipped (HEAD is not the PR head; check out the PR first)`.
+#      A failed fetch skips both (a score against a stale base would mislead); a failure of
+#      risk-score or review-context does not stop the other. Each failure is in the digest.
+#      An earlier risk-pre.md / review-context.txt is removed only when this run is about
+#      to rewrite them; a run that skips the step leaves them alone (and does not list them).
+#
+# Digest (stdout; --json gives the same as one object): repo, PR, title, state, base,
+# head sha, mergeable, local.inRepo/headMatchesPr/uncommittedCount/unpushedCount, the
+# changed-file count and first 30 paths, checks by conclusion, actionable thread and
+# comment counts, pr-context's truncation counts (`truncated`: threads, comments, files not
+# checked; shown as `(N not checked)` when non-zero; files.truncated / files.warning),
+# diff present/error, the risk score line (first line of risk-pre.md), review-context
+# status, errors, and the absolute path of every file written.
+#
+# Exit 0 all good, 1 partial (a risk/fetch/review-context sub-step failed; the files that
+# could be written are), 2 usage error, missing jq, or a pr-context answer that is not JSON
+# for a PR. A pr-context failure exits with pr-context's own code (1 PR not found, 2 other).
+#
+# Environment (test hooks): PR_CONTEXT_BIN, RISK_SCORE_BIN, REVIEW_CONTEXT_BIN, GIT_BIN
+# replace the sibling scripts and `git`.
+
+set -uo pipefail
+
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+PR_CONTEXT="${PR_CONTEXT_BIN:-$HERE/pr-context}"
+RISK_SCORE="${RISK_SCORE_BIN:-$HERE/risk-score}"
+REVIEW_CONTEXT="${REVIEW_CONTEXT_BIN:-$HERE/review-context}"
+GIT="${GIT_BIN:-git}"
+
+usage() { awk 'NR >= 2 { if ($0 !~ /^#/) exit; sub(/^# ?/, ""); print }' "${BASH_SOURCE[0]}"; }
+die() { echo "review-prep: $*" >&2; exit 2; }
+
+PR=""; REPO_OPT=""; OUT=""; NO_DIFF=0; NO_RISK=0; LIVE=0; RISK_ONLY=0; JSON=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help)  usage; exit 0 ;;
+    -R)         [ $# -ge 2 ] || die "-R needs OWNER/REPO"
+                REPO_OPT="$2"; shift 2 ;;
+    --out)      [ $# -ge 2 ] || die "--out needs a directory"
+                OUT="$2"; shift 2 ;;
+    --no-diff)  NO_DIFF=1; shift ;;
+    --no-risk)  NO_RISK=1; shift ;;
+    --live)     LIVE=1; shift ;;
+    --risk-only) RISK_ONLY=1; shift ;;
+    --json)     JSON=1; shift ;;
+    -*)         die "unknown option '$1' (see --help)" ;;
+    *)          [ -z "$PR" ] || die "only one PR argument is allowed (got '$PR' and '$1')"
+                PR="$1"; shift ;;
+  esac
+done
+[ -n "$PR" ] || die "a PR number or URL is required (see --help)"
+if [ "$RISK_ONLY" -eq 1 ]; then
+  [ "$NO_RISK" -eq 0 ] || die "--risk-only and --no-risk contradict each other"
+  [ -n "$OUT" ] || die "--risk-only needs --out DIR (the directory of the earlier review-prep run)"
+fi
+command -v jq >/dev/null 2>&1 || die "jq is required"
+
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/review-prep.XXXXXX") || die "cannot create a temp dir"
+trap 'rm -rf "$TMP"' EXIT
+
+first_line() { sed -n '1p' "$1" 2>/dev/null; }
+abs_dir() { (cd "$1" 2>/dev/null && pwd); }
+
+# ---- step 1: pr-context ---------------------------------------------------------------
+if [ "$RISK_ONLY" -eq 1 ]; then
+  OUT=$(abs_dir "$OUT") || die "--out directory '$OUT' does not exist; run review-prep without --risk-only first"
+  CTX="$OUT/pr-context.json"
+  [ -s "$CTX" ] || die "no pr-context.json in $OUT; run review-prep without --risk-only first"
+  jq -e '.repo and .pr.number and .pr.baseRefName and .pr.headRefOid' "$CTX" >/dev/null 2>&1 \
+    || die "$CTX is not a pr-context --json file"
+  saved_num=$(jq -r '.pr.number' "$CTX")
+  want_num=$(printf '%s' "$PR" | sed -nE 's@^(https?://[^/]+/[^/]+/[^/]+/pull/|#)?([0-9]+)([/?#].*)?$@\2@p')
+  [ -n "$want_num" ] || die "cannot read a PR number from '$PR'"
+  [ "$want_num" = "$saved_num" ] \
+    || die "$CTX holds PR #$saved_num, not #$want_num; pass the --out of that PR's run"
+else
+  PRC_ARGS=("$PR")
+  [ -z "$REPO_OPT" ] || PRC_ARGS+=(-R "$REPO_OPT")
+  PRC_ARGS+=(--json --body)
+  [ "$NO_DIFF" -eq 1 ] || PRC_ARGS+=(--diff)
+  "$PR_CONTEXT" "${PRC_ARGS[@]}" > "$TMP/pr-context.json"   # stderr passes through
+  prc_rc=$?
+  [ "$prc_rc" -eq 0 ] || exit "$prc_rc"
+  jq -e '(.repo | type == "string" and contains("/")) and .pr.number and .pr.baseRefName and .pr.headRefOid' \
+    "$TMP/pr-context.json" >/dev/null 2>&1 \
+    || die "pr-context did not return the JSON of a PR (repo / pr.number / pr.baseRefName / pr.headRefOid missing)"
+  REPO=$(jq -r '.repo' "$TMP/pr-context.json")
+  NUM=$(jq -r '.pr.number' "$TMP/pr-context.json")
+  # /fixit runs with --no-diff: its own directory name keeps it from overwriting a /reviewit run's files.
+  DIR_PREFIX=review
+  [ "$NO_DIFF" -eq 0 ] || DIR_PREFIX=fixit
+  [ -n "$OUT" ] || OUT="$HOME/.claude/scratch/${REPO#*/}/$DIR_PREFIX-$NUM"
+  mkdir -p "$OUT" || die "cannot create $OUT"
+  OUT=$(abs_dir "$OUT") || die "cannot enter $OUT"
+  CTX="$OUT/pr-context.json"
+  cp "$TMP/pr-context.json" "$CTX" || die "cannot write $CTX"
+fi
+
+REPO=$(jq -r '.repo' "$CTX")
+BASE=$(jq -r '.pr.baseRefName' "$CTX")
+PR_HEAD=$(jq -r '.pr.headRefOid' "$CTX")
+IN_REPO=$(jq -r '.local.inRepo == true' "$CTX")
+MATCH=$(jq -c '.local.headMatchesPr' "$CTX")     # true | false | null
+
+# ---- step 2: fetch, risk-score, review-context ------------------------------------------
+ERRORS=()
+RC=0
+RISK_FILE="$OUT/risk-pre.md"
+CONTEXT_FILE="$OUT/review-context.txt"
+RISK_STATUS=skipped; RISK_DETAIL=""; RISK_LINE=""
+RCTX_STATUS=skipped; RCTX_DETAIL=""
+COUNTS_FROM="this call"
+cur_head=""
+SKIP=""
+
+# owner/repo of a remote URL (https, scp-style git@host:owner/repo.git, ssh://host:443/owner/repo)
+repo_slug() {
+  local u="${1%/}"
+  u="${u%.git}"
+  printf '%s' "$u" | sed -nE 's@.*[:/]([^/:]+)/([^/]+)$@\1/\2@p'
+}
+lower() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
+if [ "$RISK_ONLY" -eq 1 ]; then
+  # The first call ran before the checkout, maybe from another directory: its local.* is stale,
+  # so re-derive inRepo (origin's URL against the saved repo) here; HEAD is re-read below.
+  # uncommittedCount / unpushedCount stay the first call's and are labelled so in the digest.
+  COUNTS_FROM="first call"
+  origin_slug=$(repo_slug "$("$GIT" remote get-url origin 2>/dev/null)")
+  if [ -n "$origin_slug" ] && [ "$(lower "$origin_slug")" = "$(lower "$REPO")" ]; then
+    IN_REPO=true
+  else
+    IN_REPO=false
+    MATCH=null
+  fi
+fi
+
+if [ "$NO_RISK" -eq 1 ]; then
+  SKIP="--no-risk"
+elif [ "$IN_REPO" != true ]; then
+  SKIP="not in a checkout of $REPO"
+else
+  if [ "$RISK_ONLY" -eq 1 ]; then
+    cur_head=$("$GIT" rev-parse HEAD 2>/dev/null) || cur_head=""
+    if [ -n "$cur_head" ] && [ "$cur_head" = "$PR_HEAD" ]; then MATCH=true; else MATCH=false; fi
+  fi
+  if [ "$MATCH" != true ]; then
+    SKIP="HEAD is not the PR head; check out the PR first"
+    if [ "$RISK_ONLY" -eq 1 ] && [ -n "$cur_head" ]; then
+      # HEAD is the upstream's tip (no network call) but not the saved head: the PR moved
+      # since the context was saved, and that context (files, diff, threads) is stale too.
+      upstream_tip=$("$GIT" rev-parse '@{u}' 2>/dev/null) || upstream_tip=""
+      if [ "$upstream_tip" = "$cur_head" ]; then
+        SKIP="PR head moved since the saved context; re-run without --risk-only"
+      fi
+    fi
+  fi
+fi
+
+if [ -n "$SKIP" ]; then
+  RISK_DETAIL="$SKIP"
+  RCTX_DETAIL="$SKIP"
+else
+  rm -f "$RISK_FILE" "$CONTEXT_FILE"   # this run rewrites them
+  if ! "$GIT" fetch origin "$BASE" >"$TMP/fetch.out" 2>"$TMP/fetch.err"; then
+    msg="git fetch origin $BASE failed: $(first_line "$TMP/fetch.err")"
+    RISK_STATUS=failed; RISK_DETAIL="$msg"
+    RCTX_STATUS=failed; RCTX_DETAIL="$msg"
+    ERRORS+=("$msg (risk and review-context skipped: a stale base would mislead)")
+    RC=1
+  else
+    RISK_ARGS=(--base "origin/$BASE" --md)
+    [ "$LIVE" -eq 0 ] || RISK_ARGS+=(--live)
+    if "$RISK_SCORE" "${RISK_ARGS[@]}" >"$RISK_FILE" 2>"$TMP/risk.err" && [ -s "$RISK_FILE" ]; then
+      RISK_STATUS=ok
+      RISK_LINE=$(first_line "$RISK_FILE")
+    else
+      RISK_STATUS=failed
+      RISK_DETAIL="risk-score failed: $(first_line "$TMP/risk.err")"
+      rm -f "$RISK_FILE"
+      ERRORS+=("$RISK_DETAIL")
+      RC=1
+    fi
+    if "$REVIEW_CONTEXT" --base "origin/$BASE" --no-defects >"$CONTEXT_FILE" 2>"$TMP/rctx.err"; then
+      RCTX_STATUS=ok
+    else
+      RCTX_STATUS=failed
+      RCTX_DETAIL="review-context failed: $(first_line "$TMP/rctx.err")"
+      rm -f "$CONTEXT_FILE"
+      ERRORS+=("$RCTX_DETAIL")
+      RC=1
+    fi
+  fi
+fi
+
+# ---- digest -------------------------------------------------------------------------
+ERRORS_JSON=$(if [ "${#ERRORS[@]}" -eq 0 ]; then echo '[]'; else printf '%s\n' "${ERRORS[@]}" | jq -R . | jq -s .; fi)
+
+DIGEST=$(jq \
+  --arg out "$OUT" --arg ctx "$CTX" --arg risk_file "$RISK_FILE" --arg rctx_file "$CONTEXT_FILE" \
+  --argjson match "$MATCH" --argjson in_repo "$IN_REPO" --arg counts_from "$COUNTS_FROM" \
+  --argjson errors "$ERRORS_JSON" \
+  --arg rs "$RISK_STATUS" --arg rd "$RISK_DETAIL" --arg rl "$RISK_LINE" \
+  --arg cs "$RCTX_STATUS" --arg cd "$RCTX_DETAIL" \
+  '{
+    repo: .repo,
+    pr: .pr.number,
+    title: .pr.title,
+    state: .pr.state,
+    url: .pr.url,
+    base: .pr.baseRefName,
+    headRef: .pr.headRefName,
+    head: .pr.headRefOid,
+    mergeable: .pr.mergeable,
+    local: {
+      inRepo: $in_repo,
+      headMatchesPr: $match,
+      uncommittedCount: (.local.uncommittedCount // null),
+      unpushedCount: (.local.unpushedCount // null),
+      countsFrom: $counts_from
+    },
+    files: {count: (.files.totalCount // 0), paths: [(.files.nodes // [])[:30][] | .path],
+            truncated: (.files.files_truncated // false), warning: (.files.files_warning // null)},
+    truncated: {
+      threads: (.truncated.threads // 0),
+      comments: (.truncated.comments // 0),
+      files: (.truncated.files // 0)
+    },
+    checks: {
+      state: (.checks.state // null),
+      total: (.checks.total // 0),
+      pass: (.checks.pass // 0), fail: (.checks.fail // 0), pending: (.checks.pending // 0),
+      byConclusion: ((.checks.contexts // []) | group_by(.result)
+                     | map({key: (.[0].result // "UNKNOWN"), value: length}) | from_entries)
+    },
+    actionable: {
+      threads: ((.actionable.threads // []) | length),
+      comments: ((.actionable.comments // []) | length)
+    },
+    diff_fetched: has("diff"),
+    diff_present: ((.diff // null) != null),
+    diff_error: (.diff_error // null),
+    risk: {status: $rs, detail: (if $rd == "" then null else $rd end),
+           score_line: (if $rl == "" then null else $rl end)},
+    review_context: {status: $cs, detail: (if $cd == "" then null else $cd end)},
+    errors: $errors,
+    out: $out,
+    written: ({context: $ctx}
+              + (if $rs == "ok" then {risk: $risk_file} else {} end)
+              + (if $cs == "ok" then {review_context: $rctx_file} else {} end))
+  }' "$CTX") || die "cannot build the digest from $CTX"
+
+TEXT_FILTER='
+  def or_none: if . == null then "none" else tostring end;
+  def not_checked: if . > 0 then " (\(.) not checked)" else "" end;
+  "review-prep: \(.repo)#\(.pr)  \(.state)  \(.title)",
+  "base: \(.base)  head: \(.head[:12]) (\(.headRef))  mergeable: \(.mergeable)",
+  "local: inRepo=\(.local.inRepo) headMatchesPr=\(.local.headMatchesPr | or_none) uncommitted=\(.local.uncommittedCount | or_none) unpushed=\(.local.unpushedCount | or_none)\(if .local.countsFrom == "first call" then " (counts from the first call)" else "" end)",
+  "files: \(.files.count) changed\(.truncated.files | not_checked)",
+  (.files.paths[] | "  \(.)"),
+  (if .files.count > (.files.paths | length) then "  ... \(.files.count - (.files.paths | length)) more in pr-context.json" else empty end),
+  (if .files.truncated then "  WARNING: file list truncated: \(.files.warning | or_none)" else empty end),
+  "checks: \(if .checks.total == 0 then "none" else ((.checks.byConclusion | to_entries | map("\(.key) \(.value)") | join(", ")) + " (state \(.checks.state | or_none))") end)",
+  "actionable: \(.actionable.threads) threads\(.truncated.threads | not_checked), \(.actionable.comments) conversation comments\(.truncated.comments | not_checked)",
+  "out: \(.out)",
+  "diff: \(if .diff_present then "present" elif .diff_fetched then "unavailable (\(.diff_error | or_none))" else "not fetched" end)",
+  "risk: \(if .risk.status == "ok" then .risk.score_line elif .risk.status == "skipped" then "skipped (\(.risk.detail))" else "FAILED (\(.risk.detail))" end)",
+  "review-context: \(if .review_context.status == "ok" then "written" elif .review_context.status == "skipped" then "skipped (\(.review_context.detail))" else "FAILED (\(.review_context.detail))" end)",
+  (if (.errors | length) > 0 then "errors:", (.errors[] | "  - \(.)") else empty end),
+  "written:",
+  (.written | to_entries[] | "  \(.value)")
+'
+
+if [ "$JSON" -eq 1 ]; then
+  printf '%s\n' "$DIGEST" | jq .
+else
+  printf '%s\n' "$DIGEST" | jq -r "$TEXT_FILTER"
+fi
+exit "$RC"

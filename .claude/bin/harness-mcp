@@ -1,0 +1,156 @@
+#!/bin/bash
+#
+# harness-mcp - start the Harness MCP server (npm package harness-mcp-v2, TypeScript v3,
+# github.com/harness/mcp-server) over stdio, with the Harness personal access token read
+# from the macOS keychain, so no secret is in ~/.claude.json or any other config file.
+#
+# This script IS the MCP server's command: `harness-mcp-install --register` runs
+#   claude mcp add harness-mcp-server -s user -- ~/.claude/bin/harness-mcp
+# with no -e flags. The server only learns the token through its environment.
+#
+# One-time setup (it prompts for the value, which never lands on a command line):
+#   security add-generic-password -s harness-mcp-pat -a "$USER" -w
+#
+# Usage: harness-mcp [SERVER ARGS...]    exec the server (stdio unless args are given)
+#        harness-mcp --check             report the setup, start nothing
+#        harness-mcp -h | --help         show this help
+#
+# Start-up:
+#   1. node: $NODE_BIN, else `command -v node`, else /opt/homebrew/bin/node, else
+#      /usr/local/bin/node. Claude may spawn this with a thin PATH, so node's directory is
+#      put at the front of PATH.
+#   2. the server must be installed under the prefix at exactly the pinned version
+#      (<prefix>/node_modules/harness-mcp-v2/package.json). It never installs anything
+#      itself, because a launch is no place for a network install: run harness-mcp-install.
+#   3. the token is read with `security find-generic-password -s harness-mcp-pat -a "$USER" -w`.
+#      Missing or empty: one line on stderr, exit 1. It is never printed or logged and never
+#      on any argv: it is exported only as HARNESS_API_KEY into the server's environment.
+#   4. `exec node <prefix>/node_modules/harness-mcp-v2/build/index.js "$@"`. The server's
+#      transport defaults to stdio (`harness-mcp-v2 [stdio|http] [--port N]`), so no
+#      subcommand is added.
+#
+# Defaults, each applied when the variable is unset or empty in the environment:
+#   HARNESS_BASE_URL      https://app.harness.io
+#   HARNESS_TOOLSETS      pipelines,logs
+#   HARNESS_MCP_LOG_FILE  $HOME/.claude/scratch/harness-mcp.log (its directory is created)
+# HARNESS_AUTO_APPROVE_RISK and HARNESS_READ_ONLY are deliberately not set: the server's
+# own defaults apply, so a write operation asks before it runs.
+#
+# --check prints one line each for PAT (present/missing, never the value), node, installed
+# version, pin, base URL, toolsets and log file, and exits 0 if the PAT is present, node is
+# found and the install is whole (package.json at the pin and build/index.js present), else
+# 1. It creates nothing.
+#
+# Environment:
+#   HARNESS_MCP_VERSION  the pinned version (default 3.2.46)
+#   HARNESS_MCP_PREFIX   the install root (default $HOME/.local/share/harness-mcp)
+#   NODE_BIN             node to run (default: found as above)
+#   SECURITY_BIN         command to run instead of `security` (tests)
+#
+# Exit codes: 0 --check passed (the server's own exit code once it is exec'd), 1 a missing
+# node, install, version match or token (or a failed --check), 3 usage error.
+#
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
+
+PIN="${HARNESS_MCP_VERSION:-3.2.46}"
+PREFIX="${HARNESS_MCP_PREFIX:-$HOME/.local/share/harness-mcp}"
+SECURITY="${SECURITY_BIN:-security}"
+ACCOUNT="${USER:-$(id -un)}"
+PKG_DIR="$PREFIX/node_modules/harness-mcp-v2"
+ENTRY="$PKG_DIR/build/index.js"
+BASE_URL_DEFAULT="https://app.harness.io"
+TOOLSETS_DEFAULT="pipelines,logs"
+LOG_FILE_DEFAULT="$HOME/.claude/scratch/harness-mcp.log"
+
+CHECK=0
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  --check) CHECK=1; shift ;;
+esac
+
+if [ "$CHECK" -eq 1 ] && [ $# -gt 0 ]; then
+  echo "harness-mcp: --check takes no other arguments" >&2
+  exit 3
+fi
+
+# Resolve the node binary; prints its path or nothing.
+find_node() {
+  local c
+  if [ -n "${NODE_BIN:-}" ]; then
+    [ -x "$NODE_BIN" ] && printf '%s\n' "$NODE_BIN"
+    return 0
+  fi
+  c=$(command -v node 2>/dev/null || true)
+  if [ -n "$c" ] && [ -x "$c" ]; then printf '%s\n' "$c"; return 0; fi
+  for c in /opt/homebrew/bin/node /usr/local/bin/node; do
+    if [ -x "$c" ]; then printf '%s\n' "$c"; return 0; fi
+  done
+  return 0
+}
+
+# The installed server's version, or nothing when it is not installed.
+installed_version() {
+  [ -f "$PKG_DIR/package.json" ] || return 0
+  awk -F'"' '/^[[:space:]]*"version"[[:space:]]*:/ { print $4; exit }' "$PKG_DIR/package.json"
+}
+
+# The token from the keychain, or nothing. The command's own stderr is dropped.
+read_pat() { "$SECURITY" find-generic-password -s harness-mcp-pat -a "$ACCOUNT" -w 2>/dev/null || true; }
+has_text() { [ -n "${1//[[:space:]]/}" ]; }
+
+NODE=$(find_node)
+INSTALLED=$(installed_version)
+BASE_URL="${HARNESS_BASE_URL:-$BASE_URL_DEFAULT}"
+TOOLSETS="${HARNESS_TOOLSETS:-$TOOLSETS_DEFAULT}"
+LOG_FILE="${HARNESS_MCP_LOG_FILE:-$LOG_FILE_DEFAULT}"
+
+if [ "$CHECK" -eq 1 ]; then
+  bad=0
+  pat=$(read_pat)
+  if has_text "$pat"; then echo "PAT: present (keychain item harness-mcp-pat)"
+  else echo "PAT: missing (run: security add-generic-password -s harness-mcp-pat -a \"\$USER\" -w)"; bad=1; fi
+  pat=""
+  if [ -n "$NODE" ]; then echo "node: $NODE $("$NODE" --version 2>/dev/null || echo '(version unknown)')"
+  else echo "node: missing (set NODE_BIN or install node)"; bad=1; fi
+  if [ -z "$INSTALLED" ]; then echo "installed: none (run: harness-mcp-install)"; bad=1
+  elif [ "$INSTALLED" != "$PIN" ]; then echo "installed: $INSTALLED (does not match the pin; run: harness-mcp-install)"; bad=1
+  elif [ ! -f "$ENTRY" ]; then echo "installed: $INSTALLED (partial: $ENTRY is missing; run: harness-mcp-install)"; bad=1
+  else echo "installed: $INSTALLED"; fi
+  echo "pin: $PIN"
+  echo "base url: $BASE_URL"
+  echo "toolsets: $TOOLSETS"
+  echo "log file: $LOG_FILE"
+  exit "$bad"
+fi
+
+if [ -z "$NODE" ]; then
+  echo "harness-mcp: node not found (looked at PATH, /opt/homebrew/bin, /usr/local/bin; set NODE_BIN)" >&2
+  exit 1
+fi
+if [ -z "$INSTALLED" ] || [ "$INSTALLED" != "$PIN" ] || [ ! -f "$ENTRY" ]; then
+  echo "harness-mcp: harness-mcp-v2 $PIN is not installed under $PREFIX (found: ${INSTALLED:-none}); run harness-mcp-install" >&2
+  exit 1
+fi
+
+PAT=$(read_pat)
+if ! has_text "$PAT"; then
+  echo "harness-mcp: no Harness token in the keychain; run: security add-generic-password -s harness-mcp-pat -a \"\$USER\" -w   (it prompts for the value)" >&2
+  exit 1
+fi
+
+export HARNESS_BASE_URL="$BASE_URL"
+export HARNESS_TOOLSETS="$TOOLSETS"
+export HARNESS_MCP_LOG_FILE="$LOG_FILE"
+if ! mkdir -p "$(dirname "$LOG_FILE")"; then
+  echo "harness-mcp: cannot create the log directory for $LOG_FILE" >&2
+  exit 1
+fi
+
+PATH="$(dirname "$NODE"):$PATH"
+export PATH
+export HARNESS_API_KEY="$PAT"
+unset PAT
+exec "$NODE" "$ENTRY" "$@"
