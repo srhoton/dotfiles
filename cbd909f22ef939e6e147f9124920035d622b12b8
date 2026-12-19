@@ -1,0 +1,2 @@
+Found by the p1 parity sweep: mig-status-tf-fun host re-init FAIL on a gitignored lock (aws 6.31.0 vs ~> 5.81).
+Mutation probe VALID; hand mutants (drop tracked check, drop REINIT -upgrade) fail 8 and 3 tests.
