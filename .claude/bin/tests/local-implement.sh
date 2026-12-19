@@ -3660,6 +3660,33 @@ has "F4: ...and repo-gate's own exit status (3) still comes through the pipe" "$
 # shellcheck disable=SC2016  # grep's pattern is the script's own text
 eq "I4: no gradlew call in the install script lacks \$G (the flags variable)" 0 "$(grep -E '\./gradlew' "$PROG/SH_INSTALL.sh" | grep -vc '\$G' || true)"
 
+echo "-- I5: stage A's terraform init never rewrites a tracked .terraform.lock.hcl (the install script, run on the host with a fake terraform)"
+I5="$WORK/i5"
+i5_run() { # <lock state in terraform/: tracked|untracked|none> [fake terraform exit status] : runs SH_INSTALL on a root + terraform/ fixture; $I5/tf.log has one "cwd-basename argv" line per init
+  rm -rf "$I5"; mkdir -p "$I5/work/terraform" "$I5/cache" "$I5/bin"
+  echo 'resource "null_resource" "x" {}' > "$I5/work/main.tf"; echo 'resource "null_resource" "y" {}' > "$I5/work/terraform/main.tf"
+  [ "$1" = none ] || echo '# lock' > "$I5/work/terraform/.terraform.lock.hcl"
+  ( cd "$I5/work" && env "${GITENV[@]}" git init -q . && env "${GITENV[@]}" git add main.tf terraform/main.tf \
+    && { [ "$1" != tracked ] || env "${GITENV[@]}" git add terraform/.terraform.lock.hcl; } )
+  # shellcheck disable=SC2016  # the fake's own text, expanded when it runs
+  printf '#!/bin/bash\necho "$(basename "$PWD") $*" >> "$I5_LOG"\nexit "${I5_RC:-0}"\n' > "$I5/bin/terraform"; chmod +x "$I5/bin/terraform"
+  sed -E "s#/work#$I5/work#g; s#/cache([ /]|\$)#$I5/cache\\1#g; s#/tmp/a.log#$I5/a.log#g" "$PROG/SH_INSTALL.sh" > "$I5/install.sh"
+  ( cd "$I5/work" && PATH="$I5/bin:$PATH" I5_LOG="$I5/tf.log" I5_RC="${2:-0}" env "${GITENV[@]}" bash "$I5/install.sh" ) > "$I5/out" 2>&1
+  I5RC=$?
+}
+i5_run tracked
+eq "I5: the install script finishes (exit 0) with a tracked lock" 0 "$I5RC"
+eq "I5: a tracked lock in terraform/ gets -lockfile=readonly" "terraform init -backend=false -input=false -lockfile=readonly" "$(grep '^terraform ' "$I5/tf.log")"
+eq "I5: ...while the root (no lock) is init'ed without it" "work init -backend=false -input=false" "$(grep '^work ' "$I5/tf.log")"
+i5_run untracked
+eq "I5: an untracked lock gets no -lockfile flag" "terraform init -backend=false -input=false" "$(grep '^terraform ' "$I5/tf.log")"
+i5_run none
+eq "I5: no lock gets no -lockfile flag" 0 "$(grep -c -- '-lockfile' "$I5/tf.log")"
+i5_run tracked 1
+eq "I5: a failing read-only init is still a warning, not a failed install (exit 0)" 0 "$I5RC"
+has "I5: ...the warning names the directory" "$(cat "$I5/out")" "LI-WARN terraform init failed in terraform"
+eq "I5: ...and the init was not retried without -lockfile=readonly" 0 "$(grep '^terraform ' "$I5/tf.log" | grep -vc -- '-lockfile=readonly')"
+
 echo "-- tokens beyond npm: Gradle, Terraform, Font Awesome; the Gradle wrapper distribution"
 # gradle_world <name> <build.gradle text>: the node fixture plus a Gradle wrapper and a build file, committed.
 gradle_world() {

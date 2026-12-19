@@ -3273,7 +3273,12 @@ fi
 for d in . terraform; do
   if compgen -G "$d/*.tf" >/dev/null 2>&1; then
     step "terraform-init:$d"
-    (cd "$d" && CHECKPOINT_DISABLE=1 terraform init -backend=false -input=false) >>"$LOG" 2>&1 \
+    # A tracked .terraform.lock.hcl is code under review: a plain init adds this platform's hash and rewrites its
+    # constraints, which the baseline drift check then reports. Init it read-only (a provider missing from the lock fails).
+    LOCKRO=""
+    if git -C "$d" ls-files --error-unmatch -- .terraform.lock.hcl >/dev/null 2>&1; then LOCKRO="-lockfile=readonly"; fi
+    # shellcheck disable=SC2086
+    (cd "$d" && CHECKPOINT_DISABLE=1 terraform init -backend=false -input=false $LOCKRO) >>"$LOG" 2>&1 \
       || echo "LI-WARN terraform init failed in $d (recorded; the Terraform gate is baseline-red, R6-5)" >&2
   fi
 done
