@@ -54,9 +54,9 @@ import tempfile
 from typing import Any
 
 # The gh/GraphQL pieces (gh_cmd, run, graphql, fetch_pr_states, split_ref, PR_RE, Failure) live in
-# lib/gh_prs.py, shared with pr-status.
+# lib/gh_prs.py, shared with pr-status and pr-find (as is ticket_re, the Jira-key matcher).
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
-from gh_prs import PR_RE, PR_STATES, Failure, fetch_pr_states, graphql, split_ref  # noqa: E402
+from gh_prs import PR_RE, PR_STATES, Failure, fetch_pr_states, graphql, split_ref, ticket_re  # noqa: E402
 
 DEFAULT_ORG = "fullbay"
 STATUSES = ("green", "yellow", "orange", "red")
@@ -403,7 +403,7 @@ def discover(steps: list[dict[str, Any]], org: str, warnings: list[str]) -> tupl
         keys = s.get("tickets", [])
         if not keys:
             continue
-        patterns = [(k, re.compile(rf"(?<![A-Za-z0-9]){re.escape(k)}(?![0-9])", re.IGNORECASE)) for k in keys]
+        patterns = [(k, ticket_re(k)) for k in keys]
         for repo in s["repos"]:
             if not repo["exists"]:
                 continue

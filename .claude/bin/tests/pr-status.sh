@@ -20,7 +20,10 @@ export GH_PRS_RETRY_DELAY=0
 # mergeable, headRefOid, baseRefName, updatedAt, rollup}}, "fail": true (always HTTP 500-style
 # failure), "flaky": K (the first K calls answer HTTP 502, then it works)}}. A repo that is absent
 # answers "Could not resolve to a Repository" with gh's non-zero exit; a PR number that is absent
-# answers null plus an error. Calls go to $STUB_DIR/calls.log as "owner/repo N N...". Any call
+# answers null plus an error. For --fields a PR may also carry files (paths), filesTotal, reviews
+# (STATE or STATE:login), reviewsTotal, latest ([[state, login]...], the latest opinionated reviews), mergeStateStatus,
+# labels and author; each is served only when the query selects it. Every query is also written to
+# $STUB_DIR/queries.log. Calls go to $STUB_DIR/calls.log as "owner/repo N N...". Any call
 # that is not `api graphql`, or whose query mentions "mutation", exits 99 (read-only check).
 STUB="$WORK/gh"
 cat > "$STUB" <<'EOS'
@@ -41,6 +44,7 @@ repo = f["owner"] + "/" + f["name"]
 world = json.load(open(d + "/world.json"))
 nums = [int(n) for n in re.findall(r"p(\d+):pullRequest", q)]
 open(d + "/calls.log", "a").write(repo + " " + " ".join(str(n) for n in nums) + "\n")
+open(d + "/queries.log", "a").write(q.replace("\n", " ") + "\n")
 w = world.get(repo)
 if w is not None and w.get("fail"):
     print("gh: Server Error (HTTP 500)", file=sys.stderr); sys.exit(1)
@@ -61,6 +65,25 @@ for n in nums:
     node = {k: p.get(k) for k in ("state", "isDraft", "reviewDecision", "mergeable", "headRefOid", "baseRefName", "updatedAt")}
     r = p.get("rollup")
     node["commits"] = {"nodes": [{"commit": {"statusCheckRollup": {"state": r} if r else None}}]}
+    # --fields: an extra field is served only when the query selects it (so a field fetched
+    # without being asked for shows up in queries.log, which holds every query as one line).
+    if re.search(r"(?<![A-Za-z])files\(", q):
+        files = p.get("files", [])
+        node["files"] = {"totalCount": p.get("filesTotal", len(files)), "nodes": [{"path": x} for x in files]}
+    if re.search(r"(?<![A-Za-z])reviews\(", q):
+        revs = p.get("reviews", [])
+        node["reviews"] = {"totalCount": p.get("reviewsTotal", len(revs)),
+                           "nodes": [{"state": x.split(":")[0], "author": {"login": x.split(":")[1]} if ":" in x else None}
+                                     for x in revs]}
+    if "latestOpinionatedReviews(" in q:
+        node["latestOpinionatedReviews"] = {"nodes": [{"state": s, "author": {"login": l} if l else None}
+                                                      for s, l in p.get("latest", [])]}
+    if "mergeStateStatus" in q:
+        node["mergeStateStatus"] = p.get("mergeStateStatus")
+    if re.search(r"(?<![A-Za-z])labels\(", q):
+        node["labels"] = {"nodes": [{"name": x} for x in p.get("labels", [])]}
+    if re.search(r"(?<!state )author\{login\}", q):
+        node["author"] = {"login": p["author"]} if p.get("author") else None
     out["p%d" % n] = node
 res = {"data": {"repository": out}}
 if missing:
@@ -101,7 +124,7 @@ d = {"state": state, "isDraft": False, "reviewDecision": "APPROVED", "mergeable"
      "updatedAt": "2026-03-04T05:06:07Z", "rollup": "SUCCESS"}
 for x in kv:
     k, v = x.split("=", 1)
-    d[k] = {"true": True, "false": False, "null": None}.get(v, v)
+    d[k] = json.loads(v) if v.startswith("[") or k.endswith("Total") else {"true": True, "false": False, "null": None}.get(v, v)
 print(json.dumps(d))
 EOS
 }
@@ -221,6 +244,105 @@ eq "  unreadable object" "$(jq_ "(d[2]['state'], d[2]['error'])")" "('UNREADABLE
 reject "  no counts line in JSON mode" "$OUT" 'unreadable$'
 run --json acme/widgets:2
 rc_is "--json all readable: exit 0" "$RC" 0
+
+# ---- without --fields nothing changes ------------------------------------------------------------
+# The PRs carry extra data (files, author, ...) that the default query must not ask for or print.
+new_world plain "{\"acme/widgets\":{\"prs\":{
+  \"1\":$(pr OPEN 'files=["a","b"]' author=zed mergeStateStatus=CLEAN 'labels=["bug"]' 'latest=[["APPROVED","alice"]]'),
+  \"2\":$(pr MERGED reviewDecision=null rollup=null baseRefName=release headRefOid=1111111222222233333334444444555555566666)}}}"
+run acme/widgets:1 acme/widgets:2
+rc_is "default run: exit 0" "$RC" 0
+eq "default table is byte-for-byte the pre---fields output" "$OUT" "REF             STATE   REVIEW    CHECKS   MERGEABLE  HEAD     BASE     UPDATED
+acme/widgets#1  OPEN    APPROVED  SUCCESS  MERGEABLE  abcdef0  main     2026-03-04
+acme/widgets#2  MERGED  -         -        MERGEABLE  1111111  release  2026-03-04
+1 open (1 approved), 1 merged, 0 closed, 0 unreadable"
+eq "default query selects exactly the pre---fields fields" "$(tail -1 "$STUB_DIR/queries.log")" 'query($owner:String!,$name:String!){repository(owner:$owner,name:$name){p1:pullRequest(number:1){state isDraft reviewDecision mergeable headRefOid baseRefName updatedAt commits(last:1){nodes{commit{statusCheckRollup{state}}}}} p2:pullRequest(number:2){state isDraft reviewDecision mergeable headRefOid baseRefName updatedAt commits(last:1){nodes{commit{statusCheckRollup{state}}}}}}}'
+run --json acme/widgets:1
+eq "default --json keeps its keys" "$(jq_ "list(d[0])")" "['ref', 'owner', 'repo', 'number', 'state', 'reviewDecision', 'checks', 'mergeable', 'headSha', 'baseRef', 'updatedAt']"
+eq "default --json bytes" "$(printf '%s' "$OUT" | shasum | cut -d' ' -f1)" "$(printf '%s' '[
+  {
+    "ref": "acme/widgets#1",
+    "owner": "acme",
+    "repo": "widgets",
+    "number": 1,
+    "state": "OPEN",
+    "reviewDecision": "APPROVED",
+    "checks": "SUCCESS",
+    "mergeable": "MERGEABLE",
+    "headSha": "abcdef0123456789abcdef0123456789abcdef01",
+    "baseRef": "main",
+    "updatedAt": "2026-03-04T05:06:07Z"
+  }
+]' | shasum | cut -d' ' -f1)"
+
+# ---- --fields ------------------------------------------------------------------------------------
+LONG=$(python3 -c 'import json; print(json.dumps(["src/f%03d.py" % i for i in range(100)]))')
+new_world fields "{\"acme/widgets\":{\"prs\":{
+  \"1\":$(pr OPEN 'files=["a.py","b.py","c.md"]' 'reviews=["APPROVED:bob","APPROVED:alice","CHANGES_REQUESTED:bob","COMMENTED:cy"]' \
+        'latest=[["APPROVED","alice"],["CHANGES_REQUESTED","bob"]]' mergeStateStatus=CLEAN 'labels=["bug","good first issue"]' author=zed),
+  \"2\":$(pr MERGED reviewDecision=null),
+  \"3\":$(pr OPEN "files=$LONG" filesTotal=250 'reviews=["APPROVED:dee","APPROVED:eve"]' reviewsTotal=130 \
+        'latest=[["APPROVED","eve"],["APPROVED","dee"],["APPROVED","eve"],["CHANGES_REQUESTED","fay"],["APPROVED",null]]' mergeStateStatus=BEHIND author=amy)}}}"
+run --fields files,reviews,approvers,mergeState,labels,author acme/widgets:1 acme/widgets:2 acme/widgets:3
+rc_is "all fields: exit 0" "$RC" 0
+eq "  one gh call for the three PRs" "$(ncalls)" 1
+expect "  header has the six extra columns after UPDATED" "$(printf '%s\n' "$OUT" | head -1)" '^REF +STATE +REVIEW +CHECKS +MERGEABLE +HEAD +BASE +UPDATED +FILES +REVIEWS +APPROVERS +MERGESTATE +LABELS +AUTHOR$'
+expect "  row 1: files count, review counts, approvers, merge state, labels, author" "$(row 'acme/widgets#1 ')" \
+  ' 2026-03-04 +3 +APPROVED:2,CHANGES_REQUESTED:1,COMMENTED:1 +alice +CLEAN +bug,good first issue +zed$'
+expect "  row 2: nothing to show is - (and a missing merge state is UNKNOWN)" "$(row 'acme/widgets#2 ')" \
+  ' 2026-03-04 +0 +- +- +UNKNOWN +- +-$'
+expect "  row 3: the files count is the real total, not the 100 fetched" "$(row 'acme/widgets#3 ')" ' 2026-03-04 +250 +APPROVED:2 +dee,eve +BEHIND +- +amy$'
+eq "  counts line unchanged" "$(printf '%s\n' "$OUT" | tail -1)" "2 open (2 approved), 1 merged, 0 closed, 0 unreadable"
+Q=$(tail -1 "$STUB_DIR/queries.log")
+expect "  the query selects the extras next to the defaults" "$Q" 'updatedAt commits\(last:1\)\{nodes\{commit\{statusCheckRollup\{state\}\}\}\} files\(first:100\)\{totalCount nodes\{path\}\} reviews\(first:100\)'
+
+run --json --fields files,reviews,approvers,mergeState,labels,author acme/widgets:1 acme/widgets:2 acme/widgets:3
+rc_is "all fields --json: exit 0" "$RC" 0
+eq "  default keys first, then the extras" "$(jq_ "list(d[0])[11:]")" "['files', 'filesCount', 'filesTruncated', 'reviews', 'reviewsTruncated', 'approvers', 'mergeState', 'labels', 'author']"
+eq "  files: the paths, count, not truncated" "$(jq_ "(d[0]['files'], d[0]['filesCount'], d[0]['filesTruncated'])")" "(['a.py', 'b.py', 'c.md'], 3, False)"
+eq "  files: 100 paths of 250 is flagged truncated" "$(jq_ "(len(d[2]['files']), d[2]['filesCount'], d[2]['filesTruncated'])")" "(100, 250, True)"
+eq "  reviews: counts by state" "$(jq_ "d[0]['reviews']")" "{'APPROVED': 2, 'CHANGES_REQUESTED': 1, 'COMMENTED': 1}"
+eq "  reviews: 130 reviews, 2 fetched is flagged truncated" "$(jq_ "(d[2]['reviewsTruncated'], d[0]['reviewsTruncated'])")" "(True, False)"
+eq "  approvers: from the latest review per reviewer only (bob's approval was superseded)" "$(jq_ "d[0]['approvers']")" "['alice']"
+eq "  approvers: sorted, no repeats, no changes-requested, no anonymous author" "$(jq_ "d[2]['approvers']")" "['dee', 'eve']"
+eq "  mergeState, labels, author" "$(jq_ "(d[0]['mergeState'], d[0]['labels'], d[0]['author'])")" "('CLEAN', ['bug', 'good first issue'], 'zed')"
+eq "  empty values: [] [] None UNKNOWN" "$(jq_ "(d[1]['files'], d[1]['approvers'], d[1]['author'], d[1]['mergeState'])")" "([], [], None, 'UNKNOWN')"
+
+run --fields author,files acme/widgets:1
+expect "a subset: columns come in the fixed order, not the asked one" "$(printf '%s\n' "$OUT" | head -1)" ' UPDATED +FILES +AUTHOR$'
+Q=$(tail -1 "$STUB_DIR/queries.log")
+reject "  only the asked fields are queried (no reviews)" "$Q" 'reviews\(|Reviews\(|labels\(|mergeStateStatus'
+expect "  files and author are" "$Q" 'files\(first:100\).*author\{login\}'
+run --fields mergeState acme/widgets:1
+expect "mergeState alone" "$(row 'acme/widgets#1 ')" ' 2026-03-04 +CLEAN$'
+reject "  asks for nothing else" "$(tail -1 "$STUB_DIR/queries.log")" 'files\(|reviews\(|author\{'
+run --fields 'files, author,files' acme/widgets:1
+rc_is "spaces and a repeated name are tolerated: exit 0" "$RC" 0
+expect "  one FILES column" "$(printf '%s\n' "$OUT" | head -1)" 'UPDATED +FILES +AUTHOR$'
+run --json --fields files acme/widgets:1
+eq "--json with one field adds only that field's keys" "$(jq_ "list(d[0])[11:]")" "['files', 'filesCount', 'filesTruncated']"
+
+new_world fieldsmiss "{\"acme/widgets\":{\"prs\":{\"1\":$(pr OPEN 'files=["a"]')}}}"
+run --fields files acme/widgets:1 acme/widgets:9
+rc_is "--fields with a missing PR: exit 1" "$RC" 1
+expect "  the missing PR is still UNREADABLE with its reason" "$(row 'acme/widgets#9 ')" '^acme/widgets#9 +UNREADABLE +PR acme/widgets#9 not found$'
+expect "  the good PR has its column" "$(row 'acme/widgets#1 ')" ' 2026-03-04 +1$'
+
+new_world fieldsbad '{}'
+run --fields files,bogus acme/widgets:1
+rc_is "an unknown field: exit 2" "$RC" 2
+expect "  names it and lists the known ones" "$ERR" "unknown --fields 'bogus'.*known: files, reviews, approvers, mergeState, labels, author"
+eq "  and makes no gh call" "$(ncalls)" 0
+run --fields '' acme/widgets:1
+rc_is "an empty --fields: exit 2" "$RC" 2
+run --fields files,,author acme/widgets:1
+rc_is "an empty name in the list: exit 2" "$RC" 2
+run acme/widgets:1 --fields
+rc_is "--fields without a value: exit 2" "$RC" 2
+run --fields Files acme/widgets:1
+rc_is "field names are case-sensitive (Files): exit 2" "$RC" 2
+run -h
+expect "-h lists the fields" "$(printf '%s' "$OUT" | tr -s ' \n' '  ')" 'comma list of extra fields: files, reviews, approvers, mergeState, labels, author'
 
 # ---- usage --------------------------------------------------------------------------------------
 new_world usage '{}'

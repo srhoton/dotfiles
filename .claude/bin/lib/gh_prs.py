@@ -1,4 +1,4 @@
-"""gh_prs: the read-only `gh api graphql` pieces shared by impl-plan-status and pr-status.
+"""gh_prs: the read-only `gh api graphql` pieces shared by impl-plan-status, pr-status and pr-find.
 
 - gh_cmd() / run() / first_line()
                      the gh command (GH env var replaces it, for tests), a subprocess wrapper
@@ -10,6 +10,8 @@
                      plus the numbers GitHub does not know. Any selection set can be asked for.
 - fetch_pr_states()  the same for just {number: OPEN|MERGED|CLOSED}.
 - PR_RE / split_ref  owner/repo#N references.
+- ticket_re()        the whole-token, case-insensitive pattern for a Jira key (impl-plan-status
+                     --discover and pr-find both match titles and branches with it).
 
 Only queries are ever sent; nothing here can mutate. Standard library only. Import with
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "lib"))
@@ -40,6 +42,12 @@ RETRY_DELAY = float(os.environ.get("GH_PRS_RETRY_DELAY", "1.0"))
 
 class Failure(Exception):
     """gh failed or answered with something unexpected."""
+
+
+def ticket_re(key: str) -> re.Pattern[str]:
+    """A pattern for a Jira key as a whole token, any case: RC-226 matches "RC-226: fix",
+    "feature/rc-226-x" and "(RC-226)" but not "RC-2261" or "ARC-226"."""
+    return re.compile(rf"(?<![A-Za-z0-9]){re.escape(key)}(?![0-9])", re.IGNORECASE)
 
 
 def gh_cmd() -> list[str]:
