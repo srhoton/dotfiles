@@ -12,15 +12,30 @@ Follow these steps exactly:
 
 ## Step 1: Fetch PR Context
 
-Gather everything in ONE call (pr-context fetches the diff right after the GraphQL context, so everything describes the same head unless someone pushes in between; it re-reads the head after the diff and withholds the diff if it moved):
+`~/.claude/bin/review-prep` does the fetching: one call before the checkout for the PR's context, one after it for the risk score (the score covers the CURRENT checkout, so it can only be computed once HEAD is the PR head). It wraps `pr-context`, `risk-score` and `review-context`, so none of them is typed by hand.
+
+Gather the PR context in ONE call (pr-context fetches the diff right after the GraphQL context, so everything describes the same head unless someone pushes in between; it re-reads the head after the diff and withholds the diff if it moved):
 
 ```bash
-~/.claude/bin/pr-context $ARGUMENTS --json --body --diff
-# JSON: pr.title, body (full description), pr.headRefOid (head SHA), files.nodes[].path, checks, local, and
-# diff (the numbered diff, with the line numbers pr-review-post accepts)
+~/.claude/bin/review-prep $ARGUMENTS --no-risk
 ```
 
-Save the PR title, `body`, head SHA (`pr.headRefOid`), and list of changed files for use in later steps. If `diff` is null, `diff_error` says why (e.g. GitHub refuses a very large diff, or "head moved during fetch ... re-run", in which case re-run the command above before continuing, because the context is then stale too); for the other reasons the rest of the context is still valid, so continue and have the reviewers read the diff themselves (`~/.claude/bin/review-context --diff FILE...` in the checkout). Also save your current branch:
+It prints a digest: repo, title, state, base, head sha, mergeable, local state, the changed-file count and first 30 paths, checks, actionable counts, `diff: present` or `diff: unavailable (<reason>)`, and `out: <dir>`. A count followed by `(N not checked)` means pr-context could not fetch that many threads, comments or files; say so in the report. Set the shell variable `OUT` from the digest's `out:` line (it is `~/.claude/scratch/<repo>/review-<PR#>/`; pass `-R owner/repo` or `--out DIR` if you need another):
+
+```bash
+OUT=<dir from the digest's out: line>
+```
+
+The full `pr-context --json --body --diff` result is saved at `"$OUT"/pr-context.json`: read it with `jq`, never by hand-typing the `pr-context` call again:
+
+```bash
+jq -r '.pr.title, .pr.headRefOid, .pr.baseRefName' "$OUT"/pr-context.json   # title, head SHA, base branch
+jq -r '.body' "$OUT"/pr-context.json                                         # full description
+jq -r '.files.nodes[].path' "$OUT"/pr-context.json                           # every changed file
+jq -r '.diff' "$OUT"/pr-context.json                                         # the numbered diff, with the line numbers pr-review-post accepts
+```
+
+Save the PR title, the body, head SHA (`pr.headRefOid`), base branch (`pr.baseRefName`), and list of changed files for use in later steps. If the digest says `diff: unavailable`, `diff_error` in `"$OUT"/pr-context.json` says why (e.g. GitHub refuses a very large diff, or "head moved during fetch ... re-run", in which case re-run the command above before continuing, because the context is then stale too); for the other reasons the rest of the context is still valid, so continue and have the reviewers read the diff themselves (`~/.claude/bin/review-context --diff FILE...` in the checkout). Also save your current branch:
 
 ```bash
 ORIGINAL_BRANCH=$(git branch --show-current)
@@ -34,14 +49,15 @@ Then checkout the PR — **unless `git rev-parse HEAD` already equals the PR's `
 gh pr checkout $ARGUMENTS
 ```
 
-Then compute the pre-review risk score from the PR's diff. It is deterministic (git and regexes, no model):
+Then compute the pre-review risk score from the PR's diff, now that HEAD is the PR head. Run `review-prep --risk-only` against the same `"$OUT"`: it does not call `pr-context` again, it re-reads origin and HEAD (so the saved context's local state is not trusted), then runs `git fetch origin <pr.baseRefName>`, `risk-score --base origin/<pr.baseRefName> --md` and `review-context --base origin/<pr.baseRefName> --no-defects`. The score is deterministic (git and regexes, no model):
 
 ```bash
-git fetch origin <pr.baseRefName>
-~/.claude/bin/risk-score --base origin/<pr.baseRefName> --md
+~/.claude/bin/review-prep $ARGUMENTS --risk-only --out "$OUT"
 ```
 
-The fetch plus `origin/` make the base the remote tip, not a stale local branch of the same name. Keep the block as the pre-review score. Add `--live` when the repo is a service or function (a read-only CloudWatch query; if it reports live as unknown, carry on, it never lowers the score). A dimension listed as `unknown` counts as 3, so report it rather than hiding it.
+The fetch plus `origin/` make the base the remote tip, not a stale local branch of the same name. The pre-review score block is `"$OUT"/risk-pre.md` (its first line is the `score` line shown in the digest; keep the whole block as the pre-review score), and `"$OUT"/review-context.txt` is the branch log, diff stat and changed-file list for the reviewers. Add `--live` when the repo is a service or function (a read-only CloudWatch query; if it reports live as unknown, carry on, it never lowers the score). A dimension listed as `unknown` counts as 3, so report it rather than hiding it.
+
+If the digest says `risk: skipped (...)` or `FAILED (...)`, do not simply run `--risk-only` again: the saved context may be stale (most likely `risk: skipped (PR head moved since the saved context; re-run without --risk-only)`, or the checkout did not land on the PR head). Fix the cause, then redo this step from the first call, `review-prep $ARGUMENTS --no-risk` (which saves a fresh context), the checkout check, and one `--risk-only` call. Exit 1 means a sub-step failed; if it still does after that, put it in the report, because Step 3 compares the final score with this one.
 
 ---
 

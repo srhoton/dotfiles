@@ -17,12 +17,12 @@ Follow these steps exactly.
 ## Step 1: Orient
 
 ```bash
-~/.claude/bin/pr-context $ARGUMENTS --json > "$SCRATCH/pr-context.json"   # $SCRATCH = this session's scratchpad
+~/.claude/bin/review-prep $ARGUMENTS --no-diff --no-risk   # saves pr-context --json --body to <out>/pr-context.json
 git branch --show-current
 git status --porcelain
 ```
 
-`pr-context` returns everything Step 1 needs in one call:
+`review-prep` runs `pr-context` once and prints a digest with `out: <dir>` and, under `written:`, the absolute path of the saved JSON (`<dir>/pr-context.json`, by default under `~/.claude/scratch/<repo>/fixit-<PR#>/`, so it never overwrites a `/reviewit` run's files; call that path `$PR_CONTEXT_JSON`). Read the JSON from it with `jq`, wherever below says "the `pr-context` JSON". The digest already shows the repo, state, base, head, mergeable, the `local` state and the actionable counts. The risk score and the diff are not needed here, hence `--no-risk --no-diff`; the risk score is computed after the push, below. If `review-prep` exits non-zero, `pr-context` failed (its message is on stderr): treat it as "`pr-context` is missing or fails" in Step 2. The JSON returns everything Step 1 needs in one call:
 
 - the repo;
 - `pr.state`, `pr.headRefName`, `pr.baseRefName`, `pr.headRefOid` and `pr.mergeable`;
