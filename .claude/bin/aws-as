@@ -1,0 +1,220 @@
+#!/bin/bash
+#
+# aws-as - run ONE aws CLI command under the verified profile for an environment.
+#
+# `eval "$(aws-target <env>)"` only lasts for one shell, and every Bash call is a
+# fresh shell, so sessions fell back to hard-coding `--profile ...` with no account
+# check. aws-as does the check and the call together:
+#
+#   aws-as <dev|qa|stage|prod|demo|datalake> [--region R] -- <aws args...>
+#
+#   aws-as prod -- sts get-caller-identity
+#   aws-as dev --region us-east-1 -- s3api list-buckets --query 'Buckets[].Name'
+#
+# The profile comes from aws-target's map (read with `aws-target <env> --map`; the
+# table is not copied here) and the account is proven with `aws-target <env> --check`.
+# On success it runs `exec aws --profile <P> --region <R> <aws args...>`, so the exit
+# code, stdout, stderr and stdin are the aws command's own.
+#
+# A passed check is cached for 5 minutes per env in
+# ${XDG_CACHE_HOME:-$HOME/.cache}/aws-as/<env>.ok (one line: profile account epoch).
+# The stamp is only trusted when its profile and account equal aws-target's current
+# map and it is under the TTL old; otherwise the check runs again. Only successes
+# are cached. A failed check never reaches aws.
+#
+# Region: --region R, else $AWS_REGION, else $AWS_DEFAULT_REGION, else us-west-2
+# (the default athena-q uses). A `--region` inside the aws args still wins, as it is
+# the later one on the command line.
+#
+# There is deliberately no option to choose a profile, and `--profile` in the aws
+# args is refused, including every abbreviation of three or more characters (aws CLI
+# v2 accepts `--prof X` and `--pro=X`): the env picks the profile. `--no-sign-request`
+# and its abbreviations (six or more characters) are refused too, as the call would
+# no longer run as the verified profile. qa, stage, prod and demo only ever map to
+# their ReadOnly profile (aws-target's map), so this cannot be used to reach an Admin
+# role there. It also refuses to run while AWS_CONFIG_FILE or AWS_SHARED_CREDENTIALS_FILE
+# is set, as either could redefine that profile, and refuses `aws configure ...` except
+# `configure list`, `get` and `list-profiles` (the same reason; a bare `configure`
+# prompts and writes), and a `login` command other than `sso login` (`aws login`
+# writes credentials into the profile). It refuses while ~/.aws/cli/alias exists:
+# the CLI expands aliases after these checks, and cannot be pointed at another file.
+#
+# Exit codes: aws-target's pass through (1 account mismatch, 2 sts failed or expired
+# SSO session, with the `aws sso login --profile <P>` line, 3 usage, unknown env or no
+# `aws`); otherwise the exit code of the aws command. 3 also for a refused option,
+# `configure` subcommand or `login` in the aws args, an unusable region (starts with
+# `-`), an existing ~/.aws/cli/alias, and AWS_CONFIG_FILE / AWS_SHARED_CREDENTIALS_FILE
+# being set.
+#
+# Environment (tests only; AWS_AS_CACHE_DIR, AWS_AS_AWS and AWS_AS_TARGET print a
+# one-line warning on stderr whenever they are set):
+#   AWS_AS_CACHE_DIR  cache directory instead of ${XDG_CACHE_HOME:-$HOME/.cache}/aws-as
+#   AWS_AS_TTL        stamp lifetime in seconds instead of 300
+#   AWS_AS_AWS        command to run instead of `aws`
+#   AWS_AS_TARGET     aws-target command instead of the sibling one
+#
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+HERE="$(cd "$(dirname "$SELF")" && pwd)"
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
+die_usage() {
+  echo "aws-as: $1" >&2
+  echo "usage: aws-as <dev|qa|stage|prod|demo|datalake> [--region R] -- <aws args...>" >&2
+  exit 3
+}
+
+for v in AWS_AS_AWS AWS_AS_TARGET AWS_AS_CACHE_DIR; do
+  if [ -n "${!v+x}" ]; then
+    echo "aws-as: warning: $v is set; AWS_AS_AWS, AWS_AS_TARGET and AWS_AS_CACHE_DIR are test hooks and replace the real aws, aws-target or cache" >&2
+  fi
+done
+
+AWS="${AWS_AS_AWS:-aws}"
+TARGET="${AWS_AS_TARGET:-$HERE/aws-target}"
+TTL="${AWS_AS_TTL:-300}"
+case "$TTL" in ''|*[!0-9]*) TTL=300 ;; esac
+CACHE_DIR="${AWS_AS_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/aws-as}"
+
+ENV_NAME=""; REGION=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h|--help) usage; exit 0 ;;
+    --) shift; break ;;
+    --region)
+      [ $# -ge 2 ] || die_usage "--region needs a value"
+      case "$2" in ''|-*) die_usage "--region needs a region name, got: ${2:-<empty>}" ;; esac
+      REGION="$2"; shift ;;
+    --region=*)
+      REGION="${1#--region=}"
+      case "$REGION" in ''|-*) die_usage "--region needs a region name, got: ${REGION:-<empty>}" ;; esac ;;
+    -*) die_usage "unknown argument: $1" ;;
+    *)
+      [ -z "$ENV_NAME" ] || die_usage "only one environment allowed (got $ENV_NAME and $1)"
+      ENV_NAME="$1" ;;
+  esac
+  shift
+done
+[ -n "$ENV_NAME" ] || die_usage "environment required"
+[ $# -gt 0 ] || die_usage "no aws arguments (expected: aws-as $ENV_NAME -- <aws args...>)"
+
+# aws CLI v2 accepts any unambiguous prefix of a long option (`--prof X`, `--pro=X`),
+# so an exact `--profile` match is not enough: refuse every prefix of `--profile` of
+# three or more characters (`--p` ... `--profile`), bare or with `=value`. The same for
+# `--no-sign-request` (prefix of six or more), which would run the call unsigned
+# instead of as the verified profile. Every arg is checked, as a value could be one.
+is_prefix_of() { # arg option min_len : arg's part before the first = is a prefix of option
+  local head="${1%%=*}"
+  [ "${#head}" -ge "$3" ] && [ "${2#"$head"}" != "$2" ]
+}
+for a in "$@"; do
+  if is_prefix_of "$a" "--profile" 3; then
+    die_usage "$a is not allowed (--profile or an abbreviation of it): the environment ($ENV_NAME) picks the profile"
+  fi
+  if is_prefix_of "$a" "--no-sign-request" 6; then
+    die_usage "$a is not allowed (--no-sign-request or an abbreviation of it): the call must run as the verified profile"
+  fi
+done
+
+# `aws configure ...` writes ~/.aws/config and credentials, which could redefine the
+# verified profile (or print credentials: export-credentials). Only the read-only
+# list, get and list-profiles may follow `configure`, and only as the very next arg
+# (an option in between could hide the real subcommand). Skipping global options and
+# their values to find the subcommand is fragile, so any arg equal to `configure`,
+# value or not, is held to this, and the check fails closed.
+n_args=$#
+args=("$@")
+for ((i = 0; i < n_args; i++)); do
+  if [ "${args[i]}" = "configure" ]; then
+    case "${args[i + 1]:-}" in
+      list|get|list-profiles) ;;
+      *) die_usage "'configure ${args[i + 1]:-}' is not allowed: it can rewrite the profile aws-target verified (only configure list, get and list-profiles are; the subcommand must directly follow configure)" ;;
+    esac
+  fi
+  # `aws login` (aws-cli 2.32+) writes console-session credentials into the profile.
+  # Only `sso login`, directly after `sso`, is allowed; the check fails closed like
+  # configure's, so a `login` anywhere else, even as an option value, is refused.
+  if [ "${args[i]}" = "login" ]; then
+    prev=""; [ "$i" -gt 0 ] && prev="${args[i - 1]}"
+    [ "$prev" = "sso" ] ||
+      die_usage "'login' is not allowed outside 'sso login': aws login writes credentials into the profile aws-target verified"
+  fi
+done
+
+# aws CLI v2 expands ~/.aws/cli/alias after the args above were checked, and an alias
+# (`!aws --profile X ...`) can sidestep every guard. The CLI hard-codes that path
+# (awscli/alias.py: expanduser('~/.aws/cli/alias')) and has no setting to point it
+# elsewhere, so the only safe answer is to refuse while the file exists.
+if [ -e "${HOME:-}/.aws/cli/alias" ]; then
+  echo "aws-as: ${HOME:-}/.aws/cli/alias exists; refusing to run, as an aws CLI alias is expanded after aws-as checks the args and can bypass its guards (move the file away)" >&2
+  exit 3
+fi
+
+# Another config or credentials file could redefine the ReadOnly profile as Admin.
+for v in AWS_CONFIG_FILE AWS_SHARED_CREDENTIALS_FILE; do
+  if [ -n "${!v+x}" ]; then
+    echo "aws-as: $v is set; refusing to run, as it could redefine the profile aws-target verified (unset it)" >&2
+    exit 3
+  fi
+done
+
+REGION="${REGION:-${AWS_REGION:-${AWS_DEFAULT_REGION:-us-west-2}}}"
+# Whatever its source, the region must not look like an option (AWS_REGION=--profile).
+case "$REGION" in -*) die_usage "the region must be a region name, got: $REGION (from --region, AWS_REGION or AWS_DEFAULT_REGION)" ;; esac
+
+# The map, from aws-target. An unknown env is rejected here (exit 3), which also keeps
+# a hostile env name out of the cache path.
+map="$("$TARGET" "$ENV_NAME" --map 2>&1 < /dev/null)"
+rc=$?
+if [ "$rc" -ne 0 ]; then
+  printf '%s\n' "$map" >&2
+  exit "$rc"
+fi
+PROFILE="${map%% *}"
+ACCOUNT="${map#* }"
+if [ -z "$PROFILE" ] || [ -z "$ACCOUNT" ] || [ "$PROFILE" = "$map" ]; then
+  echo "aws-as: unreadable output from aws-target --map: $map" >&2
+  exit 3
+fi
+
+if ! command -v "$AWS" >/dev/null 2>&1; then
+  echo "aws-as: aws CLI not found ($AWS)" >&2
+  exit 3
+fi
+
+STAMP="$CACHE_DIR/$ENV_NAME.ok"
+
+stamp_fresh() {
+  [ -f "$STAMP" ] || return 1
+  local p a e extra now
+  read -r p a e extra < "$STAMP" || [ -n "${p:-}" ] || return 1
+  [ "${p:-}" = "$PROFILE" ] && [ "${a:-}" = "$ACCOUNT" ] && [ -z "${extra:-}" ] || return 1
+  case "${e:-}" in ''|*[!0-9]*) return 1 ;; esac
+  now="$(date +%s)"
+  [ "$e" -le "$now" ] && [ $((now - e)) -lt "$TTL" ]
+}
+
+errf=""; tmp=""
+trap 'rm -f "$errf" "$tmp"' EXIT
+
+if ! stamp_fresh; then
+  errf="$(mktemp "${TMPDIR:-/tmp}/aws-as-err.XXXXXX")" || { echo "aws-as: cannot create temp file" >&2; exit 3; }
+  "$TARGET" "$ENV_NAME" --check 2> "$errf" < /dev/null
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    cat "$errf" >&2
+    rm -f "$errf"
+    exit "$rc"
+  fi
+  rm -f "$errf"
+  # Only a success is stamped. A cache that cannot be written costs a re-check, nothing more.
+  if mkdir -p "$CACHE_DIR" 2>/dev/null; then
+    if tmp="$(mktemp "$CACHE_DIR/$ENV_NAME.ok.XXXXXX" 2>/dev/null)"; then
+      if ! { printf '%s %s %s\n' "$PROFILE" "$ACCOUNT" "$(date +%s)" > "$tmp" && mv -f "$tmp" "$STAMP"; } 2>/dev/null; then
+        rm -f "$tmp"
+      fi
+    fi
+  fi
+fi
+
+exec "$AWS" --profile "$PROFILE" --region "$REGION" "$@"
