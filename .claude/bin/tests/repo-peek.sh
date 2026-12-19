@@ -69,12 +69,13 @@ STUB_DIR="$WORK/gh-empty"; mkdir -p "$STUB_DIR"; echo '{}' > "$STUB_DIR/world.js
 
 ok()  { PASS=$((PASS + 1)); echo "ok    $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL  $1"; echo "      got: $2"; }
-expect() { if printf '%s\n' "$2" | grep -Eq -- "$3"; then ok "$1"; else bad "$1 (wanted /$3/)" "$2"; fi; }
-reject() { if printf '%s\n' "$2" | grep -Eq -- "$3"; then bad "$1 (did not want /$3/)" "$2"; else ok "$1"; fi; }
+# here-strings, not `printf | grep -q`: grep -q exits at the first match and a pipe writer can die of SIGPIPE under pipefail
+expect() { if grep -Eq -- "$3" <<< "$2"; then ok "$1"; else bad "$1 (wanted /$3/)" "$2"; fi; }
+reject() { if grep -Eq -- "$3" <<< "$2"; then bad "$1 (did not want /$3/)" "$2"; else ok "$1"; fi; }
 rc_is()  { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (wanted exit $3)" "exit $2 / out: $OUT / err: $ERR"; fi; }
 eq()     { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1 (wanted '$3')" "'$2'"; fi; }
-hasl()   { if printf '%s\n' "$2" | grep -Fxq -- "$3"; then ok "$1"; else bad "$1 (wanted the line '$3')" "$2"; fi; }
-nol()    { if printf '%s\n' "$2" | grep -Fxq -- "$3"; then bad "$1 (did not want the line '$3')" "$2"; else ok "$1"; fi; }
+hasl()   { if grep -Fxq -- "$3" <<< "$2"; then ok "$1"; else bad "$1 (wanted the line '$3')" "$2"; fi; }
+nol()    { if grep -Fxq -- "$3" <<< "$2"; then bad "$1 (did not want the line '$3')" "$2"; else ok "$1"; fi; }
 
 run() {  # args... -> OUT (stdout), ERR (stderr), RC
   OUT=$(cd "$WORK" && "$PEEK" "$@" 2>"$WORK/err.txt"); RC=$?
@@ -778,6 +779,447 @@ eq "  and gh was never asked" "$(wc -l < "$STUB_DIR/calls.log" | tr -d ' ')" 0
 run --no-fetch 'wor-*' acme/remote-a wor-alpha my.repo_1 -- head
 if [ "$RC" -ne 3 ]; then ok "valid specs (prefix, owner/name, bare name with . _ -) are not usage errors"; else bad "valid specs" "$ERR"; fi
 
+# ---- regression: the output of the ops that existed before diff and show ---------------------------------------------------------------------
+# tests/repo-peek.golden holds stdout, stderr and exit code of one run of each (fixture shas are normalised). It was
+# recorded from the script as it was before diff and show were added; REPO_PEEK_GOLDEN_UPDATE=1 rewrites it. The usage
+# text that lists the operations is not in it: it has to change when an operation is added.
+golden_dump() {
+  local argv
+  while IFS= read -r argv; do
+    [ -z "$argv" ] && continue
+    eval "run $argv"
+    printf '### %s\n[rc=%s]\n%s\n--- stderr\n%s\n' "$argv" "$RC" "$OUT" "$ERR"
+  done <<'CASES'
+--no-fetch wor-alpha -- head
+--no-fetch --json wor-alpha -- head
+--no-fetch wor-alpha -- cat README.md
+--no-fetch wor-alpha -- cat README.md:2-3
+--no-fetch wor-alpha -- cat nope.txt
+--no-fetch wor-alpha -- tree
+--no-fetch wor-alpha -- tree src --depth 1
+--no-fetch --json wor-alpha -- tree --depth 1
+--no-fetch wor-alpha -- log
+--no-fetch --json wor-alpha -- log -n 2 --path src/main/Real.java
+--no-fetch wor-alpha -- grep needle
+--no-fetch wor-alpha -- grep needle --tests
+--no-fetch wor-alpha -- grep bulk-m many.txt --max 2
+--no-fetch wor-alpha -- grep zzz-nothing
+--no-fetch --json wor-alpha wor-beta -- grep needle
+--no-fetch wor-alpha wor-beta -- cat README.md
+--no-fetch --ref feature wor-alpha -- cat feat.txt
+--no-fetch --ref nope wor-alpha -- head
+--no-fetch --ref $C1 wor-alpha -- log -n 1
+--no-fetch sch-one -- schema schemas/main.json
+--no-fetch sch-one -- schema schemas/main.json --required
+--no-fetch --json sch-one -- schema schemas/self.json
+--no-fetch 'wor-*' -- head
+--no-fetch acme/remote-a -- cat README.md:2-3
+--no-fetch acme/remote-a -- head
+--no-fetch acme/remote-a -- tree src --depth 1
+--no-fetch acme/remote-a -- grep needle
+--no-fetch --json acme/remote-a -- log
+--no-fetch acme/remote-a -- schema schemas/s.json
+--no-fetch fullbay/broken -- head
+--no-fetch wor-alpha -- grep 'nee(dle'
+CASES
+}
+STUB_DIR="$WORK/gh-remote"; export STUB_DIR
+golden_dump | python3 -c '
+import re, sys
+t = sys.stdin.read()
+t = re.sub(r"\b[0-9a-f]{40}\b", "SHA40", t)
+t = re.sub(r"(?<![0-9A-Za-z])[0-9a-f]{7}(?![0-9A-Za-z])", "SHA7", t)
+sys.stdout.write(t)' > "$WORK/golden.now"
+if [ -n "${REPO_PEEK_GOLDEN_UPDATE:-}" ]; then cp "$WORK/golden.now" "$HERE/repo-peek.golden"; fi
+if diff -u "$HERE/repo-peek.golden" "$WORK/golden.now" > "$WORK/golden.diff"; then
+  ok "the output of grep, cat, tree, log, schema and head (clone, remote, --json, errors, usage) is identical to the recorded one ($(grep -c '^### ' "$HERE/repo-peek.golden") runs)"
+else
+  bad "the output of the earlier ops changed" "$(head -20 "$WORK/golden.diff")"
+fi
+
+# ---- diff and show: clones -------------------------------------------------------------------------------------------------------------------
+# dif-one: base (a, b, dir/c) <- feature (a changed, f added) and <- main (b, dir/c changed, m added). The clone also has a
+# local-only commit on its local main and a local `feature` left at base: origin/ must win over both.
+new_repo dif-one main
+printf 'b1\nb2\nb3\n' > "$SEED/dif-one/b.txt"; mkdir -p "$SEED/dif-one/dir"; printf 'c1\n' > "$SEED/dif-one/dir/c.txt"
+sc dif-one a.txt $'a1\na2\na3\n' base 2021-01-01T10:00:00Z
+DB=$("$REAL_GIT" -C "$SEED/dif-one" rev-parse HEAD)
+"$REAL_GIT" -C "$SEED/dif-one" checkout -q -b feature
+printf 'f1\nf2\n' > "$SEED/dif-one/f.txt"
+sc dif-one a.txt $'a1\nA2\na3\n' "feature work" 2021-01-02T10:00:00Z
+DF=$("$REAL_GIT" -C "$SEED/dif-one" rev-parse HEAD)
+"$REAL_GIT" -C "$SEED/dif-one" checkout -q main
+printf 'b1\nb2\nb3\nb4\n' > "$SEED/dif-one/b.txt"; printf 'm1\n' > "$SEED/dif-one/m.txt"
+sc dif-one dir/c.txt $'c1\nc2\n' $'main work\n\nbody one\nbody two' 2021-01-03T10:00:00Z
+DM=$("$REAL_GIT" -C "$SEED/dif-one" rev-parse HEAD)
+clone dif-one
+"$REAL_GIT" -C "$ROOT/dif-one" branch feature "$DB"
+printf 'local\n' > "$ROOT/dif-one/localonly.txt"; "$REAL_GIT" -C "$ROOT/dif-one" add localonly.txt
+GIT_AUTHOR_DATE=2021-01-04T10:00:00Z GIT_COMMITTER_DATE=2021-01-04T10:00:00Z "$REAL_GIT" -C "$ROOT/dif-one" commit -q -m "local only"
+new_repo dif-two main
+sc dif-two x.txt $'x1\n' base 2021-02-01T10:00:00Z
+sc dif-two y.txt $'y1\n' "add y" 2021-02-02T10:00:00Z
+clone dif-two
+# a rename with an edit, and a binary file that changes
+new_repo dif-ren main
+printf 'one\ntwo\nthree\nfour\nfive\nsix\n' > "$SEED/dif-ren/old.txt"; printf 'a\0b\n' > "$SEED/dif-ren/bin.dat"
+sc dif-ren keep.txt $'k\n' base 2021-03-01T10:00:00Z
+DRB=$("$REAL_GIT" -C "$SEED/dif-ren" rev-parse HEAD)
+mv "$SEED/dif-ren/old.txt" "$SEED/dif-ren/new.txt"; printf 'a\0c\n' > "$SEED/dif-ren/bin.dat"
+sc dif-ren new.txt $'one\ntwo\nTHREE\nfour\nfive\nsix\n' "rename and edit" 2021-03-02T10:00:00Z
+clone dif-ren
+
+run --no-fetch dif-one -- diff feature...main --name-only
+rc_is "diff A...B --name-only: exit 0" "$RC" 0
+eq "  header names both refs (origin/ read) and the sha of B" "$(printf '%s\n' "$OUT" | head -1)" "== dif-one @ ${DM:0:7} (origin/feature...origin/main)"
+eq "  three-dot is the merge-base diff: only what main added since feature left it, nothing from the local-only commit" "$(body | tr '\n' ' ')" "dif-one:b.txt dif-one:dir/c.txt dif-one:m.txt "
+run --no-fetch dif-one -- diff feature..main --name-only
+eq "diff A..B is the plain diff between the two trees (feature's own changes show up too)" "$(body | tr '\n' ' ')" "dif-one:a.txt dif-one:b.txt dif-one:dir/c.txt dif-one:f.txt dif-one:m.txt "
+eq "  header uses two dots" "$(printf '%s\n' "$OUT" | head -1)" "== dif-one @ ${DM:0:7} (origin/feature..origin/main)"
+run --no-fetch dif-one -- diff "$DB..$DM" --name-only
+eq "refs may be shas" "$(body | tr '\n' ' ')" "dif-one:b.txt dif-one:dir/c.txt dif-one:m.txt "
+run --no-fetch dif-one -- diff main~1 --name-only
+eq "diff A alone is A..<default ref>; origin/main~1 is origin's, not the local branch's parent" "$(body | tr '\n' ' ')" "dif-one:b.txt dif-one:dir/c.txt dif-one:m.txt "
+eq "  header shows the default ref as B" "$(printf '%s\n' "$OUT" | head -1)" "== dif-one @ ${DM:0:7} (origin/main~1..origin/HEAD)"
+run --no-fetch --ref feature dif-one -- diff "$DB" --name-only
+eq "  and --ref changes that default" "$(body | tr '\n' ' ')" "dif-one:a.txt dif-one:f.txt "
+run --no-fetch dif-one -- diff "$DB..main" --name-only
+reject "a branch name is origin/<name>: the local main's own commit is not in the diff" "$OUT" 'localonly'
+run --no-fetch dif-one -- diff feature..main --name-only
+eq "  and the local feature (left at base) is not used either: a.txt differs on origin/feature only" "$(body | grep -c '^dif-one:a.txt$')" 1
+
+run --no-fetch dif-one -- diff feature..main --stat
+eq "--stat: rows and a total (a.txt: a line replaced, f.txt: removed on the way to main)" "$(body)" "dif-one: a.txt     | 2 +-
+dif-one: b.txt     | 1 +
+dif-one: dir/c.txt | 1 +
+dif-one: f.txt     | 2 --
+dif-one: m.txt     | 1 +
+dif-one: 5 files changed, 4 insertions(+), 3 deletions(-)"
+run --no-fetch dif-one -- diff feature...main --stat -- b.txt
+eq "--stat with a path filter counts only that file" "$(body)" "dif-one: b.txt | 1 +
+dif-one: 1 file changed, 1 insertion(+)"
+run --no-fetch dif-one -- diff feature...main --stat --name-only
+rc_is "--stat with --name-only: usage error, exit 3" "$RC" 3
+
+run --no-fetch dif-one -- diff feature...main -- b.txt
+rc_is "diff patch with a path filter: exit 0" "$RC" 0
+hasl "  the file header" "$OUT" "dif-one:diff --git a/b.txt b/b.txt"
+hasl "  the added line" "$OUT" "dif-one:+b4"
+hasl "  three lines of context by default" "$OUT" "dif-one: b1"
+reject "  no other file" "$OUT" 'dir/c.txt|m.txt'
+reject "  no colour codes or external diff" "$OUT" $'\033'
+run --no-fetch dif-one -- diff feature...main -U 1 -- b.txt
+hasl "-U 1 keeps one line of context" "$OUT" "dif-one: b3"
+nol "  and not two" "$OUT" "dif-one: b2"
+run --no-fetch dif-one -- diff feature...main -U 0 -- b.txt
+hasl "-U 0 keeps the change" "$OUT" "dif-one:+b4"
+nol "  and no context" "$OUT" "dif-one: b3"
+run --no-fetch dif-one -- diff feature...main --name-only -- dir m.txt
+eq "several PATHs, a directory among them" "$(body | tr '\n' ' ')" "dif-one:dir/c.txt dif-one:m.txt "
+run --no-fetch dif-one -- diff feature...main --name-only -- nothing
+rc_is "a path filter that matches nothing is an answer: exit 0" "$RC" 0
+eq "  (no differences)" "$(body)" "dif-one:(no differences)"
+run --no-fetch dif-one -- diff main..main
+eq "identical refs: (no differences)" "$(body)" "dif-one:(no differences)"
+
+run --no-fetch dif-one -- diff nope..main
+rc_is "an unknown ref: exit 2 like --ref" "$RC" 2
+eq "  UNREADABLE with the ref" "$(printf '%s\n' "$OUT" | head -1)" "== dif-one UNREADABLE cannot resolve ref 'nope'"
+run --no-fetch dif-one -- diff main..nope
+rc_is "  an unknown B too: exit 2" "$RC" 2
+expect "  naming it" "$OUT" "UNREADABLE cannot resolve ref 'nope'"
+run --no-fetch dif-one dif-two -- diff feature...main --name-only
+rc_is "a ref one repo lacks (dif-two has no feature): exit 2" "$RC" 2
+hasl "  that repo is UNREADABLE" "$OUT" "== dif-two UNREADABLE cannot resolve ref 'feature'"
+hasl "  the other still prints" "$OUT" "dif-one:m.txt"
+run --no-fetch dif-one dif-two -- diff main~1 --name-only
+rc_is "two repos: exit 0" "$RC" 0
+eq "  each header, each line prefixed with its repo" "$(printf '%s\n' "$OUT" | tr '\n' '|')" "== dif-one @ ${DM:0:7} (origin/main~1..origin/HEAD)|dif-one:b.txt|dif-one:dir/c.txt|dif-one:m.txt|== dif-two @ $("$REAL_GIT" -C "$ROOT/dif-two" rev-parse origin/main | cut -c1-7) (origin/main~1..origin/HEAD)|dif-two:y.txt|"
+run --no-fetch dif-one -- diff 'main..'
+eq "A.. means B is the default ref" "$(printf '%s\n' "$OUT" | head -1)" "== dif-one @ ${DM:0:7} (origin/main..origin/HEAD)"
+run --no-fetch --ref nope dif-one -- diff "$DB..$DM" --name-only
+rc_is "--ref is not read when both refs are given: exit 0" "$RC" 0
+for bad in "" ..main -x..main a..b..c; do
+  run --no-fetch dif-one -- diff $bad
+  rc_is "diff '$bad': usage error, exit 3" "$RC" 3
+done
+run --no-fetch dif-one -- diff main -U -1
+rc_is "diff -U -1: exit 3" "$RC" 3
+run --no-fetch dif-one -- diff main --max 0
+rc_is "diff --max 0: exit 3" "$RC" 3
+run --no-fetch dif-one -- diff main --frobnicate
+rc_is "diff with an unknown option: exit 3" "$RC" 3
+
+run --no-fetch dif-one -- diff feature..main --name-only --max 2
+eq "--max cuts the names and says how many were left" "$(body | tr '\n' '|')" "dif-one:a.txt|dif-one:b.txt|dif-one:… truncated (3 more)|"
+PATCH_LINES=$("$REAL_GIT" -C "$ROOT/dif-one" diff --no-ext-diff origin/feature origin/main | wc -l | tr -d ' ')
+run --no-fetch dif-one -- diff feature..main --max 5
+eq "--max cuts the patch to 5 lines and a note" "$(body | wc -l | tr -d ' ')" 6
+eq "  the note says how many of git's own $PATCH_LINES lines were left out" "$(printf '%s\n' "$OUT" | tail -1)" "dif-one:… truncated ($((PATCH_LINES - 5)) more)"
+run --no-fetch dif-one -- diff feature..main --stat --max 2
+eq "--stat --max cuts the rows, keeps the total" "$(body | tail -2 | tr '\n' '|')" "dif-one:… truncated (3 more)|dif-one: 5 files changed, 4 insertions(+), 3 deletions(-)|"
+run --no-fetch --json dif-one -- diff feature..main --max 5
+eq "--json: a cut patch says truncated, with the note" "$(jq_ "(d['fields']['truncated'], d['notes'], len(d['fields']['patch'].split(chr(10))), len(d['fields']['files']))")" "(True, ['truncated ($((PATCH_LINES - 5)) more)'], 5, 5)"
+run --no-fetch --json dif-one -- diff feature..main
+eq "  and an uncut one does not" "$(jq_ "(d['fields']['truncated'], d['notes'])")" "(False, [])"
+
+run --no-fetch --json dif-one -- diff feature...main
+eq "--json keys" "$(jq_ "sorted(d)")" "['error', 'fields', 'notes', 'op', 'ref', 'remote', 'repo', 'sha']"
+eq "  fields" "$(jq_ "sorted(d['fields'])")" "['a', 'a_ref', 'b', 'b_ref', 'files', 'merge_base', 'patch', 'three_dot', 'truncated']"
+eq "  refs resolved to shas, the merge base, the flags" "$(jq_ "(d['op'], d['ref'], d['sha'] == '$DM', d['fields']['a'] == '$DF', d['fields']['b'] == '$DM', d['fields']['merge_base'] == '$DB', d['fields']['three_dot'], d['fields']['a_ref'], d['fields']['b_ref'], d['remote'], d['error'])")" "('diff', 'origin/feature...origin/main', True, True, True, True, True, 'origin/feature', 'origin/main', False, None)"
+eq "  files" "$(jq_ "d['fields']['files']")" "[{'path': 'b.txt', 'status': 'modified', 'additions': 1, 'deletions': 0}, {'path': 'dir/c.txt', 'status': 'modified', 'additions': 1, 'deletions': 0}, {'path': 'm.txt', 'status': 'added', 'additions': 1, 'deletions': 0}]"
+eq "  patch is the diff text" "$(jq_ "d['fields']['patch'].split(chr(10))[0]")" "diff --git a/b.txt b/b.txt"
+run --no-fetch --json dif-one -- diff feature..main --stat
+eq "--json with --stat: no patch, two-dot has no merge base" "$(jq_ "(d['fields']['patch'], d['fields']['merge_base'], d['fields']['three_dot'], len(d['fields']['files']))")" "(None, None, False, 5)"
+run --no-fetch --json dif-one -- diff feature..main --name-only
+eq "--json with --name-only: no patch either" "$(jq_ "d['fields']['patch']")" "None"
+run --no-fetch --json dif-one dif-two -- diff nope..main
+eq "--json for an unreadable repo: an empty object and the error" "$(jq_ "(d['fields'], d['error'], d['sha'], d['ref'])")" "({}, \"cannot resolve ref 'nope'\", None, None)"
+
+run --no-fetch dif-ren -- diff "$DRB..main" --stat
+eq "a rename with an edit and a binary file: --stat" "$(body)" "dif-ren: bin.dat            | 0
+dif-ren: old.txt => new.txt | 2 +-
+dif-ren: 2 files changed, 1 insertion(+), 1 deletion(-)"
+run --no-fetch --json dif-ren -- diff "$DRB..main" --name-only
+eq "  --json files: status, previous_path, binary as 0/0" "$(jq_ "d['fields']['files']")" "[{'path': 'bin.dat', 'status': 'modified', 'additions': 0, 'deletions': 0}, {'path': 'new.txt', 'status': 'renamed', 'additions': 1, 'deletions': 1, 'previous_path': 'old.txt'}]"
+run --no-fetch dif-ren -- diff "$DRB..main"
+hasl "  the patch has git's rename lines" "$OUT" "dif-ren:rename from old.txt"
+
+# ---- show: clones ---------------------------------------------------------------------------------------------------------------------
+run --no-fetch dif-one -- show main --stat
+rc_is "show REF --stat: exit 0" "$RC" 0
+eq "  the commit header, the message, the stat against the first parent; the ref is origin/main, not the local main" "$(printf '%s\n' "$OUT" | sed 's/+00:00$/Z/')" "== dif-one @ ${DM:0:7} (origin/main)
+dif-one:commit $DM
+dif-one:Author: Ann <ann@example.test>
+dif-one:Date:   2021-01-03T10:00:00Z
+dif-one:
+dif-one:    main work
+dif-one:
+dif-one:    body one
+dif-one:    body two
+dif-one:
+dif-one: b.txt     | 1 +
+dif-one: dir/c.txt | 1 +
+dif-one: m.txt     | 1 +
+dif-one: 3 files changed, 3 insertions(+)"
+run --no-fetch dif-one -- show "$DM" --name-only
+eq "show SHA --name-only" "$(body | tail -3 | tr '\n' ' ')" "dif-one:b.txt dif-one:dir/c.txt dif-one:m.txt "
+eq "  the header carries the sha as given" "$(printf '%s\n' "$OUT" | head -1)" "== dif-one @ ${DM:0:7} ($DM)"
+run --no-fetch dif-one -- show main
+hasl "show: the patch follows the header" "$OUT" "dif-one:+m1"
+run --no-fetch dif-one -- show main -- dir
+eq "show with a path filter" "$(printf '%s\n' "$OUT" | grep -c '^dif-one:diff --git')" 1
+run --no-fetch dif-one -- show "$DB" --name-only
+eq "show of a root commit: against the empty tree" "$(body | tail -3 | tr '\n' ' ')" "dif-one:a.txt dif-one:b.txt dif-one:dir/c.txt "
+run --no-fetch dif-one -- show main~1 --name-only
+expect "show origin/main~1 is the base commit" "$(printf '%s\n' "$OUT" | head -1)" "^== dif-one @ ${DB:0:7} "
+run --no-fetch dif-one -- show nope
+rc_is "show of an unknown ref: exit 2" "$RC" 2
+expect "  UNREADABLE with the ref" "$OUT" "^== dif-one UNREADABLE cannot resolve ref 'nope'"
+run --no-fetch dif-one dif-two -- show main --name-only --max 1
+eq "show on two repos, --max applies to each" "$(printf '%s\n' "$OUT" | grep -c '^== ')" 2
+expect "  and prefixes every line" "$OUT" '^dif-two:    add y$'
+run --no-fetch dif-one -- show
+rc_is "show without a ref: exit 3" "$RC" 3
+run --no-fetch dif-one -- show main --stat --name-only
+rc_is "show --stat --name-only: exit 3" "$RC" 3
+run --no-fetch m-none -- show HEAD
+rc_is "show needs no default branch (m-none has none, HEAD is its checked-out commit): exit 0" "$RC" 0
+run --no-fetch --json dif-one -- show main --stat
+eq "show --json fields" "$(jq_ "sorted(d['fields'])")" "['author', 'body', 'date', 'email', 'files', 'parents', 'patch', 'sha', 'subject', 'truncated']"
+eq "  values" "$(jq_ "(d['op'], d['fields']['sha'] == '$DM', d['fields']['parents'] == ['$DB'], d['fields']['author'], d['fields']['email'], d['fields']['subject'], d['fields']['body'], d['fields']['patch'], d['fields']['truncated'], len(d['fields']['files']))")" "('show', True, True, 'Ann', 'ann@example.test', 'main work', 'body one\\nbody two', None, False, 3)"
+run --no-fetch --json dif-ren -- show main --name-only
+eq "  a rename in show --json" "$(jq_ "[f.get('previous_path') for f in d['fields']['files']]")" "[None, 'old.txt']"
+
+# ---- diff and show: fetch behaviour and a clone nothing may change -------------------------------------------------------------------------
+new_repo dif-stale main
+sc dif-stale a.txt $'a\n' "first" 2021-05-01T10:00:00Z
+clone dif-stale
+sc dif-stale b.txt $'b\n' "second" 2021-05-02T10:00:00Z
+rm -rf "$XDG_CACHE_HOME"; : > "$WORK/fetch.log"
+run --no-fetch dif-stale -- show main --name-only
+eq "--no-fetch: show does not see the new commit" "$(printf '%s\n' "$OUT" | grep -c 'second')" 0
+eq "  and fetched nothing" "$(nfetch dif-stale)" 0
+run --no-fetch dif-stale -- diff main~1 --name-only
+rc_is "  nor does diff (the clone still has one commit, so main~1 is unknown): exit 2" "$RC" 2
+run dif-stale -- diff main~1 --name-only
+rc_is "without --no-fetch, diff fetches first and sees the new commit: exit 0" "$RC" 0
+eq "  its file" "$(body)" "dif-stale:b.txt"
+eq "  one fetch" "$(nfetch dif-stale)" 1
+rm -rf "$XDG_CACHE_HOME"
+run dif-stale -- show main --name-only
+eq "show fetches too" "$(nfetch dif-stale)" 2
+rm -rf "$XDG_CACHE_HOME"
+FETCH_FAIL=1 run dif-stale -- diff main~1 --name-only
+rc_is "a failed fetch still diffs what is there: exit 0" "$RC" 0
+hasl "  with the usual WARN" "$ERR" "WARN dif-stale: fetch failed, reading existing origin/HEAD"
+
+printf 'dirty\n' >> "$ROOT/dif-one/a.txt"; printf 'x\n' > "$ROOT/dif-one/untracked.txt"
+H3=$("$REAL_GIT" -C "$ROOT/dif-one" rev-parse HEAD); P3=$("$REAL_GIT" -C "$ROOT/dif-one" status --porcelain)
+S3=$(snap "$ROOT/dif-one")
+rm -rf "$XDG_CACHE_HOME"
+run dif-one -- diff feature...main
+run dif-one -- diff feature..main --stat
+run dif-one -- diff "$DB..main" --name-only
+run --json dif-one -- diff main~1
+run dif-one -- show main
+run dif-one -- show "$DB" --stat
+run dif-one dif-two dif-ren -- show main --name-only
+run dif-one -- diff nope..main
+S3B=$(snap "$ROOT/dif-one")
+eq "diff and show (fetching, on a dirty clone with local commits) leave HEAD, refs, index and every working tree file as they were" "$S3B" "$S3"
+eq "  HEAD is the same commit" "$("$REAL_GIT" -C "$ROOT/dif-one" rev-parse HEAD)" "$H3"
+eq "  and git status shows exactly the same two changes" "$("$REAL_GIT" -C "$ROOT/dif-one" status --porcelain)" "$P3"
+eq "  (the clone is on its local main with the dirty file)" "$(printf '%s\n' "$P3" | tr '\n' '|')" " M a.txt|?? untracked.txt|"
+
+# ---- diff and show: GitHub (no clone) ----------------------------------------------------------------------------------------------------
+# acme/remote-d: main (aaaa) is two commits ahead of old (bbbb); feat (cccc) forked from old; big (dddd) and nop (eeee) are
+# for GitHub's limits: a diff of 300 files, and a file whose patch GitHub leaves out.
+STUB_DIR="$WORK/gh-diff"; mkdir -p "$STUB_DIR"; export STUB_DIR
+python3 - "$STUB_DIR" <<'PY'
+import json, sys
+w = {}
+R = "acme/remote-d"
+MAIN, OLD, FEAT, BIG, NOP = "a" * 40, "b" * 40, "c" * 40, "d" * 40, "e" * 40
+def f(name, status="modified", a=1, d=0, patch="@@ -1 +1 @@\n-old\n+new", prev=None):
+    o = {"sha": "0" * 40, "filename": name, "status": status, "additions": a, "deletions": d, "changes": a + d}
+    if patch is not None:
+        o["patch"] = patch
+    if prev:
+        o["previous_filename"] = prev
+    return o
+def commit(sha, files, msg="subject line\n\nbody one\nbody two"):
+    return {"sha": sha, "commit": {"author": {"name": "Zed", "email": "z@example.test", "date": "2021-04-05T06:07:08Z"},
+            "committer": {"date": "2021-04-05T06:07:08Z"}, "message": msg}, "parents": [{"sha": OLD}], "files": files}
+def cmp(base, head, mb, files):
+    w[f"api repos/{R}/compare/{base}...{head}"] = {"out": json.dumps({"merge_base_commit": {"sha": mb}, "status": "ahead", "files": files})}
+def api(ref, c):
+    w[f"api repos/{R}/commits/{ref}"] = {"out": json.dumps(c)}
+main_files = [f("x.txt", a=1, d=1), f("y.txt", "added", a=2, d=0, patch="@@ -0,0 +1,2 @@\n+y1\n+y2"),
+              f("img.png", a=0, d=0, patch=None), f("r2.txt", "renamed", a=0, d=0, patch=None, prev="r1.txt")]
+big_files = [f(f"f{i:03}.txt") for i in range(300)]
+w[f"api repos/{R} --jq .default_branch"] = {"out": "main\n"}
+w[f"api repos/{R}"] = {"out": "{}"}
+w[f"api repos/{R}/commits/flaky"] = {"rc": 1, "err": "gh: HTTP 502: Bad Gateway (request 4042)"}
+w[f"api repos/{R}/commits/gone422"] = {"rc": 1, "err": "gh: HTTP 422: No commit found for SHA: gone422"}
+api("main", commit(MAIN, main_files)); api("old", commit(OLD, [])); api("feat", commit(FEAT, [f("x.txt")]))
+api("big", commit(BIG, big_files)); api("nop", commit(NOP, []))
+cmp(OLD, MAIN, OLD, main_files)
+cmp(FEAT, MAIN, OLD, [f("x.txt")])
+cmp(BIG, MAIN, BIG, big_files)
+cmp(NOP, MAIN, NOP, [f("huge.txt", a=5, d=0, patch=None), f("ok.txt")])
+cmp(MAIN, MAIN, MAIN, [])
+open(sys.argv[1] + "/world.json", "w").write(json.dumps(w))
+PY
+M7=aaaaaaa
+run --no-fetch acme/remote-d -- diff old..main --stat
+rc_is "remote diff A..B (A an ancestor): exit 0" "$RC" 0
+eq "  header: B's sha, the refs, [remote]" "$(printf '%s\n' "$OUT" | head -1)" "== acme/remote-d @ $M7 (old..main) [remote]"
+eq "  --stat rendered from the compare answer, a rename shown old => new" "$(body)" "acme/remote-d: x.txt            | 2 +-
+acme/remote-d: y.txt            | 2 ++
+acme/remote-d: img.png          | 0
+acme/remote-d: r1.txt => r2.txt | 0
+acme/remote-d: 4 files changed, 3 insertions(+), 1 deletion(-)"
+run --no-fetch acme/remote-d -- diff old..main --name-only
+eq "remote --name-only" "$(body | tr '\n' ' ')" "acme/remote-d:x.txt acme/remote-d:y.txt acme/remote-d:img.png acme/remote-d:r2.txt "
+run --no-fetch acme/remote-d -- diff old..main
+hasl "remote patch: git-style file header" "$OUT" "acme/remote-d:diff --git a/x.txt b/x.txt"
+hasl "  from the API's patch" "$OUT" "acme/remote-d:@@ -1 +1 @@"
+hasl "  an added file diffs from /dev/null" "$OUT" "acme/remote-d:--- /dev/null"
+hasl "  a rename" "$OUT" "acme/remote-d:rename from r1.txt"
+reject "  nothing was left out, so no truncation line" "$OUT" 'truncated'
+run --no-fetch acme/remote-d -- diff old..main --name-only -- x.txt
+eq "remote path filter (prefix)" "$(body)" "acme/remote-d:x.txt"
+run --no-fetch acme/remote-d -- diff old..main --name-only -- r1.txt
+eq "  a renamed file matches by its old path too" "$(body)" "acme/remote-d:r2.txt"
+run --no-fetch acme/remote-d -- diff feat...main --name-only
+eq "remote A...B (the compare API's own form)" "$(body)" "acme/remote-d:x.txt"
+run --no-fetch --json acme/remote-d -- diff feat...main --stat
+eq "  --json: refs as shas, the merge base from the API" "$(jq_ "(d['remote'], d['fields']['a'] == 'c' * 40, d['fields']['b'] == 'a' * 40, d['fields']['merge_base'] == 'b' * 40, d['fields']['three_dot'], d['fields']['patch'], d['fields']['truncated'], d['ref'])")" "(True, True, True, True, True, None, False, 'feat...main')"
+run --no-fetch acme/remote-d -- diff feat..main
+rc_is "remote A..B where A is not an ancestor of B: UNREADABLE, exit 2 (the API cannot do it, and it says so)" "$RC" 2
+expect "  and names the two-dot problem and the way out" "$OUT" '^== acme/remote-d UNREADABLE GitHub compares from the merge base only.* use ccccccc\.\.\.aaaaaaa, or a clone .* \[remote\]$'
+: > "$STUB_DIR/calls.log"
+run --no-fetch acme/remote-d -- diff old --name-only
+rc_is "remote diff A alone: B is the default branch" "$RC" 0
+eq "  read from the repo API" "$(grep -c 'api repos/acme/remote-d --jq .default_branch' "$STUB_DIR/calls.log")" 1
+eq "  header" "$(printf '%s\n' "$OUT" | head -1)" "== acme/remote-d @ $M7 (old..main) [remote]"
+run --no-fetch acme/remote-d -- diff main..main
+eq "remote identical refs" "$(body)" "acme/remote-d:(no differences)"
+: > "$STUB_DIR/calls.log"
+run --no-fetch acme/remote-d -- diff nope..main
+rc_is "remote unknown ref: exit 2" "$RC" 2
+expect "  same wording as a clone" "$OUT" "^== acme/remote-d UNREADABLE cannot resolve ref 'nope' \[remote\]$"
+eq "  a 404 asks for the repo itself exactly once, to see that the repo can be read" "$(grep -cx 'api repos/acme/remote-d' "$STUB_DIR/calls.log")" 1
+: > "$STUB_DIR/calls.log"
+run --no-fetch acme/remote-d -- show gone422
+expect "a 422 (no such commit) is an unknown ref without asking about the repo" "$OUT" "^== acme/remote-d UNREADABLE cannot resolve ref 'gone422' \[remote\]$"
+eq "  no repo call" "$(grep -cx 'api repos/acme/remote-d' "$STUB_DIR/calls.log")" 0
+run --no-fetch acme/remote-d -- diff flaky..main
+rc_is "another gh error that merely contains 404 in its text: exit 2" "$RC" 2
+expect "  passes gh's own line through, not 'cannot resolve ref'" "$OUT" '^== acme/remote-d UNREADABLE gh: HTTP 502: Bad Gateway \(request 4042\) \[remote\]$'
+run --no-fetch acme/remote-gone -- diff nope..main
+rc_is "a repo that cannot be read (every answer is a 404): exit 2" "$RC" 2
+expect "  says what gh said, not that the ref is unknown" "$OUT" '^== acme/remote-gone UNREADABLE gh: HTTP 404: Not Found \(no fixture: api repos/acme/remote-gone\) \[remote\]$'
+run --no-fetch acme/remote-gone -- show nope
+expect "  the same for show" "$OUT" '^== acme/remote-gone UNREADABLE gh: HTTP 404: Not Found '
+run --no-fetch acme/remote-d -- diff old..main -U 1
+expect "remote -U other than 3 is noted in the header (GitHub gives 3)" "$(printf '%s\n' "$OUT" | head -1)" '\[remote\] \(remote diff has 3 lines of context; -U 1 cannot be met\)$'
+run --no-fetch --json acme/remote-d -- diff old..main -U 1 --stat
+eq "  --stat has no patch, so no note" "$(jq_ "d['notes']")" "[]"
+run --no-fetch --json acme/remote-d -- diff old..main -U 1
+eq "  --json lists it in notes" "$(jq_ "d['notes']")" "['(remote diff has 3 lines of context; -U 1 cannot be met)']"
+
+run --no-fetch acme/remote-d -- diff big...main --name-only --max 1000
+rc_is "remote diff of 300 files: exit 0" "$RC" 0
+eq "  every file GitHub gave" "$(body | grep -c '^acme/remote-d:f')" 300
+eq "  and a line saying GitHub's file limit may have cut more" "$(body | tail -1)" "acme/remote-d:… truncated: GitHub lists at most 300 files per diff; the rest are not shown (use a clone)"
+run --no-fetch --json acme/remote-d -- diff big...main --name-only --max 1000
+eq "  --json: truncated true, the limit in notes" "$(jq_ "(d['fields']['truncated'], d['notes'], len(d['fields']['files']))")" "(True, ['truncated: GitHub lists at most 300 files per diff; the rest are not shown (use a clone)'], 300)"
+run --no-fetch --json acme/remote-d -- diff old..main
+eq "a diff within the limits is not truncated" "$(jq_ "(d['fields']['truncated'], d['notes'])")" "(False, [])"
+run --no-fetch acme/remote-d -- diff nop...main
+eq "a file whose patch GitHub left out: the patch of the other file, and a truncation line naming it" "$(body | tail -3 | tr '\n' '|')" "acme/remote-d:-old|acme/remote-d:+new|acme/remote-d:… truncated: GitHub left out the patch of 1 file(s): huge.txt|"
+run --no-fetch --json acme/remote-d -- diff nop...main
+eq "  --json: truncated true" "$(jq_ "(d['fields']['truncated'], d['notes'], [f['path'] for f in d['fields']['files']])")" "(True, ['truncated: GitHub left out the patch of 1 file(s): huge.txt'], ['huge.txt', 'ok.txt'])"
+run --no-fetch --json acme/remote-d -- diff nop...main --stat
+eq "  --stat does not need the patch: not truncated" "$(jq_ "d['fields']['truncated']")" "False"
+run --no-fetch acme/remote-d -- diff old..main --max 3
+eq "remote --max cuts the patch like a clone" "$(body | tail -1)" "acme/remote-d:… truncated (13 more)"
+
+run --no-fetch acme/remote-d -- show main --stat
+rc_is "remote show: exit 0" "$RC" 0
+eq "  header, message and stat, from the commits API" "$(printf '%s\n' "$OUT")" "== acme/remote-d @ $M7 (main) [remote]
+acme/remote-d:commit $(printf 'a%.0s' $(seq 40))
+acme/remote-d:Author: Zed <z@example.test>
+acme/remote-d:Date:   2021-04-05T06:07:08Z
+acme/remote-d:
+acme/remote-d:    subject line
+acme/remote-d:
+acme/remote-d:    body one
+acme/remote-d:    body two
+acme/remote-d:
+acme/remote-d: x.txt            | 2 +-
+acme/remote-d: y.txt            | 2 ++
+acme/remote-d: img.png          | 0
+acme/remote-d: r1.txt => r2.txt | 0
+acme/remote-d: 4 files changed, 3 insertions(+), 1 deletion(-)"
+run --no-fetch acme/remote-d -- show main -- y.txt
+hasl "remote show with a path filter" "$OUT" "acme/remote-d:+y2"
+nol "  and only that file" "$OUT" "acme/remote-d:diff --git a/x.txt b/x.txt"
+run --no-fetch --json acme/remote-d -- show main --name-only
+eq "remote show --json" "$(jq_ "(sorted(d['fields']), d['fields']['parents'] == ['b' * 40], d['fields']['subject'], d['fields']['truncated'], d['remote'])")" "(['author', 'body', 'date', 'email', 'files', 'parents', 'patch', 'sha', 'subject', 'truncated'], True, 'subject line', False, True)"
+run --no-fetch --json acme/remote-d -- show big --name-only
+eq "remote show of a 300-file commit: truncated" "$(jq_ "(d['fields']['truncated'], len(d['fields']['files']))")" "(True, 300)"
+run --no-fetch acme/remote-d -- show nope
+rc_is "remote show of an unknown ref: exit 2" "$RC" 2
+expect "  UNREADABLE with the ref" "$OUT" "^== acme/remote-d UNREADABLE cannot resolve ref 'nope' \[remote\]$"
+run --no-fetch dif-one acme/remote-d -- show main --name-only
+rc_is "a clone and a GitHub repo in one call: exit 0" "$RC" 0
+eq "  each with its own header" "$(printf '%s\n' "$OUT" | grep '^== ' | tr '\n' '|')" "== dif-one @ ${DM:0:7} (origin/main)|== acme/remote-d @ $M7 (main) [remote]|"
+reject "gh was only ever asked read-only questions" "$ERR$OUT" 'write-looking'
+STUB_DIR="$WORK/gh-remote"; export STUB_DIR
+
 # ---- usage -------------------------------------------------------------------------------------------------------------------------------
 run wor-alpha head
 rc_is "no --: exit 3" "$RC" 3
@@ -802,6 +1244,10 @@ rc_is "cat without a path: exit 3" "$RC" 3
 run -h
 rc_is "-h: exit 0" "$RC" 0
 expect "  prints usage" "$OUT" 'Usage: repo-peek'
+expect "  that lists diff" "$OUT" '^  diff   A\[\.\.B\|\.\.\.B\] \[--stat\] \[--name-only\] \[-U N\]'
+expect "  and show" "$OUT" '^  show   SHA\|REF \[--stat\] \[--name-only\]'
+run wor-alpha -- bogus
+expect "an unknown op's message lists them all" "$ERR" 'grep, cat, tree, log, schema, head, diff, show'
 eq "usage errors fetch nothing and print no header" "$(run --no-fetch wor-alpha -- bogus; printf '%s' "$OUT")" ""
 
 # ---- read-only ---------------------------------------------------------------------------------------------------------------------------

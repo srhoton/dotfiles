@@ -20,10 +20,10 @@ ok()  { PASS=$((PASS + 1)); echo "PASS  $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL  $1"; echo "      $2"; echo "      stdout: $OUT" | head -5; echo "      stderr: $ERR" | head -5; }
 
 assert_eq() { if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "expected [$2] got [$3]"; fi; }
-assert_out_has()   { if printf '%s\n' "$OUT" | grep -qF -- "$2"; then ok "$1"; else bad "$1" "stdout missing: $2"; fi; }
-assert_out_lacks() { if printf '%s\n' "$OUT" | grep -qF -- "$2"; then bad "$1" "stdout unexpectedly has: $2"; else ok "$1"; fi; }
-assert_err_has()   { if printf '%s\n' "$ERR" | grep -qF -- "$2"; then ok "$1"; else bad "$1" "stderr missing: $2"; fi; }
-assert_err_lacks() { if printf '%s\n' "$ERR" | grep -qF -- "$2"; then bad "$1" "stderr unexpectedly has: $2"; else ok "$1"; fi; }
+assert_out_has()   { if grep -qF -- "$2" <<< "$OUT"; then ok "$1"; else bad "$1" "stdout missing: $2"; fi; }
+assert_out_lacks() { if grep -qF -- "$2" <<< "$OUT"; then bad "$1" "stdout unexpectedly has: $2"; else ok "$1"; fi; }
+assert_err_has()   { if grep -qF -- "$2" <<< "$ERR"; then ok "$1"; else bad "$1" "stderr missing: $2"; fi; }
+assert_err_lacks() { if grep -qF -- "$2" <<< "$ERR"; then bad "$1" "stderr unexpectedly has: $2"; else ok "$1"; fi; }
 
 calls() { if [ -f "$ARGV_LOG" ]; then wc -l < "$ARGV_LOG" | tr -d ' '; else echo 0; fi; }
 
@@ -126,8 +126,10 @@ AT_AWS="$WORK/no-such-aws" run_at prod
 assert_eq "missing aws - exit 3" 3 "$RC"
 OUT=$("$AT" --help 2>&1); RC=$?
 assert_eq "help - exit 0" 0 "$RC"
-assert_out_has "help - prints header usage" "aws-target <dev|qa|stage|prod|demo|datalake> [--check]"
+assert_out_has "help - prints header usage" "aws-target <dev|qa|stage|prod|demo|datalake> [--check|--map]"
 assert_out_lacks "help - stops at end of header" "set -uo pipefail"
+run_at sandbox
+assert_err_has "usage error - usage line lists --check and --map" "usage: aws-target <dev|qa|stage|prod|demo|datalake> [--check|--map]"
 
 # ---- 6. --check ----------------------------------------------------------------------
 new_case check
@@ -152,6 +154,40 @@ for e in qa stage prod demo; do
 done
 assert_eq "qa/stage/prod/demo - no Admin profile ever passed to aws" 0 "$(grep -c '/Admin' "$ARGV_LOG")"
 assert_eq "qa/stage/prod/demo - four calls logged" 4 "$(calls)"
+
+# ---- 8. --map: lookup only, no sts ---------------------------------------------------
+map_env() { # env profile account
+  new_case "lookup-$1"
+  run_at "$1" --map
+  assert_eq "--map $1 - exit 0" 0 "$RC"
+  assert_eq "--map $1 - stdout is '<profile> <account>'" "$2 $3" "$OUT"
+  assert_eq "--map $1 - aws never called" 0 "$(calls)"
+}
+map_env dev      fb-dev-non-prod/Admin       147997133155
+map_env qa       fb-qa-non-prod/ReadOnly     343218192518
+map_env stage    fb-stage-non-prod/ReadOnly  528757793739
+map_env prod     fb-live-us-prod/ReadOnly    211125509520
+map_env demo     fb-demo-us-prod/ReadOnly    979667334065
+map_env datalake fb-datalake-prod/Admin      230514136789
+new_case lookup-misc
+run_at --map prod
+assert_eq "--map before env - exit 0" 0 "$RC"
+assert_eq "--map before env - same line" "fb-live-us-prod/ReadOnly 211125509520" "$OUT"
+AT_AWS="$WORK/no-such-aws" run_at prod --map
+assert_eq "--map works without an aws binary" 0 "$RC"
+run_at sandbox --map
+assert_eq "--map unknown env - exit 3" 3 "$RC"
+assert_eq "--map unknown env - nothing on stdout" "" "$OUT"
+run_at --map
+assert_eq "--map without env - exit 3" 3 "$RC"
+run_at prod --map --check
+assert_eq "--map with --check - exit 3" 3 "$RC"
+assert_eq "--map with --check - nothing on stdout" "" "$OUT"
+assert_eq "--map - aws never called in this group" 0 "$(calls)"
+for e in qa stage prod demo; do
+  run_at "$e" --map
+  assert_eq "--map $e - never an Admin profile" 0 "$(printf '%s\n' "$OUT" | grep -c '/Admin')"
+done
 
 echo
 echo "passed=$PASS failed=$FAIL"

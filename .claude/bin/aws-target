@@ -8,12 +8,16 @@
 # the account id, so a wrong or stale profile fails here instead of mid-task.
 #
 # Usage:
-#   aws-target <dev|qa|stage|prod|demo|datalake> [--check]
+#   aws-target <dev|qa|stage|prod|demo|datalake> [--check|--map]
 #
 #   (no flag)   on success print exactly: export AWS_PROFILE='<profile>'
 #               and a one-line status on stderr. Use as
 #               eval "$(~/.claude/bin/aws-target <env>)"
 #   --check     validate only: same checks and exit codes, nothing on stdout.
+#   --map       look the env up in the map and print `<profile> <account>` on stdout.
+#               No sts call and no aws needed. For wrappers such as aws-as that must
+#               read the map without copying it; it proves nothing about the session.
+#               Cannot be combined with --check.
 #   -h, --help  show this help.
 #
 # There is deliberately no option to choose another profile. The qa, stage, prod
@@ -35,16 +39,17 @@ SELF="${BASH_SOURCE[0]}"
 usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
 die_usage() {
   echo "aws-target: $1" >&2
-  echo "usage: aws-target <dev|qa|stage|prod|demo|datalake> [--check]" >&2
+  echo "usage: aws-target <dev|qa|stage|prod|demo|datalake> [--check|--map]" >&2
   exit 3
 }
 
 AWS="${AWS_TARGET_AWS:-aws}"
-ENV_NAME=""; CHECK=0
+ENV_NAME=""; CHECK=0; MAP=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --check) CHECK=1 ;;
+    --map) MAP=1 ;;
     -h|--help) usage; exit 0 ;;
     -*) die_usage "unknown argument: $1" ;;
     *)
@@ -65,6 +70,12 @@ case "$ENV_NAME" in
   datalake) PROFILE="fb-datalake-prod/Admin";      ACCOUNT="230514136789" ;;
   *) die_usage "unknown environment: $ENV_NAME (expected dev, qa, stage, prod, demo or datalake)" ;;
 esac
+
+if [ "$MAP" -eq 1 ]; then
+  [ "$CHECK" -eq 0 ] || die_usage "--map and --check cannot be combined"
+  echo "$PROFILE $ACCOUNT"
+  exit 0
+fi
 
 if ! command -v "$AWS" >/dev/null 2>&1; then
   echo "aws-target: aws CLI not found ($AWS)" >&2

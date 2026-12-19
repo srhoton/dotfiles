@@ -1,0 +1,272 @@
+### --no-fetch wor-alpha -- head
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:branch: main
+wor-alpha:sha: SHA40
+wor-alpha:date: 2020-03-10T10:00:00Z
+wor-alpha:local main: behind 0, ahead 0
+wor-alpha:checked-out: main
+wor-alpha:dirty: no
+--- stderr
+
+### --no-fetch --json wor-alpha -- head
+[rc=0]
+{"repo": "wor-alpha", "ref": "origin/HEAD", "sha": "SHA40", "remote": false, "op": "head", "fields": {"default_branch": "main", "sha": "SHA40", "date": "2020-03-10T10:00:00Z", "local_branch": "main", "behind": 0, "ahead": 0, "checked_out": "main", "dirty": false}, "notes": [], "error": null}
+--- stderr
+
+### --no-fetch wor-alpha -- cat README.md
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:line1
+wor-alpha:line2
+wor-alpha:line3
+wor-alpha:line4
+wor-alpha:line5
+--- stderr
+
+### --no-fetch wor-alpha -- cat README.md:2-3
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:2| line2
+wor-alpha:3| line3
+--- stderr
+
+### --no-fetch wor-alpha -- cat nope.txt
+[rc=2]
+== wor-alpha UNREADABLE nope.txt not found at origin/HEAD
+--- stderr
+
+### --no-fetch wor-alpha -- tree
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:FooTest.java
+wor-alpha:README.md
+wor-alpha:__tests__/x.ts
+wor-alpha:foo.test.ts
+wor-alpha:many.txt
+wor-alpha:src/main/Case.txt
+wor-alpha:src/main/F.txt
+wor-alpha:src/main/G.txt
+wor-alpha:src/main/Real.java
+wor-alpha:src/main/more.txt
+wor-alpha:src/test/java/A.java
+wor-alpha:x.spec.ts
+--- stderr
+
+### --no-fetch wor-alpha -- tree src --depth 1
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:src/main/
+wor-alpha:src/test/
+--- stderr
+
+### --no-fetch --json wor-alpha -- tree --depth 1
+[rc=0]
+{"repo": "wor-alpha", "ref": "origin/HEAD", "sha": "SHA40", "remote": false, "op": "tree", "entries": ["FooTest.java", "README.md", "__tests__/", "foo.test.ts", "many.txt", "src/", "x.spec.ts"], "notes": [], "error": null}
+--- stderr
+
+### --no-fetch wor-alpha -- log
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:SHA7 2020-03-10 Ann touch real
+wor-alpha:SHA7 2020-02-10 Bob tests and fixtures
+wor-alpha:SHA7 2020-01-11 Ann add real
+wor-alpha:SHA7 2020-01-10 Ann init
+--- stderr
+
+### --no-fetch --json wor-alpha -- log -n 2 --path src/main/Real.java
+[rc=0]
+{"repo": "wor-alpha", "ref": "origin/HEAD", "sha": "SHA40", "remote": false, "op": "log", "entries": [{"sha": "SHA40", "short": "SHA7", "date": "2020-03-10", "author": "Ann", "subject": "touch real"}, {"sha": "SHA40", "short": "SHA7", "date": "2020-01-11", "author": "Ann", "subject": "add real"}], "notes": [], "error": null}
+--- stderr
+
+### --no-fetch wor-alpha -- grep needle
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:src/main/Real.java:1:needle one
+wor-alpha:src/main/Real.java:2:needle two
+--- stderr
+
+### --no-fetch wor-alpha -- grep needle --tests
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:FooTest.java:1:needle t
+wor-alpha:__tests__/x.ts:1:needle t
+wor-alpha:foo.test.ts:1:needle t
+wor-alpha:src/main/Real.java:1:needle one
+wor-alpha:src/main/Real.java:2:needle two
+wor-alpha:src/test/java/A.java:1:needle t
+wor-alpha:x.spec.ts:1:needle t
+--- stderr
+
+### --no-fetch wor-alpha -- grep bulk-m many.txt --max 2
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:many.txt:1:bulk-m 1
+wor-alpha:many.txt:2:bulk-m 2
+wor-alpha:… truncated (3 more)
+--- stderr
+
+### --no-fetch wor-alpha -- grep zzz-nothing
+[rc=1]
+== wor-alpha @ SHA7 (origin/HEAD)
+--- stderr
+repo-peek: no match (test paths are excluded; --tests includes them)
+### --no-fetch --json wor-alpha wor-beta -- grep needle
+[rc=0]
+{"repo": "wor-alpha", "ref": "origin/HEAD", "sha": "SHA40", "remote": false, "op": "grep", "matches": [{"path": "src/main/Real.java", "line": 1, "text": "needle one"}, {"path": "src/main/Real.java", "line": 2, "text": "needle two"}], "notes": [], "error": null}
+{"repo": "wor-beta", "ref": "origin/HEAD", "sha": "SHA40", "remote": false, "op": "grep", "matches": [], "notes": [], "error": null}
+--- stderr
+
+### --no-fetch wor-alpha wor-beta -- cat README.md
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:line1
+wor-alpha:line2
+wor-alpha:line3
+wor-alpha:line4
+wor-alpha:line5
+== wor-beta @ SHA7 (origin/HEAD)
+wor-beta:beta master
+--- stderr
+
+### --no-fetch --ref feature wor-alpha -- cat feat.txt
+[rc=0]
+== wor-alpha @ SHA7 (origin/feature)
+wor-alpha:feature file
+--- stderr
+
+### --no-fetch --ref nope wor-alpha -- head
+[rc=2]
+== wor-alpha UNREADABLE cannot resolve ref 'nope'
+--- stderr
+
+### --no-fetch --ref $C1 wor-alpha -- log -n 1
+[rc=0]
+== wor-alpha @ SHA7 (SHA40)
+wor-alpha:SHA7 2020-01-11 Ann add real
+--- stderr
+
+### --no-fetch sch-one -- schema schemas/main.json
+[rc=0]
+== sch-one @ SHA7 (origin/HEAD)
+sch-one:id	string	yes
+sch-one:name	string	yes
+sch-one:tags	array	no
+sch-one:tags[]	string	-
+sch-one:address	object	yes
+sch-one:address.street	string	yes
+sch-one:address.geo	object	no
+sch-one:address.geo.lat	number	no
+sch-one:contacts	array	no
+sch-one:contacts[]	object	-
+sch-one:contacts[].email	string	yes
+sch-one:meta	object	no
+sch-one:meta.*	integer	-
+sch-one:owner	object	no
+sch-one:owner.pid	string	yes
+sch-one:owner.main	object	no
+sch-one:owner.main.email	string	yes
+sch-one:owner.boss	(cycle → #/defs/person)	no
+sch-one:node	object	no
+sch-one:node.value	string	no
+sch-one:node.next	(cycle → #/definitions/node)	no
+sch-one:kind	string|number	no
+sch-one:extra	object	no
+sch-one:extra.b1	string	yes
+sch-one:extra.z	boolean	yes
+sch-one:pay	object	no
+sch-one:pay.card	string	yes|
+sch-one:pay.iban	string	no|
+sch-one:esc	string	no
+sch-one:bad	(unresolved → #/definitions/nope: /definitions/nope not found in schemas/main.json)	no
+--- stderr
+
+### --no-fetch sch-one -- schema schemas/main.json --required
+[rc=0]
+== sch-one @ SHA7 (origin/HEAD)
+sch-one:id	string	yes
+sch-one:name	string	yes
+sch-one:address	object	yes
+sch-one:address.street	string	yes
+sch-one:contacts[].email	string	yes
+sch-one:owner.pid	string	yes
+sch-one:owner.main.email	string	yes
+sch-one:extra.b1	string	yes
+sch-one:extra.z	boolean	yes
+--- stderr
+
+### --no-fetch --json sch-one -- schema schemas/self.json
+[rc=0]
+{"repo": "sch-one", "ref": "origin/HEAD", "sha": "SHA40", "remote": false, "op": "schema", "fields": [{"path": "child", "type": "(cycle \u2192 #)", "required": "no"}, {"path": "list", "type": "array", "required": "no"}, {"path": "list[0]", "type": "string", "required": "-"}, {"path": "list[1]", "type": "integer", "required": "-"}], "notes": [], "error": null}
+--- stderr
+
+### --no-fetch 'wor-*' -- head
+[rc=0]
+== wor-alpha @ SHA7 (origin/HEAD)
+wor-alpha:branch: main
+wor-alpha:sha: SHA40
+wor-alpha:date: 2020-03-10T10:00:00Z
+wor-alpha:local main: behind 0, ahead 0
+wor-alpha:checked-out: main
+wor-alpha:dirty: no
+== wor-beta @ SHA7 (origin/HEAD)
+wor-beta:branch: master
+wor-beta:sha: SHA40
+wor-beta:date: 2020-01-10T10:00:00Z
+wor-beta:local master: behind 0, ahead 0
+wor-beta:checked-out: master
+wor-beta:dirty: no
+--- stderr
+
+### --no-fetch acme/remote-a -- cat README.md:2-3
+[rc=0]
+== acme/remote-a @ SHA7 (main) [remote]
+acme/remote-a:2| r2
+acme/remote-a:3| r3
+--- stderr
+
+### --no-fetch acme/remote-a -- head
+[rc=0]
+== acme/remote-a @ SHA7 (main) [remote]
+acme/remote-a:branch: main
+acme/remote-a:sha: SHA40
+acme/remote-a:date: 2021-04-05T06:07:08Z
+--- stderr
+
+### --no-fetch acme/remote-a -- tree src --depth 1
+[rc=0]
+== acme/remote-a @ SHA7 (main) [remote]
+acme/remote-a:src/a.txt
+acme/remote-a:src/deep/
+--- stderr
+
+### --no-fetch acme/remote-a -- grep needle
+[rc=0]
+== acme/remote-a @ SHA7 (main) [remote] (remote search: literal terms, default branch only)
+acme/remote-a:src/main/Real.java:-:the needle here
+--- stderr
+
+### --no-fetch --json acme/remote-a -- log
+[rc=0]
+{"repo": "acme/remote-a", "ref": "main", "sha": "SHA40", "remote": true, "op": "log", "entries": [{"sha": "SHA40", "short": "SHA7", "date": "2021-03-02", "author": "Zed", "subject": "second"}, {"sha": "SHA40", "short": "SHA7", "date": "2021-02-01", "author": "Yan", "subject": "first"}], "notes": [], "error": null}
+--- stderr
+
+### --no-fetch acme/remote-a -- schema schemas/s.json
+[rc=0]
+== acme/remote-a @ SHA7 (main) [remote]
+acme/remote-a:a	string	yes
+acme/remote-a:o	object	no
+acme/remote-a:o.q	integer	yes
+acme/remote-a:self	(cycle → #)	no
+--- stderr
+
+### --no-fetch fullbay/broken -- head
+[rc=2]
+== fullbay/broken UNREADABLE gh: HTTP 500: Server Error [remote]
+--- stderr
+
+### --no-fetch wor-alpha -- grep 'nee(dle'
+[rc=3]
+
+--- stderr
+repo-peek: invalid regular expression: -e option, 'nee(dle': parentheses not balanced (-F searches a fixed string)
