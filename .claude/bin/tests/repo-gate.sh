@@ -396,7 +396,14 @@ write_tf_stub() { # bindir
 #!/bin/bash
 echo "terraform $*" >> "$STUB_LOG"
 case "$1" in
-  init) mkdir -p .terraform; touch .terraform/fresh; exit "${STUB_INIT_RC:-0}" ;;
+  init)
+    if [ -n "${STUB_INIT_NEEDS_UPGRADE:-}" ]; then
+      case " $* " in
+        *" -upgrade "*) ;;
+        *) echo "Error: locked provider registry.terraform.io/hashicorp/aws 6.31.0 does not match configured version constraint ~> 5.81; must use terraform init -upgrade to allow selection of new versions"; exit 1 ;;
+      esac
+    fi
+    mkdir -p .terraform; touch .terraform/fresh; exit "${STUB_INIT_RC:-0}" ;;
   fmt)
     if [ "${STUB_FMT_RC:-0}" -ne 0 ]; then
       if [ -n "${STUB_FMT_FILES:-}" ]; then printf '%s\n' "$STUB_FMT_FILES"; else echo "main.tf"; fi
@@ -553,6 +560,70 @@ echo 'resource "null_resource" "x" {}' > "$d/main.tf"
 run_gate tf_loop
 assert_eq "terraform init-hint after fresh init - exit 1" 1 "$RC"
 assert_eq "terraform init-hint after fresh init - init ran once" 1 "$(grep -c '^terraform init' "$WORK/bin-tf_loop/calls.log")"
+
+# untracked (gitignored) .terraform.lock.hcl pinning a provider outside the constraint: local state,
+# not code. init gets -upgrade (first init and re-init); a tracked lock never does.
+d=$(newrepo tf_lock_ign); write_tf_stub "$WORK/bin-tf_lock_ign"
+printf '.terraform.lock.hcl\n' > "$d/.gitignore"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; echo '# lock' > "$d/.terraform.lock.hcl"
+STUB_INIT_NEEDS_UPGRADE=1 run_gate tf_lock_ign
+assert_eq "terraform ignored lock - exit 0" 0 "$RC"
+assert_has "terraform ignored lock - TYPECHECK PASS" "terraform TYPECHECK PASS"
+assert_has "terraform ignored lock - detail notes -upgrade" "(untracked lock file, -upgrade)"
+assert_file_has "terraform ignored lock - init got -upgrade" "$WORK/bin-tf_lock_ign/calls.log" "terraform init -backend=false -input=false -upgrade"
+
+# untracked and not ignored: same (it is still not committed code)
+d=$(newrepo tf_lock_unt); write_tf_stub "$WORK/bin-tf_lock_unt"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; echo '# lock' > "$d/.terraform.lock.hcl"
+STUB_INIT_NEEDS_UPGRADE=1 run_gate tf_lock_unt
+assert_has "terraform untracked lock - TYPECHECK PASS" "terraform TYPECHECK PASS"
+assert_file_has "terraform untracked lock - init got -upgrade" "$WORK/bin-tf_lock_unt/calls.log" "-upgrade"
+
+# stale .terraform plus untracked lock: the re-init also gets -upgrade
+d=$(newrepo tf_lock_re); write_tf_stub "$WORK/bin-tf_lock_re"
+printf '.terraform.lock.hcl\n' > "$d/.gitignore"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; echo '# lock' > "$d/.terraform.lock.hcl"; mkdir -p "$d/.terraform"
+STUB_STALE=1 STUB_INIT_NEEDS_UPGRADE=1 run_gate tf_lock_re
+assert_eq "terraform ignored lock re-init - exit 0" 0 "$RC"
+assert_has "terraform ignored lock re-init - detail" "(re-initialised, untracked lock file, -upgrade)"
+assert_file_has "terraform ignored lock re-init - init got -upgrade" "$WORK/bin-tf_lock_re/calls.log" "terraform init -backend=false -input=false -upgrade"
+
+# the same untracked lock under --no-install: nothing runs init
+d=$(newrepo tf_lock_ni); write_tf_stub "$WORK/bin-tf_lock_ni"
+printf '.terraform.lock.hcl\n' > "$d/.gitignore"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; echo '# lock' > "$d/.terraform.lock.hcl"
+STUB_INIT_NEEDS_UPGRADE=1 run_gate tf_lock_ni --no-install
+assert_has "terraform ignored lock --no-install - SKIPPED" "terraform TYPECHECK SKIPPED"
+assert_file_lacks "terraform ignored lock --no-install - init never run" "$WORK/bin-tf_lock_ni/calls.log" "terraform init"
+
+# tracked lock: a mismatch against the committed lock is real, so init runs without -upgrade and FAILs
+d=$(newrepo tf_lock_trk); write_tf_stub "$WORK/bin-tf_lock_trk"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; echo '# lock' > "$d/.terraform.lock.hcl"
+git -C "$d" add main.tf .terraform.lock.hcl
+STUB_INIT_NEEDS_UPGRADE=1 run_gate tf_lock_trk
+assert_eq "terraform tracked lock - exit 1" 1 "$RC"
+assert_has "terraform tracked lock - TYPECHECK FAIL" "terraform TYPECHECK FAIL"
+assert_has "terraform tracked lock - init error surfaced" "does not match configured version constraint"
+assert_file_lacks "terraform tracked lock - init without -upgrade" "$WORK/bin-tf_lock_trk/calls.log" "-upgrade"
+assert_lacks "terraform tracked lock - no upgrade note" "untracked lock file"
+
+# tracked lock + stale .terraform: re-init stays without -upgrade
+d=$(newrepo tf_lock_trk_re); write_tf_stub "$WORK/bin-tf_lock_trk_re"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"; echo '# lock' > "$d/.terraform.lock.hcl"; mkdir -p "$d/.terraform"
+git -C "$d" add main.tf .terraform.lock.hcl
+STUB_STALE=1 STUB_INIT_NEEDS_UPGRADE=1 run_gate tf_lock_trk_re
+assert_eq "terraform tracked lock re-init - exit 1" 1 "$RC"
+assert_has "terraform tracked lock re-init - TYPECHECK FAIL" "re-init exit 1"
+assert_file_lacks "terraform tracked lock re-init - no -upgrade" "$WORK/bin-tf_lock_trk_re/calls.log" "-upgrade"
+
+# no lock file: no -upgrade
+d=$(newrepo tf_nolock); write_tf_stub "$WORK/bin-tf_nolock"
+echo 'resource "null_resource" "x" {}' > "$d/main.tf"
+run_gate tf_nolock
+assert_has "terraform no lock - TYPECHECK PASS" "terraform TYPECHECK PASS"
+assert_file_has "terraform no lock - init ran" "$WORK/bin-tf_nolock/calls.log" "terraform init -backend=false -input=false"
+assert_file_lacks "terraform no lock - no -upgrade" "$WORK/bin-tf_nolock/calls.log" "-upgrade"
+assert_lacks "terraform no lock - no upgrade note" "untracked lock file"
 
 # ---- 10. go / python ------------------------------------------------------------
 d=$(newrepo go_r); echo 'module example.com/synthetic' > "$d/go.mod"
