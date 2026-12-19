@@ -8,6 +8,8 @@ Usage: repo-peek [-C GITROOT] [--ref REF] [--no-fetch] [--json] REPO... -- <op> 
   log    [--since 30d|ISO] [--path P] [-n N]               recent commits (default 20)
   schema PATH [--required]                                 flatten a JSON Schema to path<TAB>type<TAB>required
   head                                                     default branch, ref sha and date, local drift
+  diff   A[..B|...B] [--stat] [--name-only] [-U N] [--max N] [-- PATH...]   changes between two refs
+  show   SHA|REF [--stat] [--name-only] [--max N] [-- PATH...]              one commit: header and changes
 
 REPO     name (clone at <root>/name, else the GitHub repo), owner/name (the clone only if its origin
          is owner/name, else the GitHub repo), or name- / name* (every git clone under the root whose
@@ -22,7 +24,7 @@ REPO     name (clone at <root>/name, else the GitHub repo), owner/name (the clon
          stderr (`WARN <repo>: fetch failed, reading existing <ref>`, then git's first error line)
          and the existing ref is read. Fetches of different repos run in parallel (8 at most).
 --json   one JSON object per repo per line: repo, ref, sha, remote, op, lines|matches|entries|fields,
-         error (and notes).
+         error (and notes). For diff and show `fields` is an object, see below.
 
 Output: `== <repo> @ <sha7> (<ref>)` (plus ` [remote]` for a GitHub read), then lines prefixed
 `<repo>:`; a repo that cannot be read prints `== <repo> UNREADABLE <reason>` and the others still print.
@@ -51,16 +53,38 @@ schema Rows are `repo:path<TAB>type<TAB>required` in walk order. Objects nest as
        A name that is only in `required` is `any`.
 head   Branch name, sha, commit date, and for a clone how far the local branch of that name is behind
        and ahead of the ref, the checked-out branch and whether the working tree is dirty.
+diff   Refs are read as --ref reads them: a branch name is origin/<name> (a local branch of the same
+       name is never used), else a sha, tag or full ref; origin/HEAD~3 works. `A..B` is the plain diff
+       from A to B, `A...B` the diff from the merge base of A and B to B (what B added since it left A),
+       and `A` alone is `A..<default ref>` (the default ref, or --ref). Default is the patch; --stat
+       gives `path | N +++---` rows and a total, --name-only the paths. -U N is the lines of context
+       (default 3). PATHs after a second `--` limit the files (git pathspecs; for a GitHub read, path
+       prefixes). The header is `== repo @ <B sha7> (<A ref>..<B ref>)`. --max (default 200) caps the
+       lines of the patch, or the rows of --stat and --name-only, and adds `… truncated (N more)`.
+       --json: fields {a, b (shas), a_ref, b_ref, three_dot, merge_base (null for a two-dot diff), files
+       [{path, status, additions, deletions, previous_path (renames)}], patch (null with --stat or
+       --name-only; cut at --max lines), truncated}. `files` is never cut.
+show   `commit <sha>`, `Author:`, `Date:` and the message, then the changes against the first parent
+       (the empty tree for a root commit; a merge is shown against its first parent only), with the
+       same --stat, --name-only, --max and PATHs. The header names the commit. --json: fields {sha,
+       parents, author, email, date, subject, body, files, patch, truncated}. show reads no default ref.
 
 A repo with no clone is read through gh (`GH` replaces the command, for tests): cat, tree, log and head
 use the contents/trees/commits API of the default branch; grep is `gh search code` (literal terms,
 default branch only, no line numbers: `path:-:text`) filtered by the PATHSPECs as path prefixes and by
 the test exclusion. A remote grep and log return at most 100 results; -i and -F have no effect there.
 Each limit that applies is printed after the header and listed in the --json notes.
+diff and show use the compare and commits API. GitHub gives 3 lines of context (-U is noted and not
+met), at most 300 files, and no patch for a file that is too large: each of these is a
+`… truncated: ...` line, a note and `truncated: true` in --json. The compare API has no two-dot form
+(it starts at the merge base), so `A..B` is answered only when A is an ancestor of B; otherwise that
+repo is UNREADABLE and says to use `A...B` or a clone.
 
 Exit 0 ok; 1 grep found nothing in any repo (and none errored); 2 some repo was UNREADABLE (or the
 root cannot be read); 3 usage, including an invalid grep regex.
-Read-only: a clone is only fetched (`git fetch -q origin`), never checked out, pulled or written to.
+Read-only: a clone is only fetched (`git fetch -q origin`), never checked out, pulled or written to;
+diff and show run only `git diff`, `git show`, `git merge-base`, `git rev-parse` and `git hash-object`
+(without -w) against it.
 Standard library only. Tests: bin/tests/repo-peek.sh.
 """
 
@@ -117,6 +141,12 @@ UNRESOLVED = "(unresolved → {}: {})"
 DEPTH_LIMIT = "(depth limit)"
 TRUNCATED = "(truncated: more than {} rows)"
 REMOTE_LIMIT = 100  # results gh search code and the commits API will give in one call
+REMOTE_FILE_LIMIT = 300  # files the GitHub compare and commit APIs list for one diff
+DEFAULT_CONTEXT = 3  # lines of context around a change (git's own default, and all the GitHub API gives)
+STAT_BAR = 40  # widest +/- bar in --stat
+# whatever the user's git config says about colour, external diff drivers, textconv and path prefixes
+DIFF_FLAGS = ("--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/")
+STATUS_NAMES = {"A": "added", "M": "modified", "D": "removed", "R": "renamed", "C": "copied", "T": "changed"}
 
 
 class UsageError(Exception):
@@ -224,6 +254,11 @@ def is_test_path(path: str) -> bool:
     return any("test" in d or "Test" in d for d in parts[:-1]) or any(s in parts[-1] for s in ("test", "Test", "spec"))
 
 
+def path_matches(path: str, specs: list[str]) -> bool:
+    """A path under any of the PATH prefixes (all paths when there are none): the filter for a GitHub read."""
+    return not specs or any(path == s.rstrip("/") or path.startswith(s.rstrip("/") + "/") for s in specs)
+
+
 def decode(data: bytes) -> str:
     return data.decode("utf-8", errors="replace")
 
@@ -319,10 +354,35 @@ class Meta:
     date: str | None = None
 
 
+@dataclass
+class DiffData:
+    """One diff, as a clone or GitHub gave it. `patch` is None when it was not asked for; it is already cut
+    to --max lines (`patch_extra` more were left out). `truncated` is set by a limit of the source (GitHub's)."""
+    files: list[dict[str, Any]]
+    patch: list[str] | None = None
+    patch_extra: int = 0
+    merge_base: str | None = None
+    truncated: bool = False
+    limits: list[str] = field(default_factory=list)  # what was cut, one sentence each
+    header: dict[str, Any] = field(default_factory=dict)  # show: sha, author, email, date, subject, body, parents
+
+
 class Source:
     remote = False
 
     def meta(self) -> Meta:
+        raise NotImplementedError
+
+    def resolve_ref(self, ref: str) -> tuple[str, str]:
+        """(the ref as read, the commit sha it names)."""
+        raise NotImplementedError
+
+    def compare(self, a: str, b: str, three_dot: bool, o: argparse.Namespace) -> DiffData:
+        """Diff of commit shas a and b: a..b, or merge-base(a, b)..b when three_dot."""
+        raise NotImplementedError
+
+    def show(self, ref: str, o: argparse.Namespace) -> tuple[str, DiffData]:
+        """(the ref as read, one commit's header and diff against its first parent)."""
         raise NotImplementedError
 
     def read(self, path: str) -> str:
@@ -395,6 +455,20 @@ class CloneSource(Source):
         p = git(self.clone, "rev-parse", "--verify", "-q", f"{ref}^{{commit}}")
         return p.stdout.strip() if p.returncode == 0 and p.stdout.strip() else None
 
+    def resolve_ref(self, want: str) -> tuple[str, str]:
+        """A name is read as origin/<name> first (what --ref does), so a local branch of the same name never
+        wins; only when origin has no such ref is it given to git as it is (a sha, a tag, refs/...)."""
+        ref, sha = want, None
+        if not ref.startswith("refs/"):
+            sha = self._rev(f"origin/{ref}")
+            if sha:
+                ref = f"origin/{ref}"
+        if sha is None:
+            sha = self._rev(ref)
+        if sha is None:
+            raise Unreadable(f"cannot resolve ref {want!r}")
+        return ref, sha
+
     def meta(self) -> Meta:
         if self._meta:
             return self._meta
@@ -407,15 +481,7 @@ class CloneSource(Source):
             else:
                 raise Unreadable("no origin/HEAD, origin/main or origin/master (use --ref)")
         else:
-            ref, sha = self.want, None
-            if not ref.startswith("refs/"):
-                sha = self._rev(f"origin/{ref}")
-                if sha:
-                    ref = f"origin/{ref}"
-            if sha is None:
-                sha = self._rev(ref)
-            if sha is None:
-                raise Unreadable(f"cannot resolve ref {self.want!r}")
+            ref, sha = self.resolve_ref(self.want)
         branch = None
         if ref == "origin/HEAD":
             p = git(self.clone, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD")
@@ -532,6 +598,99 @@ class CloneSource(Source):
             f["dirty"] = bool(st.stdout.strip()) if st.returncode == 0 else None
         return f
 
+    # -- diff and show: git diff / git show / git merge-base on commit shas, nothing that writes ------
+    def _files(self, base: str, head: str, paths: list[str]) -> list[dict[str, Any]]:
+        tail = [base, head, "--", *paths]
+        ns = git(self.clone, "diff", *DIFF_FLAGS, "--numstat", "-z", *tail)
+        st = git(self.clone, "diff", *DIFF_FLAGS, "--name-status", "-z", *tail)
+        for p in (ns, st):
+            if p.returncode != 0:
+                raise Unreadable(git_err(p))
+        counts: dict[str, tuple[int, int]] = {}
+        toks = ns.stdout.split("\0")
+        i = 0
+        while i < len(toks) and toks[i]:
+            adds, dels, rest = toks[i].split("\t", 2)
+            if rest:  # a binary file counts as 0/0
+                path, i = rest, i + 1
+            else:  # a rename: the numbers, then the old and the new path as their own fields
+                path, i = toks[i + 2], i + 3
+            counts[path] = (int(adds) if adds.isdigit() else 0, int(dels) if dels.isdigit() else 0)
+        files: list[dict[str, Any]] = []
+        toks = st.stdout.split("\0")
+        i = 0
+        while i < len(toks) and toks[i]:
+            code = toks[i]
+            if code[0] in "RC":
+                prev, path, i = toks[i + 1], toks[i + 2], i + 3
+            else:
+                prev, path, i = None, toks[i + 1], i + 2
+            adds, dels = counts.get(path, (0, 0))
+            f: dict[str, Any] = {"path": path, "status": STATUS_NAMES.get(code[0], "modified"),
+                                 "additions": adds, "deletions": dels}
+            if prev:
+                f["previous_path"] = prev
+            files.append(f)
+        return files
+
+    def _patch(self, base: str, head: str, o: argparse.Namespace) -> tuple[list[str], int]:
+        cmd = ["git", "-C", str(self.clone), "-c", "core.quotePath=false", "diff", *DIFF_FLAGS,
+               f"-U{o.context}", base, head, "--", *o.paths]
+        rows: list[str] = []
+        extra = 0
+        with tempfile.TemporaryFile() as errf:  # stderr to a file, as in grep: stdout is read to the end
+            try:
+                p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, env=git_env())
+            except FileNotFoundError:
+                raise Unreadable("'git' is not installed or not on PATH") from None
+            assert p.stdout is not None
+            for raw in p.stdout:
+                if len(rows) < o.max:
+                    rows.append(decode(raw).rstrip("\n"))
+                else:
+                    extra += 1
+            rc = p.wait()
+            errf.seek(0)
+            err = first_line(decode(errf.read()))
+        if rc != 0:
+            raise Unreadable(err or f"git diff exited {rc}")
+        return rows, extra
+
+    def _diff(self, base: str, head: str, o: argparse.Namespace, merge_base: str | None = None) -> DiffData:
+        d = DiffData(files=self._files(base, head, o.paths), merge_base=merge_base)
+        if not (o.stat or o.name_only):
+            d.patch, d.patch_extra = self._patch(base, head, o)
+        return d
+
+    def compare(self, a: str, b: str, three_dot: bool, o: argparse.Namespace) -> DiffData:
+        if not three_dot:
+            return self._diff(a, b, o)
+        p = git(self.clone, "merge-base", a, b)
+        if p.returncode == 1 and not p.stdout.strip():
+            raise Unreadable(f"no merge base between {a[:7]} and {b[:7]}")
+        if p.returncode != 0 or not p.stdout.strip():
+            raise Unreadable(git_err(p))
+        base = p.stdout.split()[0]
+        return self._diff(base, b, o, merge_base=base)
+
+    def show(self, ref: str, o: argparse.Namespace) -> tuple[str, DiffData]:
+        ref, sha = self.resolve_ref(ref)
+        p = git(self.clone, "show", "-s", "--no-show-signature", "--format=%H%x1f%P%x1f%an%x1f%ae%x1f%aI%x1f%s%x1f%b",
+                sha)
+        if p.returncode != 0:
+            raise Unreadable(git_err(p))
+        full, parents, author, email, date, subject, body = (p.stdout.split("\x1f", 6) + [""] * 7)[:7]
+        first = parents.split()[0] if parents.split() else None
+        if first is None:  # a root commit: against the empty tree
+            e = git(self.clone, "hash-object", "-t", "tree", "/dev/null")
+            if e.returncode != 0 or not e.stdout.strip():
+                raise Unreadable(git_err(e))
+            first = e.stdout.strip()
+        d = self._diff(first, sha, o)
+        d.header = {"sha": full, "parents": parents.split(), "author": author, "email": email, "date": date,
+                    "subject": subject, "body": body.strip()}
+        return ref, d
+
 
 class RemoteSource(Source):
     remote = True
@@ -542,6 +701,13 @@ class RemoteSource(Source):
         self.want = ref
         self._meta: Meta | None = None
 
+    @staticmethod
+    def _strip(want: str) -> str:
+        for pre in ("refs/heads/", "origin/"):
+            if want.startswith(pre):
+                want = want[len(pre):]
+        return want
+
     def meta(self) -> Meta:
         """Resolves the ref to a commit sha once; read, tree and log then ask for that sha, so the header,
         a multi-file schema and every other answer come from one commit even if a push lands meanwhile."""
@@ -549,9 +715,7 @@ class RemoteSource(Source):
             return self._meta
         want = self.want
         if want:
-            for pre in ("refs/heads/", "origin/"):
-                if want.startswith(pre):
-                    want = want[len(pre):]
+            want = self._strip(want)
         else:
             want = gh_call("api", f"repos/{self.repo}", "--jq", ".default_branch").strip()
             if not want:
@@ -640,6 +804,89 @@ class RemoteSource(Source):
     def head(self) -> dict[str, Any]:
         m = self.meta()
         return {"default_branch": m.branch, "sha": m.sha, "date": m.date}
+
+    # -- diff and show: the compare and commit APIs ---------------------------------------------------
+    def _commit(self, ref: str) -> dict[str, Any]:
+        want = self._strip(ref)
+        try:
+            c = gh_json("api", f"repos/{self.repo}/commits/{quote(want, safe='/')}")
+        except Unreadable as e:
+            status = re.search(r"HTTP (404|422)\b", str(e))
+            if status is None:
+                raise
+            if status.group(1) == "404":
+                # a 404 is also what an unreadable repo answers: only a repo that can be read lacks the ref
+                gh_call("api", f"repos/{self.repo}")
+            raise Unreadable(f"cannot resolve ref {ref!r}") from None
+        if not isinstance(c, dict) or not isinstance(c.get("sha"), str):
+            raise Unreadable(f"cannot resolve ref {ref!r}")
+        return c
+
+    def resolve_ref(self, ref: str) -> tuple[str, str]:
+        return self._strip(ref), self._commit(ref)["sha"]
+
+    def _data(self, api_files: Any, o: argparse.Namespace, merge_base: str | None) -> DiffData:
+        """DiffData from the `files` of a compare or commit answer. GitHub lists at most 300 files and
+        leaves out the patch of a file that is too large; both are reported, not silently cut."""
+        if not isinstance(api_files, list):
+            raise Unreadable("gh API: no file list in the answer")
+        limits: list[str] = []
+        if len(api_files) >= REMOTE_FILE_LIMIT:
+            limits.append(f"GitHub lists at most {REMOTE_FILE_LIMIT} files per diff; the rest are not shown (use a clone)")
+        want_patch = not (o.stat or o.name_only)
+        files: list[dict[str, Any]] = []
+        lines: list[str] = []
+        omitted: list[str] = []
+        for f in api_files:
+            path, prev = f.get("filename"), f.get("previous_filename")
+            if not isinstance(path, str) or not (path_matches(path, o.paths) or (prev and path_matches(prev, o.paths))):
+                continue
+            status = f.get("status") or "modified"
+            adds, dels = int(f.get("additions") or 0), int(f.get("deletions") or 0)
+            row: dict[str, Any] = {"path": path, "status": status, "additions": adds, "deletions": dels}
+            if prev:
+                row["previous_path"] = prev
+            files.append(row)
+            if not want_patch:
+                continue
+            old = prev or path
+            lines.append(f"diff --git a/{old} b/{path}")
+            if status == "renamed":
+                lines += [f"rename from {old}", f"rename to {path}"]
+            if f.get("patch"):
+                lines.append("--- /dev/null" if status == "added" else f"--- a/{old}")
+                lines.append("+++ /dev/null" if status == "removed" else f"+++ b/{path}")
+                lines += f["patch"].split("\n")
+            elif adds + dels:
+                omitted.append(path)
+        if omitted:
+            limits.append(f"GitHub left out the patch of {len(omitted)} file(s): "
+                          + ", ".join(omitted[:5]) + (", ..." if len(omitted) > 5 else ""))
+        d = DiffData(files=files, merge_base=merge_base, limits=limits)
+        if want_patch:
+            d.patch, d.patch_extra = lines[:o.max], max(0, len(lines) - o.max)
+        return d
+
+    def compare(self, a: str, b: str, three_dot: bool, o: argparse.Namespace) -> DiffData:
+        d = gh_json("api", f"repos/{self.repo}/compare/{a}...{b}")
+        if not isinstance(d, dict):
+            raise Unreadable("gh compare API: unexpected answer")
+        mb = (d.get("merge_base_commit") or {}).get("sha")
+        if not three_dot and mb != a:  # the API has no two-dot form: it always starts at the merge base
+            raise Unreadable(f"GitHub compares from the merge base only, and {a[:7]} is not an ancestor of {b[:7]}: "
+                             f"use {a[:7]}...{b[:7]}, or a clone for {a[:7]}..{b[:7]}")
+        return self._data(d.get("files"), o, mb if three_dot else None)
+
+    def show(self, ref: str, o: argparse.Namespace) -> tuple[str, DiffData]:
+        c = self._commit(ref)
+        commit = c.get("commit") or {}
+        author = commit.get("author") or {}
+        subject, _, body = (commit.get("message") or "").partition("\n")
+        d = self._data(c.get("files"), o, None)
+        d.header = {"sha": c["sha"], "parents": [p.get("sha") for p in c.get("parents") or []],
+                    "author": author.get("name") or "", "email": author.get("email") or "",
+                    "date": author.get("date") or "", "subject": subject, "body": body.strip()}
+        return self._strip(ref), d
 
 
 def since_arg(text: str) -> str:
@@ -908,7 +1155,10 @@ class Result:
 
 
 PAYLOAD_KEY = {"grep": "matches", "cat": "lines", "tree": "entries", "log": "entries", "schema": "fields",
-               "head": "fields"}
+               "head": "fields", "diff": "fields", "show": "fields"}
+OBJECT_PAYLOAD = ("head", "diff", "show")  # ops whose payload is an object, {} when the repo could not be read
+# diff and show resolve their own refs (a repo with no default branch can still show a sha)
+SELF_RESOLVING = ("diff", "show")
 
 
 def collapse(paths: list[str], prefix: str, depth: int) -> list[str]:
@@ -997,6 +1247,89 @@ def op_head(src: Source, o: argparse.Namespace, r: Result) -> None:
     r.payload = f
 
 
+def stat_rows(files: list[dict[str, Any]]) -> list[str]:
+    """` path | N ++--` per file, in git's --stat layout, from the same file list for a clone and for GitHub."""
+    if not files:
+        return []
+    names = [f"{f['previous_path']} => {f['path']}" if f.get("previous_path") else f["path"] for f in files]
+    top = max(f["additions"] + f["deletions"] for f in files)
+    width = max(len(n) for n in names)
+    num = len(str(top))
+
+    def scale(n: int) -> int:
+        return n if top <= STAT_BAR else (max(1, round(n * STAT_BAR / top)) if n else 0)
+
+    return [f" {name:<{width}} | {f['additions'] + f['deletions']:>{num}} "
+            f"{'+' * scale(f['additions'])}{'-' * scale(f['deletions'])}".rstrip()
+            for name, f in zip(names, files)]
+
+
+def stat_summary(files: list[dict[str, Any]]) -> str:
+    adds, dels = sum(f["additions"] for f in files), sum(f["deletions"] for f in files)
+    out = f" {len(files)} file{'' if len(files) == 1 else 's'} changed"
+    if adds or not dels:
+        out += f", {adds} insertion{'' if adds == 1 else 's'}(+)"
+    if dels or not adds:
+        out += f", {dels} deletion{'' if dels == 1 else 's'}(-)"
+    return out
+
+
+def emit_diff(o: argparse.Namespace, r: Result, d: DiffData, head: list[str], fields: dict[str, Any]) -> None:
+    """Shared by diff and show: the text lines (header, then names, stat or patch, cut at --max with the grep
+    note), and the --json fields. A limit of the source (GitHub's) is a line and a note too, never a silent cut."""
+    body: list[str]
+    summary: list[str] = []
+    cut = 0
+    if o.name_only:
+        body, cut = [f["path"] for f in d.files][:o.max], max(0, len(d.files) - o.max)
+    elif o.stat:
+        rows = stat_rows(d.files)
+        body, cut = rows[:o.max], max(0, len(rows) - o.max)
+        summary = [stat_summary(d.files)] if d.files else []
+    else:
+        body, cut = list(d.patch or []), d.patch_extra
+    if cut:
+        body.append(f"… truncated ({cut} more)")
+        r.notes.append(f"truncated ({cut} more)")
+    body += summary
+    for limit in d.limits:
+        body.append(f"… truncated: {limit}")
+        r.notes.append(f"truncated: {limit}")
+    if not d.files and not head and not body:
+        body = ["(no differences)"]
+    r.lines = head + ([""] if head and body else []) + body
+    r.payload = {**fields, "files": d.files, "patch": None if d.patch is None else "\n".join(d.patch),
+                 "truncated": bool(cut or d.limits)}
+
+
+def op_diff(src: Source, o: argparse.Namespace, r: Result) -> None:
+    if o.b:
+        b_ref, b_sha = src.resolve_ref(o.b)
+    else:
+        m = src.meta()
+        b_ref, b_sha = m.ref, m.sha
+    a_ref, a_sha = src.resolve_ref(o.a)
+    d = src.compare(a_sha, b_sha, o.three_dot, o)
+    r.sha, r.ref = b_sha, f"{a_ref}{'...' if o.three_dot else '..'}{b_ref}"
+    if src.remote and d.patch is not None and o.context != DEFAULT_CONTEXT:
+        note = f"(remote diff has {DEFAULT_CONTEXT} lines of context; -U {o.context} cannot be met)"
+        r.header_note = note
+        r.notes.append(note)
+    emit_diff(o, r, d, [], {"a": a_sha, "b": b_sha, "a_ref": a_ref, "b_ref": b_ref, "three_dot": o.three_dot,
+                            "merge_base": d.merge_base})
+
+
+def op_show(src: Source, o: argparse.Namespace, r: Result) -> None:
+    ref, d = src.show(o.target, o)
+    h = d.header
+    r.sha, r.ref = h["sha"], ref
+    head = [f"commit {h['sha']}", f"Author: {h['author']} <{h['email']}>", f"Date:   {h['date']}", "",
+            f"    {h['subject']}"]
+    if h["body"]:
+        head += [""] + [f"    {ln}".rstrip() for ln in h["body"].split("\n")]
+    emit_diff(o, r, d, head, {**h})
+
+
 def op_schema(src: Source, o: argparse.Namespace, r: Result) -> None:
     rows = SchemaWalker(src.read, o.path).flatten()
     # an incomplete walk must stay visible however the rows are filtered
@@ -1012,7 +1345,8 @@ def op_schema(src: Source, o: argparse.Namespace, r: Result) -> None:
 
 
 OPS: dict[str, Callable[[Source, argparse.Namespace, Result], None]] = {
-    "grep": op_grep, "cat": op_cat, "tree": op_tree, "log": op_log, "head": op_head, "schema": op_schema}
+    "grep": op_grep, "cat": op_cat, "tree": op_tree, "log": op_log, "head": op_head, "schema": op_schema,
+    "diff": op_diff, "show": op_show}
 
 
 def process(spec: Spec, g: argparse.Namespace, o: argparse.Namespace, op: str) -> Result:
@@ -1024,8 +1358,9 @@ def process(spec: Spec, g: argparse.Namespace, o: argparse.Namespace, op: str) -
         else:
             src = RemoteSource(spec.owner, spec.name, g.ref)
         r.remote = src.remote
-        m = src.meta()
-        r.sha, r.ref = m.sha, m.ref
+        if op not in SELF_RESOLVING:
+            m = src.meta()
+            r.sha, r.ref = m.sha, m.ref
         OPS[op](src, o, r)
     except PatternError as e:
         r.bad_pattern = str(e)
@@ -1047,7 +1382,7 @@ def render(r: Result) -> list[str]:
 def as_json(r: Result) -> dict[str, Any]:
     d: dict[str, Any] = {"repo": r.label, "ref": r.ref or None, "sha": r.sha or None, "remote": r.remote,
                          "op": r.op}
-    empty: Any = {} if r.op == "head" else []
+    empty: Any = {} if r.op in OBJECT_PAYLOAD else []
     d[PAYLOAD_KEY[r.op]] = r.payload if r.error is None and r.payload is not None else empty
     d["notes"] = r.notes
     d["error"] = r.error
@@ -1086,7 +1421,27 @@ def op_parsers() -> dict[str, Parser]:
     p.add_argument("path")
     p.add_argument("--required", action="store_true")
     mk("head")
+    p = mk("diff")
+    p.add_argument("spec")
+    p.add_argument("--stat", action="store_true")
+    p.add_argument("--name-only", dest="name_only", action="store_true")
+    p.add_argument("-U", dest="context", type=int, default=DEFAULT_CONTEXT)
+    p.add_argument("--max", type=int, default=DEFAULT_MAX)
+    p = mk("show")
+    p.add_argument("target")
+    p.add_argument("--stat", action="store_true")
+    p.add_argument("--name-only", dest="name_only", action="store_true")
+    p.add_argument("--max", type=int, default=DEFAULT_MAX)
     return ps
+
+
+def split_range(spec: str) -> tuple[str, str, bool]:
+    """`A`, `A..B` or `A...B` as (A, B or "" for the default, three-dot)."""
+    if "..." in spec:
+        a, _, b = spec.partition("...")
+        return a, b, True
+    a, _, b = spec.partition("..")
+    return a, b, False
 
 
 def parse_op(argv: list[str]) -> tuple[str, argparse.Namespace]:
@@ -1095,8 +1450,34 @@ def parse_op(argv: list[str]) -> tuple[str, argparse.Namespace]:
     ps = op_parsers()
     op = argv[0]
     if op not in ps:
-        raise UsageError(f"unknown operation {op!r} (grep, cat, tree, log, schema, head)")
-    o = ps[op].parse_intermixed_args(argv[1:])
+        raise UsageError(f"unknown operation {op!r} (grep, cat, tree, log, schema, head, diff, show)")
+    rest, paths = argv[1:], []
+    if op in ("diff", "show") and "--" in rest:  # the PATHs after a second `--`, as in git
+        cut = rest.index("--")
+        rest, paths = rest[:cut], rest[cut + 1:]
+    o = ps[op].parse_intermixed_args(rest)
+    if op in ("diff", "show"):
+        o.paths = paths
+        if o.stat and o.name_only:
+            raise UsageError("--stat and --name-only cannot be used together")
+        if o.max < 1:
+            raise UsageError("--max must be at least 1")
+        if any(not x for x in paths):
+            raise UsageError(f"{op}: an empty PATH")
+    if op == "diff":
+        o.a, o.b, o.three_dot = split_range(o.spec)
+        if not o.a:
+            raise UsageError("diff needs a first ref: diff A, diff A..B or diff A...B")
+        if ".." in o.b:
+            raise UsageError(f"bad range {o.spec!r} (want A, A..B or A...B)")
+        if o.a.startswith("-") or o.b.startswith("-"):
+            raise UsageError(f"bad ref in {o.spec!r}")
+        if o.context < 0:
+            raise UsageError("-U must be 0 or more")
+    elif op == "show":
+        o.context = DEFAULT_CONTEXT
+        if o.target.startswith("-"):
+            raise UsageError(f"bad ref {o.target!r}")
     if op == "grep":
         o.max_given = o.max is not None
         if o.max is None:
@@ -1158,7 +1539,7 @@ def main(argv: list[str]) -> int:
     except UsageError as e:
         print(f"repo-peek: {e}", file=sys.stderr)
         print("usage: repo-peek [-C GITROOT] [--ref REF] [--no-fetch] [--json] REPO... -- "
-              "grep|cat|tree|log|schema|head [args]   (repo-peek -h for details)", file=sys.stderr)
+              "grep|cat|tree|log|schema|head|diff|show [args]   (repo-peek -h for details)", file=sys.stderr)
         return 3
     except (Unreadable, OSError) as e:  # an unreadable root, or git missing while matching origins
         print(f"repo-peek: {first_line(str(e)) or type(e).__name__}", file=sys.stderr)
