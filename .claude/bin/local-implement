@@ -118,7 +118,7 @@
 #              With a run id: remove that run's containers, volumes, host temp dir and lock (refuses a live run).
 #              With --cache <repo root>: remove that repo's shared li-cache-* volume (refuses while any run is live).
 #   --build    Build local-implement:<digest> from ~/.claude/sandbox/local-implement/ plus fresh copies of
-#              bin/{repo-gate,mutation-probe,vet-diff,redos-scan} and rules/*.md, then record the image in
+#              bin/{repo-gate,mutation-probe,vet-diff,redos-scan,java-select} and rules/*.md, then record the image in
 #              ~/.claude/state/local-implement/image.json. The copies live in a temporary build context.
 #   --probe    p0 containment (from a stage-B-shaped and a stage-G-shaped container); p1 parity record writer
 #              (stage A and A' on --repo, then the host's repo-gate; or two result files via --sandbox-gate and
@@ -193,6 +193,11 @@ ALLOW_HOSTS="registry.npmjs.org,fullbay-851725176053.d.codeartifact.us-west-2.am
 # LI_PATH repeats the PATH in the Dockerfile's ENV on purpose: every stage passes `-e PATH=` explicitly, so a
 # change of the image's PATH cannot silently change what a stage sees. `--probe p0` fails when the two differ.
 LI_PATH=/opt/java/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# LI_JAVA_HOME: the JAVA_HOME (and the first PATH entry's root) every stage container gets. The image's JDK 21 unless the seeded
+# tree needs Gradle itself on JDK 25 (li_jdk_pick, run once per run in stage A). Only these two container paths ever land here:
+# java-select is asked for the LEVEL alone, never for a host JDK path.
+LI_JAVA_HOME=/opt/java
+LI_JDK25_HOME=/usr/lib/jvm/temurin-25
 RUN_ID_RE='(prb-)?[0-9]{8}T[0-9]{6}-[0-9a-f]{4}'
 MODEL_ID_CHARS='[A-Za-z0-9._:/@-]'
 
@@ -556,10 +561,10 @@ li_common_flags() {
 # never under the 512 MB tmpfs home. Sets LI_ENV. The .npmrc dummies (4.3-g) depend on the tree: L1b adds them.
 li_stage_env() {
   LI_ENV=(-e HOME=/home/impl
-    -e "PATH=$LI_PATH"
+    -e "PATH=$LI_JAVA_HOME/bin:${LI_PATH#/opt/java/bin:}"
     -e LANG=C.UTF-8
     -e CI=true
-    -e JAVA_HOME=/opt/java
+    -e "JAVA_HOME=$LI_JAVA_HOME"
     -e GRADLE_USER_HOME=/cache/gradle
     -e npm_config_store_dir=/cache/pnpm-store
     -e XDG_CACHE_HOME=/cache/xdg
@@ -567,6 +572,19 @@ li_stage_env() {
     # git refuses a repository owned by someone else ("dubious ownership"). The tree is the sandbox's own, so every git
     # in every stage is told to trust it. Command-scope config (GIT_CONFIG_COUNT), so no file is written anywhere.
     -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e "GIT_CONFIG_VALUE_0=*")
+}
+
+# li_jdk_pick <seeded tree>: sets LI_JAVA_HOME for the run (every li_stage_env after it). java-select decides the level from the
+# tree (the same choice repo-gate and the stage scripts make inside the container); this maps 25 to the image's JDK 25 and
+# anything else (21, no Gradle project, java-select missing or failing) to the image's JDK 21. It is asked with --print-level, so
+# the host's own JDKs are never consulted and no host path can reach a container environment.
+li_jdk_pick() {
+  local lvl=""
+  LI_JAVA_HOME=/opt/java
+  if [ -x "$BIN_DIR/java-select" ]; then lvl=$("$BIN_DIR/java-select" --print-level "$1" < /dev/null) || lvl=""; fi
+  case $lvl in
+    25) LI_JAVA_HOME=$LI_JDK25_HOME; log "JDK: the seeded tree needs Gradle on JDK 25: the stages get JAVA_HOME=$LI_JAVA_HOME" ;;
+  esac
 }
 
 # Extra environment for the model stage (stage B, 4.3-d): a dummy key, the proxy URL, the model id in every
@@ -1230,7 +1248,7 @@ cmd_build() {
   for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token; do
     [ -f "$CTX_DIR/$f" ] || die "build context file missing: $CTX_DIR/$f"
   done
-  for f in repo-gate mutation-probe vet-diff redos-scan; do
+  for f in repo-gate mutation-probe vet-diff redos-scan java-select; do
     [ -f "$BIN_DIR/$f" ] || die "cannot stage $BIN_DIR/$f"
   done
   mkdir -p "$STATE_DIR"
@@ -1240,7 +1258,7 @@ cmd_build() {
   trap "rm -rf '$tmpbuild'" EXIT
   for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token; do cp -p "$CTX_DIR/$f" "$ctx/$f"; done
   mkdir -p "$ctx/stage/bin" "$ctx/stage/rules"
-  for f in repo-gate mutation-probe vet-diff redos-scan; do cp -p "$BIN_DIR/$f" "$ctx/stage/bin/$f"; done
+  for f in repo-gate mutation-probe vet-diff redos-scan java-select; do cp -p "$BIN_DIR/$f" "$ctx/stage/bin/$f"; done
   [ ! -e "$ctx/stage/bin/ca-token" ] || die "stage/bin/ca-token must not exist (the image gets the offline stub)"
   for f in "$CLAUDE_DIR"/rules/*.md; do [ -f "$f" ] && cp -p "$f" "$ctx/stage/rules/"; done
   built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -3261,6 +3279,10 @@ if [ -f package.json ]; then
   fi
 fi
 if [ -f gradlew ] && { [ -f build.gradle ] || [ -f build.gradle.kts ]; }; then
+  # The JDK Gradle itself runs on is chosen per repo by java-select (the one repo-gate uses): 25 for a Java 25 source level on
+  # Gradle 9.1+, else 21 (JAVA_HOME's default). It covers the prefetch, the base build and the clean below. Its warnings go to the log.
+  JH=$(/opt/claude/bin/java-select /work 2>>"$LOG") || JH=""
+  if [ -n "$JH" ]; then export JAVA_HOME="$JH" PATH="$JH/bin:$PATH"; echo "java-select: JAVA_HOME=$JH" >>"$LOG"; fi
   step gradle-prefetch
   ./gradlew $G -I /opt/claude/gradle/prefetch.gradle liPrefetch >>"$LOG" 2>&1 || fail install "gradle liPrefetch failed"
   if grep -Eqs 'spotless' build.gradle build.gradle.kts; then T="spotlessCheck build"; else T=build; fi
@@ -3554,6 +3576,9 @@ exec 3>&2
   echo "LI-GATE-RC $?" >&3
   if [ -n "${LI_PROBE_CMD:-}" ]; then
     echo "---- probe ----"
+    # The probe runs the caller's own Gradle command (./gradlew ... --tests): it gets the same per-repo JDK repo-gate chose above.
+    JH=$(/opt/claude/bin/java-select /work 2>/dev/null) || JH=""
+    if [ -n "$JH" ]; then export JAVA_HOME="$JH" PATH="$JH/bin:$PATH"; fi
     timeout "${LI_GATE_TIMEOUT:-1500}" bash -c "$LI_PROBE_CMD" < /dev/null 2>&1 3>&-
     echo "LI-PROBE-RC $?" >&3
   fi
@@ -4215,6 +4240,7 @@ li_stage_A() {
   docker volume inspect "$LI_CACHE_VOL" >/dev/null 2>&1 || docker volume create --label li.role=cache "$LI_CACHE_VOL" >/dev/null || die "cannot create $LI_CACHE_VOL"
   li_npmrc_vars "$LI_RUN_TMP/seed"
   if [ -f "$LI_RUN_TMP/seed/gradlew" ]; then LI_GRADLE_REPO=1; else LI_GRADLE_REPO=0; fi
+  li_jdk_pick "$LI_RUN_TMP/seed"
   li_tokens_collect
   li_tok_envfile; envf=$TMPF
   li_stage_env; li_proxy_env; li_dummy_env A

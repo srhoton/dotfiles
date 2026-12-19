@@ -25,6 +25,12 @@ unset ORG_GRADLE_PROJECT_codeartifactToken AWS_CODEARTIFACT_TOKEN REPO_GATE_CA_T
 mkdir -p "$WORK/gradle-home"
 export GRADLE_USER_HOME="$WORK/gradle-home"
 
+# java-select decides which JDK Gradle runs on, and the real one looks at the machine's JDKs: every case below runs
+# with a java-select that prints nothing (leave the environment alone) unless it says otherwise (section 12c).
+printf '#!/bin/bash\nexit 0\n' > "$WORK/no-java-select"; chmod +x "$WORK/no-java-select"
+export REPO_GATE_JAVA_SELECT="$WORK/no-java-select"
+unset JAVA_HOME JAVA_SELECT_JDK21 JAVA_SELECT_JDK25
+
 ok()  { PASS=$((PASS + 1)); echo "PASS  $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL  $1"; echo "      $2"; echo "$OUT" | sed 's/^/      | /' | head -40; }
 
@@ -1050,6 +1056,83 @@ assert_eq "ca node stale lockfile, ca-token failing - exit 1" 1 "$RC"
 assert_has "ca node stale lockfile - INSTALL FAIL with the login hint" "aws sso login --profile fake-profile/Test"
 assert_has "ca node stale lockfile - INSTALL FAIL line" "node INSTALL FAIL"
 assert_eq "ca node stale lockfile - ca-token invoked once" "ca-token --env npm" "$(cat "$WORK/ca-calls-ca_ns.log" 2>/dev/null)"
+
+# ---- 12c. the JDK Gradle runs on (java-select) -----------------------------------------
+# The REAL java-select, with fake JDK directories for both levels. The gradlew stub records the JAVA_HOME it was
+# given and the first PATH entry.
+JSEL="$HERE/../java-select"
+JDK21="$WORK/jdk21"; JDK25="$WORK/jdk25"
+for j in "$JDK21" "$JDK25"; do mkdir -p "$j/bin"; printf '#!/bin/sh\nexit 0\n' > "$j/bin/java"; chmod +x "$j/bin/java"; done
+jdk_repo() { # name wrapper-version build-file-body
+  local d; d=$(newrepo "$1")
+  mkdir -p "$d/gradle/wrapper"
+  printf 'distributionUrl=https\\://services.gradle.org/distributions/gradle-%s-bin.zip\n' "$2" > "$d/gradle/wrapper/gradle-wrapper.properties"
+  printf '%s\n' "$3" > "$d/build.gradle"
+  stub "$d/gradlew" <<'EOF'
+#!/bin/bash
+echo "gradlew $*" >> "$STUB_LOG"
+{ echo "JAVA_HOME=${JAVA_HOME-<unset>}"; echo "PATH0=${PATH%%:*}"; } > "$STUB_ENV_FILE"
+mkdir -p build/test-results/test
+echo '<testsuite name="x.JdkTest" tests="2" skipped="0" failures="0" errors="0"/>' > build/test-results/test/TEST-x.JdkTest.xml
+exit "${STUB_GRADLE_RC:-0}"
+EOF
+}
+# run_jdk NAME [args...] : run_gate with the real java-select and the fake JDKs
+run_jdk() {
+  local name=$1; shift
+  STUB_ENV_FILE="$WORK/jdk-env-$name.txt" REPO_GATE_JAVA_SELECT="$JSEL" JAVA_SELECT_JDK21="$JDK21" JAVA_SELECT_JDK25="$JDK25" run_gate "$name" "$@"
+}
+
+jdk_repo j25 9.8.1 "sourceCompatibility = JavaVersion.VERSION_25"
+run_jdk j25
+assert_eq "jdk 25 - exit 0" 0 "$RC"
+assert_has "jdk 25 - BUILD PASS names the JDK" "gradle BUILD PASS (0s) 2 tests, 0 failures, 0 errors, 0 skipped (JDK 25)"
+assert_file_has "jdk 25 - gradlew got JAVA_HOME of JDK 25" "$WORK/jdk-env-j25.txt" "JAVA_HOME=$JDK25"
+assert_file_has "jdk 25 - its bin is first on PATH" "$WORK/jdk-env-j25.txt" "PATH0=$JDK25/bin"
+
+jdk_repo j21 9.8.1 "java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }"
+run_jdk j21
+assert_has "jdk 21 (toolchain-only 25) - BUILD PASS names the JDK" "skipped (JDK 21)"
+assert_file_has "jdk 21 - gradlew got JAVA_HOME of JDK 21" "$WORK/jdk-env-j21.txt" "JAVA_HOME=$JDK21"
+
+jdk_repo j8 8.14.5 "sourceCompatibility = JavaVersion.VERSION_25"
+run_jdk j8
+assert_has "jdk 8.x wrapper with a 25 level - falls back to JDK 21" "skipped (JDK 21)"
+assert_has "jdk 8.x wrapper with a 25 level - java-select's warning reaches stderr" "cannot run on JDK 25"
+assert_file_has "jdk 8.x wrapper - gradlew got JAVA_HOME of JDK 21" "$WORK/jdk-env-j8.txt" "JAVA_HOME=$JDK21"
+
+# the inherited JAVA_HOME already is the choice: Gradle still gets it, and the line says nothing about it
+jdk_repo jsame 9.8.1 "sourceCompatibility = JavaVersion.VERSION_25"
+JAVA_HOME="$JDK25" run_jdk jsame
+assert_has "jdk same as inherited - BUILD PASS" "gradle BUILD PASS"
+assert_lacks "jdk same as inherited - no JDK note" "(JDK "
+assert_file_has "jdk same as inherited - gradlew got that JAVA_HOME" "$WORK/jdk-env-jsame.txt" "JAVA_HOME=$JDK25"
+
+# a different inherited JAVA_HOME is replaced for the Gradle run only
+jdk_repo jdiff 9.8.1 "plugins { id 'java' }"
+JAVA_HOME="$WORK/inherited" run_jdk jdiff
+assert_has "jdk differs from inherited - noted" "skipped (JDK 21)"
+assert_file_has "jdk differs from inherited - gradlew got the chosen one" "$WORK/jdk-env-jdiff.txt" "JAVA_HOME=$JDK21"
+
+# a failing build carries the note too
+jdk_repo jfail 9.8.1 "sourceCompatibility = JavaVersion.VERSION_25"
+STUB_GRADLE_RC=1 run_jdk jfail
+assert_eq "jdk failing build - exit 1" 1 "$RC"
+assert_has "jdk failing build - FAIL line has exit and JDK" ", exit 1 (JDK 25)"
+
+# java-select finds no JDK: the environment is left alone, the warning is visible
+jdk_repo jnone 9.8.1 "sourceCompatibility = JavaVersion.VERSION_25"
+JAVA_HOME="$WORK/inherited" STUB_ENV_FILE="$WORK/jdk-env-jnone.txt" REPO_GATE_JAVA_SELECT="$JSEL" JAVA_SELECT_JDK21="$JDK21" JAVA_SELECT_JDK25="$WORK/nope" run_gate jnone
+assert_eq "jdk not found - exit 0" 0 "$RC"
+assert_has "jdk not found - warning on stderr" "no JDK 25 found"
+assert_lacks "jdk not found - no JDK note" "(JDK "
+assert_file_has "jdk not found - gradlew got the inherited JAVA_HOME" "$WORK/jdk-env-jnone.txt" "JAVA_HOME=$WORK/inherited"
+
+# a missing or non-executable java-select changes nothing
+jdk_repo jmiss 9.8.1 "sourceCompatibility = JavaVersion.VERSION_25"
+STUB_ENV_FILE="$WORK/jdk-env-jmiss.txt" REPO_GATE_JAVA_SELECT="$WORK/no-such-java-select" run_gate jmiss
+assert_eq "no java-select - exit 0" 0 "$RC"
+assert_file_has "no java-select - gradlew env untouched" "$WORK/jdk-env-jmiss.txt" "JAVA_HOME=<unset>"
 
 # ---- 13. usage / non-project ----------------------------------------------------
 newrepo empty >/dev/null; echo hi > "$WORK/empty/README.md"

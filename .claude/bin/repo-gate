@@ -38,6 +38,10 @@
 #   gradle     gradlew + build.gradle[.kts]. BUILD = ./gradlew [spotlessApply] build
 #              (spotlessApply REFORMATS source files in the working tree);
 #              counts and failing tests come from build/test-results XML.
+#              Gradle runs on the JDK the sibling `java-select` picks for the
+#              repo (21, or 25 for a Java 25 source level on Gradle 9.1+): its
+#              JAVA_HOME and bin/ go in front for that run, and the BUILD detail
+#              says `(JDK n)` when it differs from the inherited JAVA_HOME.
 #              If ORG_GRADLE_PROJECT_codeartifactToken is unset, no
 #              `codeartifactToken=` is set in $GRADLE_USER_HOME/gradle.properties
 #              (default ~/.gradle) or the project's gradle.properties, and the
@@ -74,6 +78,7 @@
 #   REPO_GATE_FAKE_BIN   directory prepended to PATH (stub pnpm/mise/jest/...)
 #   REPO_GATE_VET_DIFF   path to use instead of the sibling vet-diff
 #   REPO_GATE_CA_TOKEN   path to use instead of the sibling ca-token
+#   REPO_GATE_JAVA_SELECT path to use instead of the sibling java-select
 #
 set -uo pipefail
 
@@ -520,6 +525,17 @@ run_gradle() {
     fi
     GRADLE_CA_SET=1
   fi
+  # The JDK Gradle itself runs on, chosen per repo by java-select (stdout "<level> <JAVA_HOME>", or nothing to leave
+  # the environment alone; its warnings go to our stderr). Set for this one run via env(1), so nothing leaks.
+  local jdk_note="" sel="${REPO_GATE_JAVA_SELECT:-$SELF_DIR/java-select}" jdk_pick="" jdk_level="" jdk_home=""
+  if [ -x "$sel" ]; then
+    jdk_pick="$("$sel" --with-level "$ROOT" < /dev/null)" || jdk_pick=""
+    jdk_level="${jdk_pick%% *}"; jdk_home="${jdk_pick#* }"
+    if [ -n "$jdk_pick" ] && [ "$jdk_level" != "$jdk_pick" ] && [ -n "$jdk_home" ]; then
+      cmd=(env "JAVA_HOME=$jdk_home" "PATH=$jdk_home/bin:$PATH" "${cmd[@]}")
+      if [ "$jdk_home" != "${JAVA_HOME:-}" ]; then jdk_note=" (JDK $jdk_level)"; fi
+    fi
+  fi
   make_marker "$marker"
   run_cmd gradle BUILD "${cmd[@]}"
   local build_rc=$RC build_secs=$SECS build_log=$LOG
@@ -550,7 +566,7 @@ run_gradle() {
   fi
   local bad=$(( ${f:-0} + ${e:-0} + ${u:-0} ))
   if [ "$build_rc" -eq 0 ] && [ "$bad" -eq 0 ]; then
-    emit gradle BUILD PASS "$build_secs" "$detail"
+    emit gradle BUILD PASS "$build_secs" "$detail$jdk_note"
     return
   fi
   if [ ! -s "$ex" ]; then
@@ -558,7 +574,7 @@ run_gradle() {
     [ -s "$ex" ] || tail -20 "$build_log" > "$ex"
   fi
   [ "$build_rc" -eq 0 ] || detail="$detail, exit $build_rc"
-  emit gradle BUILD FAIL "$build_secs" "$detail" "$ex"
+  emit gradle BUILD FAIL "$build_secs" "$detail$jdk_note" "$ex"
 }
 
 # ---- Go ----------------------------------------------------------------------

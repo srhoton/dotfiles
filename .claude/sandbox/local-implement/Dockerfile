@@ -1,5 +1,5 @@
 # local-implement sandbox image. Built by `local-implement --build`, which copies this directory into a
-# temporary build context and adds stage/bin (fresh copies of repo-gate, mutation-probe, vet-diff and the
+# temporary build context and adds stage/bin (fresh copies of repo-gate, mutation-probe, vet-diff, java-select and the
 # redos-scan sibling vet-diff resolves) and stage/rules (rules/*.md). Nothing in stage/ lives in the repo.
 FROM debian:stable-slim@sha256:a64d9dbf633e2a2503afac76be521dc25d9b5765150b30d31a3914d4ae969cab
 
