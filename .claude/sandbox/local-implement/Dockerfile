@@ -9,6 +9,11 @@ ARG CLAUDE_VERSION=2.1.330
 ARG TERRAFORM_VERSION=1.9.0
 ARG TEMURIN_TAG=jdk-21.0.8%2B9
 ARG TEMURIN_VERSION=21.0.8_9
+# A second JDK for Gradle's Java toolchains: 22 repos set `languageVersion = 25`, and the sandbox stages that run the
+# build are offline, so toolchain auto-provisioning can never fetch it. JDK 21 stays JAVA_HOME (the Gradle daemon JVM);
+# this one is only found by Gradle's toolchain auto-detection (see the install comment below).
+ARG TEMURIN25_TAG=jdk-25.0.5.1%2B2
+ARG TEMURIN25_VERSION=25.0.5.1_2
 # Pinned digests of what the pinned versions download (L5). Node: SHASUMS256.txt of v22.19.0. Terraform: the
 # terraform_1.9.0_SHA256SUMS file. npm: `npm view <pkg>@<version> dist.integrity`. A version bump changes all of
 # them; the build fails on a mismatch instead of installing an unverified binary. (The JDK digest comes from the
@@ -30,7 +35,10 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates curl git ripgrep unzip xz-utils tini python3 jq procps \
  && rm -rf /var/lib/apt/lists/*
 
-# Temurin 21, Node, Terraform: pinned versions, one architecture switch.
+# Temurin 21 (JAVA_HOME, /opt/java), Temurin 25 (/usr/lib/jvm/temurin-25), Node, Terraform: pinned versions, one
+# architecture switch. JDK 25 sits in /usr/lib/jvm because Gradle's Linux toolchain auto-detection scans the
+# subdirectories of /usr/lib/jvm in every Gradle invocation (no env var, property or per-stage setting needed, so
+# stages A, B, D and G all find it alike). It is not on PATH and not JAVA_HOME.
 RUN set -eux; \
     deb_arch="$(dpkg --print-architecture)"; \
     case "$deb_arch" in \
@@ -43,6 +51,12 @@ RUN set -eux; \
     curl -fsSLo "/tmp/${jdk_file}" "$jdk_url"; \
     curl -fsSL "${jdk_url}.sha256.txt" | awk '{print $1 "  /tmp/'"${jdk_file}"'"}' | sha256sum -c -; \
     mkdir -p /opt/java; tar -xzf "/tmp/${jdk_file}" -C /opt/java --strip-components=1; rm -f "/tmp/${jdk_file}"; \
+    jdk25_file="OpenJDK25U-jdk_${jdk_arch}_linux_hotspot_${TEMURIN25_VERSION}.tar.gz"; \
+    jdk25_url="https://github.com/adoptium/temurin25-binaries/releases/download/${TEMURIN25_TAG}/${jdk25_file}"; \
+    curl -fsSLo "/tmp/${jdk25_file}" "$jdk25_url"; \
+    curl -fsSL "${jdk25_url}.sha256.txt" | awk '{print $1 "  /tmp/'"${jdk25_file}"'"}' | sha256sum -c -; \
+    mkdir -p /usr/lib/jvm/temurin-25; tar -xzf "/tmp/${jdk25_file}" -C /usr/lib/jvm/temurin-25 --strip-components=1; rm -f "/tmp/${jdk25_file}"; \
+    test -x /usr/lib/jvm/temurin-25/bin/javac; \
     curl -fsSLo /tmp/node.tar.xz "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-${node_arch}.tar.xz"; \
     echo "${node_sha}  /tmp/node.tar.xz" | sha256sum -c -; \
     tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1; rm -f /tmp/node.tar.xz; \

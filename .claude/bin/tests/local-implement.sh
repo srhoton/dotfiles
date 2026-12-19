@@ -1944,9 +1944,14 @@ done
 has "L5: the Node tarball is verified before it is extracted" "$DF" '"${node_sha}  /tmp/node.tar.xz" | sha256sum -c -'
 has "L5: the Terraform zip is verified before it is unzipped" "$DF" '"${tf_sha}  /tmp/tf.zip" | sha256sum -c -'
 has "L5: the JDK is still verified" "$DF" 'sha256sum -c -'
+has "JDK25: the Temurin 25 tarball is verified against the release's .sha256.txt before it is extracted" "$DF" '"${jdk25_url}.sha256.txt" | awk '
+has "JDK25: it is extracted into /usr/lib/jvm/temurin-25, where Gradle's toolchain auto-detection looks" "$DF" 'tar -xzf "/tmp/${jdk25_file}" -C /usr/lib/jvm/temurin-25 --strip-components=1'
+has "JDK25: the build fails if the extracted tree has no javac" "$DF" 'test -x /usr/lib/jvm/temurin-25/bin/javac'
 has "L5: pnpm is installed at an exact version from a verified tarball" "$DF" 'pnpm-${PNPM_VERSION}.tgz'
 has "L5: claude-code is installed at an exact version from a verified tarball" "$DF" 'anthropic-ai-claude-code-${CLAUDE_VERSION}.tgz'
 }
+check "JDK25: the tag and version ARGs are a GA release (jdk-25.x tag, no -ea)" bash -c "grep -Eq '^ARG TEMURIN25_TAG=jdk-25[0-9.]*%2B[0-9]+\$' '$REAL_CTX/Dockerfile' && grep -Eq '^ARG TEMURIN25_VERSION=25[0-9.]*_[0-9]+\$' '$REAL_CTX/Dockerfile'"
+check "JDK25: JDK 21 stays JAVA_HOME and first on PATH (the Gradle daemon JVM)" bash -c "grep -Eq 'JAVA_HOME=/opt/java' '$REAL_CTX/Dockerfile' && grep -Eq 'PATH=/opt/java/bin:' '$REAL_CTX/Dockerfile' && ! grep -Eq 'JAVA_HOME=/usr/lib/jvm' '$REAL_CTX/Dockerfile'"
 check "L5: no global npm install of anything but the verified local tarballs" bash -c "! grep -E 'npm install -g +[^\"]' '$REAL_CTX/Dockerfile'"
 check "L5: no curl piped into a shell or tar" bash -c "! grep -E 'curl[^;]*[|] *(ba)?sh([ ;]|\$)|curl[^;]*[|] *tar' '$REAL_CTX/Dockerfile'"
 check "M5: /work /cache /in are made writable by both stage users (1777)" grep -Eq 'chmod 1777 /work /cache /in' "$REAL_CTX/Dockerfile"
