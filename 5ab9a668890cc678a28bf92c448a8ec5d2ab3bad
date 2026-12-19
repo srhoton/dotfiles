@@ -1,0 +1,1 @@
+Fix round 2 for the confirmation review findings (0 CRITICAL/HIGH; MEDIUM: missing fallback in agent briefs, inline repo-peek syntax, unconditioned republish on re-run).

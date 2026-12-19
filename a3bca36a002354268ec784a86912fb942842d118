@@ -1,0 +1,1 @@
+bash -n clean. fb-repo-sync -n into an empty scratch dir lists all 6 sch- repos as WOULD-CLONE (mig-sch-* already matched by mig-). No test suite exists for fb-repo-sync.

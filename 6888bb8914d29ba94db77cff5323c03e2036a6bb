@@ -1,0 +1,8 @@
+Session prompts (verbatim):
+1. "Ok now, can you review my session history, and suggest processes or prompts that could be converted to a script?"
+2. Plan approved (ExitPlanMode): build candidate 1, dotfiles-sync.
+3. "where is the testing at"
+
+Plan: ~/.claude/plans/i-want-to-work-temporal-riddle.md (ranked script and prompt candidates from 30 days of transcripts).
+Live dry run against the real ~/.claude found a live-only README edit (prospect-trace) that a plain sync would overwrite; that led to the three-way guard.
+Reviews: ~/.claude/scratch/dotfiles/review-20261206T211853Z.md and the two later rounds; fix cap (2) reached.

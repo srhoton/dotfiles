@@ -1,0 +1,5 @@
+Session prompts:
+- ok, what would be required to get the terraform work functional with the local setup?
+- We're not going to get that token that can access that registry. The way to validate the terraform is to create a PR and run that PR through Harness. Can we focus the local work on getting it to that PR?
+- (approved the revised plan: per-directory deferral, fmt required, protected additions, Phase 4 CI confirmation)
+- /trueup

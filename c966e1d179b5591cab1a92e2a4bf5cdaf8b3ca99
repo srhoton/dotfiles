@@ -1,0 +1,4 @@
+Tests: repo-peek 425/0 (275 before); the golden of 31 existing-op runs, recorded from the unmodified script, reproduces exactly.
+Mutation probes: 7 mutants (three-dot as two-dot, local branch instead of origin/, truncation dropped, checkout added, GitHub limit lines dropped, ancestor check removed, 404 substring match), all caught.
+Review: review-fanout round 1, 0 CRITICAL/HIGH/MEDIUM; LOWs fixed in one round.
+Live (read-only, wor-work-order-svc): show and diff --stat correct from the clone, same counts via the GitHub path.

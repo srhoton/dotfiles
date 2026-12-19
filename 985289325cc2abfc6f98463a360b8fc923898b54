@@ -1,0 +1,4 @@
+Tests: plan-schedule 692/0, impl-plan-render 199/0, impl-plan-status 261/0; shellcheck clean.
+Live probes 2026-12-09: claude -p has no claude-artifacts MCP (v1 refuted); dontAsk denies non-allowlisted writes; --output-format json is an event array; redirects refused under dontAsk; rex window ls fields label/window_id and close -s match.
+Design review (functional-reviewer): NEEDS_CHANGES, 17 items adopted before code. Code review: 1 HIGH (rex --env) + 3 MEDIUM fixed with probes; v1 review rounds 1-2 also folded in.
+Not yet verified live: the session tab, arm, a real run, the DM from inside the session, the watchdog plist.

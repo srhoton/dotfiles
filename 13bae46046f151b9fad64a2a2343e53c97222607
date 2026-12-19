@@ -1,0 +1,4 @@
+Tests: tests/review-prep.sh 222/0; pr-context 141/0, risk-score 160/0, review-context 99/0 unchanged; shellcheck -x clean.
+Mutation probes: ~63 mutants, all killed (3 first-run survivors closed with new tests).
+Review: review-fanout round 1, 0 CRITICAL/HIGH; 2 MEDIUM + 4 LOW fixed in one round.
+Not run against live GitHub yet.

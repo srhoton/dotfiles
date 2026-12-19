@@ -1,0 +1,5 @@
+Tests: impl-plan-render 169/0, impl-plan-status 261/0.
+Mutation probes: reduction off (4 fail), barycentre off (1), stale dash off (2), depth min (11), title unescaped (9), a11y pre-fix (4).
+Real plans (5) render, no overlaps, all edges rightward; drawn/total edges 44/52, 53/64, 11/13, 17/17, 26/29.
+Review-fanout: 0 CRITICAL/HIGH, 7 LOW; the a11y LOW (role=img over links, no focus style) fixed in-branch.
+Risk 1/5.

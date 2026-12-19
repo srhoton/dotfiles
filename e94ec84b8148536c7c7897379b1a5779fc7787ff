@@ -1,0 +1,4 @@
+Tests: pr-queue-loop 443/0, pr-review-queue 36/0, pr-fix-queue 70/0, rex-env 42/0, pr-fix-queue-classify 50/0; shellcheck -x clean.
+Mutation probes: 21 new + 14 re-applied old mutants on copies, all killed.
+Review: round 1 HIGH (exit 1 = usage error in both real queues, loop never stopped) verified and fixed; round 2 0 CRITICAL/HIGH; 2 fix rounds used (cap reached).
+Implementer used one inline-python edit to the test file in fix round 1 (rule breach, reported); the file was re-reviewed in round 2.

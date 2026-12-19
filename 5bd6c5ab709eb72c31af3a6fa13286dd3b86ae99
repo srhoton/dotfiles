@@ -1,0 +1,2 @@
+Dry run of fb-repo-sync with default specs: 7 adm- WOULD-CLONE lines, nothing cloned.
+tests/prospect-trace.sh: 97 passed, 0 failed. Live and dotfiles prospect-trace identical.

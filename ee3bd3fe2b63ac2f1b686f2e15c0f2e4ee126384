@@ -1,0 +1,11 @@
+Session prompts (verbatim):
+1. "Ok, I want to plan out some additional functionality to the deliver command. Today, when we feature flag something, it often ends up as flags in sherpa/runtime-config.yml. That's fine, but it causes a problem because there has to be a final PR to enable everything. We have feature flag functionality in Harness, that should be exposed in the port mcp (https://fullbay.atlassian.net/wiki/spaces/EN/pages/4383539215/Fullbay+Next+Feature+Flags). What I would like to plan out is using the port mcp to set up the feature flag functionality in deliver instead of using runtime-config.yml."
+2. Plan questions answered: env reach = "Also request stage/demo/prod"; timing = "Phase 4, after PR opens"; no SDK = "Add the SDK in the plan"; handoff = "Create a linked Jira ticket".
+3. Plan approved (ExitPlanMode).
+4. Review cap escalation answered: "Continue fixing".
+5. "apply the three-line fix for the HIGH, run the tests and one more review, then commit with notes, open the dotfiles PR and sync ~/.claude"
+
+Plan: ~/.claude/plans/i-want-to-work-temporal-riddle.md
+Design gate: functional-reviewer NEEDS_CHANGES, 13 amendments folded in before code.
+Review: 6 fanout rounds, 5 fix iterations (2 + 2 granted by "Continue fixing" + the user-requested HIGH fix); reports in ~/.claude/scratch/dotfiles/review-20261206T*.md.
+Live Port checks (read-only): fme_feature_flag title lookup 1 hit / 0 for a made-up name; all 90 flags ACTIVE (archived flags are not synced to Port).

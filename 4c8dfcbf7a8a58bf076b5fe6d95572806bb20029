@@ -1,0 +1,4 @@
+Session prompts:
+- Ok, does review (and the scripts tied to it, like pr-review-queue) use local at all? Can we add it?
+- (chose: /review + /fixit; approved the plan, revised after an adversarial design review)
+- Can you address the fixit issue, then trueup?

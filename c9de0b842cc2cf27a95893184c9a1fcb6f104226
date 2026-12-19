@@ -1,0 +1,5 @@
+Tests: aws-as 349/0; aws-target 103/0; shellcheck clean.
+Review round 1: 1 HIGH verified (abbreviated --prof overrode the injected --profile; reproduced with the real aws-cli 2.44.2 `configure list`: unfixed printed `nonexist-xyz : manual`, fixed exits 3). Fixed with the class (all prefixes, --no-sign-request, config/credentials env files, configure writes).
+Review round 2: 0 CRITICAL/HIGH (one HIGH on test hooks refuted); 2 MEDIUM (alias file, aws login) + LOWs fixed in the final fix round. Fix cap reached: the round-2 fixes were not re-reviewed; covered by 5 mutants and live checks.
+Mutation probes: ~19 mutants across rounds, all caught.
+Live (read-only): aws-as dev -- sts get-caller-identity -> 147997133155; aws-as dev -- login -> exit 3.

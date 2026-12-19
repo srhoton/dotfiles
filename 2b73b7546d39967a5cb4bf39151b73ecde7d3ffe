@@ -1,0 +1,12 @@
+Session prompts (Claude Code), for this change and the investigation that led to it:
+
+1. "Can you pull down them down to this machine? For the local deliver option, the URL should be <tailnet model host>. Test to make sure it works then set up my local env to match that."
+2. "Ok, can you help me understand the local-implement command and when it's needed?"
+3. "ok, re-sync dotfiles one more time - there should be a small change to pick up."
+4. "Ok, I ran that on ~/git/usr-contact-svc and ~/git/mig-usr-mg-fun. Are we good to go then? I keep seeing this: [pasted local-implement output: FALLBACK install: the host has no Gradle distribution gradle-8.9-bin at ~/.gradle/wrapper/dists/...]"
+5. "Ok, can you figure out what the issue is with psp-prospects-svc?"
+6. "Ok, how would I call deliver session to invoke the local functionality?"
+7. "Can you implement ~/.claude/plans/https-fullbay-atlassian-net-browse-grow-declarative-aurora.md?"
+8. /trueup: "ok. Please commit your work, add prompts in this session to the commit via git notes, push it, and using your github cli tool, create a PR. ..."
+
+Verification: bash -n; bin/tests/local-implement.sh default tier 3712 passed / 0 failed; LI_TEST_SECTIONS=deliver 282/0; the new asserts fail (10) with the li_dummy_env change cut out; live gate on a GROW-184 section with a bare ./gradlew probe: GATE OK, probe VALID (it was BASELINE FAIL before). shellcheck not installed, not run.

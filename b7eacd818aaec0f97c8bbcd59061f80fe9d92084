@@ -1,0 +1,3 @@
+Evidence: 30-day transcript usage count (417 files) + history.jsonl; RemoteTrigger list empty; tmux/herdr not running.
+Tests: all 26 bin/tests suites pass (dotfiles-sync 287/0). Mutation probe: herdr-preserving mutant fails the new assertion (284/3).
+Review: review-fanout 1 round, 0 CRITICAL/HIGH, 4 LOW (opencode mirror stale - separate regen; SYNC_DIRS keeps routines on purpose for live delete).
