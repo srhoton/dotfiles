@@ -1,0 +1,202 @@
+#!/bin/bash
+#
+# impl-plan-sync - the whole /impl-plan refresh in one call: score the plan, render the page,
+# say what changed, and stage the files for the one publish call.
+#
+# Usage:
+#   impl-plan-sync PLAN.json [--discover] [--before FILE [--replace-before]] [--live FILE]
+#                  [--stage DIR] [--json]
+#   impl-plan-sync -h|--help
+#
+# It runs, in this order:
+#   1. copies PLAN.json to FILE (--before; default a temp file) BEFORE anything scores it. An
+#      existing --before FILE is kept, not overwritten (one line on stderr says so): on a rerun
+#      it is still the baseline of the first run, so the change table, the change count and
+#      plan-schedule's cross-check keep measuring against the plan as it was. --replace-before
+#      takes a new baseline from the plan as it is now;
+#   2. impl-plan-status PLAN.json [--discover] --write (its stderr is shown as it comes),
+#   3. impl-plan-render PLAN.json --out <the plan's directory>/index.html.
+# PLAN.json is rewritten by step 2 (status, statusWhy, stale, prStates, warnings), and index.html
+# is written next to it. Nothing else is touched except what --before and --stage name.
+#
+# Output (text):
+#   - a change table of the steps whose status differs between the saved copy and the scored
+#     plan (STEP, old -> new, statusWhy), or "no changes"; then impl-plan-status's own counts,
+#     warnings and (with --discover) suggested PRs;
+#   - with --live FILE (the artifact's current index.html, saved by the caller): "page: unchanged"
+#     when FILE is byte-identical to the new index.html, else "page: changed". Without --live the
+#     page is "unknown" and a publish is assumed;
+#   - with --stage DIR: DIR is created, plan.json and index.html are copied into it, and
+#       publish: skip                       when the page is unchanged (publish nothing), else
+#       publish: yes
+#       files: [{"as":"index.html","path":"<abs>"},{"as":"plan.json","path":"<abs>"}]
+#     where the files line is exactly the `files` argument of the claude-artifacts publish_files
+#     tool. DIR may not be the plan's own directory.
+# --json prints one object instead, and nothing else on stdout (a failure of impl-plan-status
+# prints whatever it said to stderr, never to stdout):
+#   {changes:[{id,from,to,why}], page:"unchanged"|"changed"|"unknown", publish:"skip"|"yes"|null,
+#    files:[{as,path}]|null, stale:N, warnings:N, suggestions:[...]}
+#   stale and warnings are counts from the scored plan; publish and files are null without
+#   --stage (and files is null when publish is "skip"); suggestions are --discover's lines.
+#
+# Exit codes: 0 done, 1 impl-plan-status could not read something from gh (the stale steps are
+# marked, and the page and the table are still produced), 2 an invalid plan (impl-plan-status's
+# exit 2: nothing was rendered), a failed render, an unreadable --live file, a --before or
+# --stage path that cannot be used, or a usage error; 3 jq missing.
+#
+# Environment (test hooks): IMPL_PLAN_STATUS_BIN and IMPL_PLAN_RENDER_BIN replace the scripts
+# next to this one. GH (read by impl-plan-status) replaces the gh binary.
+#
+# Tests: bin/tests/impl-plan-tools.sh (IMPL_PLAN_SYNC_BIN runs it against another copy)
+#
+set -uo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")
+HERE=$(cd "$(dirname "$SELF")" && pwd)
+STATUS_BIN="${IMPL_PLAN_STATUS_BIN:-$HERE/impl-plan-status}"
+RENDER_BIN="${IMPL_PLAN_RENDER_BIN:-$HERE/impl-plan-render}"
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
+die() { echo "impl-plan-sync: $1" >&2; exit 2; }
+die_usage() {
+  echo "impl-plan-sync: $1" >&2
+  echo "usage: impl-plan-sync PLAN.json [--discover] [--before FILE [--replace-before]] [--live FILE] [--stage DIR] [--json]" >&2
+  exit 2
+}
+
+PLAN=""; DISCOVER=0; BEFORE=""; REPLACE_BEFORE=0; LIVE=""; STAGE=""; AS_JSON=0; ONLY_POS=0
+need_value() { [ "$2" -ge 2 ] || die_usage "$1 needs a value"; }
+while [ $# -gt 0 ]; do
+  if [ "$ONLY_POS" -eq 1 ]; then
+    [ -z "$PLAN" ] || die_usage "too many arguments: $1"
+    PLAN=$1; shift; continue
+  fi
+  case "$1" in
+    --discover) DISCOVER=1 ;;
+    --json) AS_JSON=1 ;;
+    --before) need_value "$1" $#; BEFORE=$2; shift ;;
+    --replace-before) REPLACE_BEFORE=1 ;;
+    --live) need_value "$1" $#; LIVE=$2; shift ;;
+    --stage) need_value "$1" $#; STAGE=$2; shift ;;
+    -h|--help) usage; exit 0 ;;
+    --) ONLY_POS=1 ;;
+    -*) die_usage "unknown option: $1" ;;
+    *)
+      [ -z "$PLAN" ] || die_usage "too many arguments: $1"
+      PLAN=$1 ;;
+  esac
+  shift
+done
+[ -n "$PLAN" ] || die_usage "expected PLAN.json"
+[ "$REPLACE_BEFORE" -eq 0 ] || [ -n "$BEFORE" ] || die_usage "--replace-before needs --before FILE"
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "impl-plan-sync: jq not found" >&2
+  exit 3
+fi
+
+[ -f "$PLAN" ] && [ -r "$PLAN" ] || die "cannot read $PLAN"
+PLAN_DIR=$(cd "$(dirname "$PLAN")" && pwd -P) || die "cannot resolve the directory of $PLAN"
+PLAN_ABS="$PLAN_DIR/$(basename "$PLAN")"
+INDEX="$PLAN_DIR/index.html"
+if [ -n "$LIVE" ]; then
+  [ -f "$LIVE" ] && [ -r "$LIVE" ] || die "cannot read --live $LIVE"
+fi
+if [ -n "$STAGE" ] && [ -d "$STAGE" ]; then   # checked before anything is scored; created later
+  [ "$(cd "$STAGE" && pwd -P)" != "$PLAN_DIR" ] || die "--stage must not be the plan's own directory ($PLAN_DIR)"
+fi
+
+# 1. the copy taken before anything scores the plan
+TEMP_BEFORE=0
+if [ -z "$BEFORE" ]; then
+  BEFORE=$(mktemp "${TMPDIR:-/tmp}/impl-plan-sync.XXXXXX") || die "cannot create a temp file"
+  TEMP_BEFORE=1
+fi
+OUT_TMP=$(mktemp "${TMPDIR:-/tmp}/impl-plan-sync.out.XXXXXX") || die "cannot create a temp file"
+# shellcheck disable=SC2329  # run by the EXIT trap
+cleanup() {
+  rm -f "$OUT_TMP"
+  [ "$TEMP_BEFORE" -eq 0 ] || rm -f "$BEFORE"
+}
+trap cleanup EXIT
+[ "$(cd "$(dirname "$BEFORE")" 2>/dev/null && pwd -P)/$(basename "$BEFORE")" != "$PLAN_ABS" ] || die "--before must not be the plan itself"
+if [ "$TEMP_BEFORE" -eq 0 ] && [ -e "$BEFORE" ] && [ "$REPLACE_BEFORE" -eq 0 ]; then
+  # A rerun: the file is the baseline of the first run, and PLAN is already scored. Measuring
+  # against the scored plan would report "no changes" and fail plan-schedule's cross-check.
+  echo "impl-plan-sync: keeping the existing --before $BEFORE as the baseline (--replace-before takes a new one)" >&2
+else
+  cp "$PLAN" "$BEFORE" || die "cannot write --before $BEFORE"
+fi
+
+# 2. score (stderr is not captured: the user sees gh failures as they happen)
+STATUS_ARGS=("$PLAN")
+[ "$DISCOVER" -eq 0 ] || STATUS_ARGS+=(--discover)
+STATUS_ARGS+=(--write)
+"$STATUS_BIN" "${STATUS_ARGS[@]}" > "$OUT_TMP"
+STATUS_RC=$?
+case "$STATUS_RC" in
+  0|1) ;;
+  # whatever status printed goes to stderr: with --json stdout carries the one JSON object only
+  2) cat "$OUT_TMP" >&2; exit 2 ;;
+  *) cat "$OUT_TMP" >&2; die "impl-plan-status failed (exit $STATUS_RC)" ;;
+esac
+
+# 3. render
+"$RENDER_BIN" "$PLAN" --out "$INDEX" || die "impl-plan-render failed, so $INDEX is not current"
+
+# ---- what changed ------------------------------------------------------------------------
+CHANGES=$(jq -nc --slurpfile b "$BEFORE" --slurpfile a "$PLAN" '
+  ($b[0].steps | map({key: .id, value: (.status // null)}) | from_entries) as $old
+  | [$a[0].steps[] | select(($old[.id] // null) != (.status // null))
+     | {id, from: ($old[.id] // null), to: (.status // null), why: (.statusWhy // "")}]') \
+  || die "cannot compare $BEFORE with $PLAN"
+COUNTS=$(jq -c '{stale: ([.steps[] | select(.stale == true)] | length), warnings: ((.warnings // []) | length)}' "$PLAN") \
+  || die "cannot read the scored $PLAN"
+SUGGESTIONS=$(awk '/^suggested PRs/{p=1; next} p && /^  - /{sub(/^  - /,""); print; next} {p=0}' "$OUT_TMP" \
+  | jq -R -s -c 'split("\n") | map(select(length > 0))') || die "cannot read the suggestions"
+
+# ---- page and publish --------------------------------------------------------------------
+PAGE=unknown
+if [ -n "$LIVE" ]; then
+  if cmp -s "$LIVE" "$INDEX"; then PAGE=unchanged; else PAGE=changed; fi
+fi
+PUBLISH=""; FILES="null"
+if [ -n "$STAGE" ]; then
+  mkdir -p "$STAGE" || die "cannot create --stage $STAGE"
+  STAGE_ABS=$(cd "$STAGE" && pwd -P) || die "cannot resolve --stage $STAGE"
+  cp "$PLAN" "$STAGE_ABS/plan.json" || die "cannot copy the plan into $STAGE_ABS"
+  cp "$INDEX" "$STAGE_ABS/index.html" || die "cannot copy the page into $STAGE_ABS"
+  if [ "$PAGE" = unchanged ]; then
+    PUBLISH=skip
+  else
+    PUBLISH=yes
+    FILES=$(jq -nc --arg i "$STAGE_ABS/index.html" --arg p "$STAGE_ABS/plan.json" \
+      '[{as: "index.html", path: $i}, {as: "plan.json", path: $p}]')
+  fi
+fi
+
+if [ "$AS_JSON" -eq 1 ]; then
+  jq -n --argjson changes "$CHANGES" --arg page "$PAGE" --arg publish "$PUBLISH" --argjson files "$FILES" \
+    --argjson counts "$COUNTS" --argjson sugg "$SUGGESTIONS" \
+    '{changes: $changes, page: $page, publish: (if $publish == "" then null else $publish end), files: $files,
+      stale: $counts.stale, warnings: $counts.warnings, suggestions: $sugg}'
+  exit "$STATUS_RC"
+fi
+
+printf '%s' "$CHANGES" | jq -r '
+  def pad($n): . + ([range(0; $n - length)] | map(" ") | join(""));
+  if length == 0 then "no changes"
+  else
+    (map([.id, "\(.from // "(none)") -> \(.to // "(none)")", .why])) as $rows
+    | ([["STEP", "CHANGE", "WHY"]] + $rows) as $all
+    | ($all | map(.[0] | length) | max) as $w0
+    | ($all | map(.[1] | length) | max) as $w1
+    | $all[] | "\(.[0] | pad($w0))  \(.[1] | pad($w1))  \(.[2])"
+  end'
+# impl-plan-status's own counts, warnings and suggestions: everything from its "status:" line
+awk '/^status: /{p=1} p' "$OUT_TMP"
+echo "page: $PAGE"
+if [ -n "$PUBLISH" ]; then
+  echo "publish: $PUBLISH"
+  [ "$FILES" = null ] || echo "files: $FILES"
+fi
+exit "$STATUS_RC"

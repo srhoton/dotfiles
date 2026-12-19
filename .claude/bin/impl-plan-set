@@ -1,0 +1,262 @@
+#!/bin/bash
+#
+# impl-plan-set - edit the fields of one step of an /impl-plan plan.json that the model owns,
+# so nobody hand-writes python, jq or an Edit on plan.json.
+#
+# Usage:
+#   impl-plan-set PLAN.json STEP [--note TEXT] [--add-pr owner/repo#N]... [--rm-pr owner/repo#N]...
+#                 [--dep ID]... [--rm-dep ID]... [--approve-gate DATE] [--done true|false] [--dry-run]
+#   impl-plan-set -h|--help
+#
+# Flags (at least one is needed; they combine, removals are applied before additions):
+#   --note TEXT          statusNote := TEXT (an empty TEXT removes the field)
+#   --add-pr REF         append REF (owner/repo#N, the form of the step's prs[]) to prs
+#   --rm-pr REF          remove REF from prs (it must be there)
+#   --dep ID             append ID to dependsOn
+#   --rm-dep ID          remove ID from dependsOn (it must be there)
+#   --approve-gate DATE  designGate.approved := DATE (YYYY-MM-DD); the step must have a required gate
+#   --done true|false    done := the value; the step must be doneWhen "manual"
+#   --dry-run            print the unified diff of the step and write nothing
+#
+# There is deliberately no flag for the fields impl-plan-status owns (status, statusWhy, stale,
+# prStates, warnings): asking for one (--status, --status-why, --stale, --pr-states, --warnings)
+# is refused, exit 2. After a change that affects scoring (prs, dependsOn, the gate, done) run
+# impl-plan-sync PLAN.json to re-score and re-render.
+#
+# Checks, all before anything is written (a failure leaves PLAN.json untouched):
+#   - the plan as it would be written must have the shape lib/impl_plan_shape.jq checks (the one
+#     impl-plan-next uses), which also rejects a dependsOn id that names no step. A plan that is
+#     already invalid is therefore refused too, unless the edit repairs it (--rm-dep of an id
+#     that names no step);
+#   - STEP must exist; a PR ref must look like owner/repo#N and may not already be in the step's
+#     prs (compared without case, the way GitHub does); a dependency may not be added twice,
+#     may not be the step itself, and may not close a dependency cycle (the cycle is printed).
+#     Step ids are compared exactly (a1 and A1 are two steps); PR refs are not.
+# The summary line counts what the edit really added and removed, not how many flags were given.
+# The write is atomic: a temp file in PLAN.json's directory, then mv. The plan's bytes are hashed
+# when read and again just before the mv; if they differ (another writer got in between) nothing
+# is written: "plan changed while editing; rerun", exit 2. The temp file and the --dry-run temp
+# directory are removed on any exit, signals included. The layout is the one
+# impl-plan-status --write produces (2-space indent, key order kept, a final newline); new keys
+# are appended to the step. A change that leaves the plan unchanged prints "no changes" and
+# writes nothing.
+#
+# Exit codes: 0 done (or nothing to change, or --dry-run), 2 anything else: an unreadable or
+# invalid plan, an unknown step, a refused edit, or a usage error; 3 jq missing.
+#
+# Tests: bin/tests/impl-plan-tools.sh (IMPL_PLAN_SET_BIN runs it against another copy).
+# IMPL_PLAN_SET_PRE_MV_HOOK=EXE is a test seam: EXE PLAN runs just before the final hash check.
+#
+set -uo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
+die() { echo "impl-plan-set: $1" >&2; exit 2; }
+die_usage() {
+  echo "impl-plan-set: $1" >&2
+  echo "usage: impl-plan-set PLAN.json STEP [--note TEXT] [--add-pr REF]... [--rm-pr REF]... [--dep ID]... [--rm-dep ID]... [--approve-gate DATE] [--done true|false] [--dry-run]" >&2
+  exit 2
+}
+# realpath-style lookup so a symlinked or PATH-invoked script still finds lib/.
+SHAPE_JQ="$(cd "$(dirname "$(readlink -f "$SELF" 2>/dev/null || printf '%s' "$SELF")")" && pwd)/lib/impl_plan_shape.jq"
+
+PLAN=""; STEP=""; HAS_NOTE=0; NOTE=""; APPROVE=""; DONE=""; DRY=0
+ADD_PRS=(); RM_PRS=(); DEPS=(); RM_DEPS=()
+PR_RE='^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+#[1-9][0-9]*$'
+DATE_RE='^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])$'
+
+need_value() { [ "$2" -ge 2 ] || die_usage "$1 needs a value"; }
+ONLY_POS=0
+while [ $# -gt 0 ]; do
+  if [ "$ONLY_POS" -eq 1 ]; then
+    if [ -z "$PLAN" ]; then PLAN=$1
+    elif [ -z "$STEP" ]; then STEP=$1
+    else die_usage "too many arguments: $1"; fi
+    shift; continue
+  fi
+  case "$1" in
+    --note) need_value "$1" $#; HAS_NOTE=1; NOTE=$2; shift ;;
+    --add-pr) need_value "$1" $#; ADD_PRS+=("$2"); shift ;;
+    --rm-pr) need_value "$1" $#; RM_PRS+=("$2"); shift ;;
+    --dep) need_value "$1" $#; DEPS+=("$2"); shift ;;
+    --rm-dep) need_value "$1" $#; RM_DEPS+=("$2"); shift ;;
+    --approve-gate) need_value "$1" $#; APPROVE=$2; shift ;;
+    --done) need_value "$1" $#; DONE=$2; shift ;;
+    --dry-run) DRY=1 ;;
+    -h|--help) usage; exit 0 ;;
+    --status|--status=*|--status-why|--status-why=*|--statusWhy|--statusWhy=*|--stale|--stale=*|\
+    --pr-states|--pr-states=*|--prStates|--prStates=*|--warnings|--warnings=*)
+      die "${1%%=*} is refused: status, statusWhy, stale, prStates and warnings are written only by impl-plan-status (run impl-plan-sync)" ;;
+    --) ONLY_POS=1 ;;
+    -*) die_usage "unknown option: $1" ;;
+    *)
+      if [ -z "$PLAN" ]; then PLAN=$1
+      elif [ -z "$STEP" ]; then STEP=$1
+      else die_usage "too many arguments: $1"; fi ;;
+  esac
+  shift
+done
+[ -n "$PLAN" ] || die_usage "expected PLAN.json"
+[ -n "$STEP" ] || die_usage "expected STEP"
+
+for r in ${ADD_PRS[@]+"${ADD_PRS[@]}"} ${RM_PRS[@]+"${RM_PRS[@]}"}; do
+  [[ $r =~ $PR_RE ]] || die_usage "'$r' is not a PR reference (owner/repo#N)"
+done
+if [ -n "$APPROVE" ] && ! [[ $APPROVE =~ $DATE_RE ]]; then
+  die_usage "--approve-gate wants a date as YYYY-MM-DD, got '$APPROVE'"
+fi
+case "$DONE" in ''|true|false) ;; *) die_usage "--done wants true or false, got '$DONE'" ;; esac
+if [ "$HAS_NOTE" -eq 0 ] && [ -z "$APPROVE" ] && [ -z "$DONE" ] \
+   && [ ${#ADD_PRS[@]} -eq 0 ] && [ ${#RM_PRS[@]} -eq 0 ] && [ ${#DEPS[@]} -eq 0 ] && [ ${#RM_DEPS[@]} -eq 0 ]; then
+  die_usage "nothing to change: give at least one of --note, --add-pr, --rm-pr, --dep, --rm-dep, --approve-gate, --done"
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "impl-plan-set: jq not found" >&2
+  exit 3
+fi
+
+[ -f "$PLAN" ] && [ -r "$PLAN" ] || die "cannot read $PLAN"
+jq -e . "$PLAN" >/dev/null 2>&1 || die "$PLAN is not valid JSON"
+
+# The plan's bytes as read; checked again just before the write so an edit made by someone
+# else in between (a refresh, another impl-plan-set) is not silently overwritten.
+plan_hash() {
+  if command -v shasum >/dev/null 2>&1; then shasum -a 256 < "$1" | cut -d' ' -f1
+  elif command -v sha256sum >/dev/null 2>&1; then sha256sum < "$1" | cut -d' ' -f1
+  else cksum < "$1"; fi
+}
+PLAN_HASH=$(plan_hash "$PLAN") || die "cannot read $PLAN"
+
+shape_problems() {  # print the shape problems of the plan on stdin, one per line
+  local p
+  p=$(jq -r -f "$SHAPE_JQ" 2>&1) || { echo "cannot evaluate the plan: $p"; return; }
+  [ -z "$p" ] || printf '%s\n' "$p"
+}
+json_list() { jq -nc '$ARGS.positional' --args "$@"; }
+
+# ---- the edit ----------------------------------------------------------------------------
+# One jq program yields {errors, doc, old, new}. A non-empty errors list means nothing is
+# written. Cycle detection peels the steps that depend on nothing left until none can go;
+# what remains holds a cycle, which is then walked and printed.
+RES=$(jq --arg step "$STEP" --argjson has_note "$HAS_NOTE" --arg note "$NOTE" \
+  --argjson add_prs "$(json_list ${ADD_PRS[@]+"${ADD_PRS[@]}"})" \
+  --argjson rm_prs "$(json_list ${RM_PRS[@]+"${RM_PRS[@]}"})" \
+  --argjson add_deps "$(json_list ${DEPS[@]+"${DEPS[@]}"})" \
+  --argjson rm_deps "$(json_list ${RM_DEPS[@]+"${RM_DEPS[@]}"})" \
+  --arg approve "$APPROVE" --arg done_v "$DONE" '
+  def lc: ascii_downcase;
+  # PR refs are compared without case (GitHub does); step ids are exact (a1 and A1 are two steps).
+  def without_ci($drop): . as $a | [$a[] | select((lc) as $x | ($drop | map(lc)) | index($x) | not)];
+  def without($drop): . as $a | [$a[] | select(. as $x | $drop | index($x) | not)];
+  def dups: group_by(lc) | map(select(length > 1) | .[0]);
+  def peel: . as $rem
+    | [$rem | to_entries[] | select(all(.value[]; . as $d | $rem | has($d) | not)) | .key] as $free
+    | if ($free | length) == 0 then $rem else ($rem | del(.[$free[]])) | peel end;
+  def cycle($steps):
+    ($steps | map({key: .id, value: [(.dependsOn // [])[] | select(type == "string")]}) | from_entries | peel) as $rem
+    | if ($rem | length) == 0 then empty
+      else ($rem | keys_unsorted[0]) as $s
+        | ({path: [$s]}
+           | until((.path[-1] as $l | .path[:-1] | index($l)) != null;
+                   .path += [first($rem[.path[-1]][] | . as $d | select($rem | has($d)))])
+           | .path) as $walk
+        | ($walk | index($walk[-1])) as $i
+        | "dependency cycle: " + ($walk[$i:] | join(" -> ")) end;
+
+  ([.steps[] | select(.id == $step)] | first) as $cur
+  | if $cur == null then {errors: ["unknown step id: \($step)"]}
+    else
+      ( $cur
+        | (if $has_note == 1 then (if $note == "" then del(.statusNote) else .statusNote = $note end) else . end)
+        | (if ($rm_prs | length) > 0 then .prs = ((.prs // []) | without_ci($rm_prs)) else . end)
+        | (if ($rm_deps | length) > 0 then .dependsOn = ((.dependsOn // []) | without($rm_deps)) else . end)
+      ) as $mid
+      | ( $mid
+          | (if ($add_prs | length) > 0 then .prs = ((.prs // []) + $add_prs) else . end)
+          | (if ($add_deps | length) > 0 then .dependsOn = ((.dependsOn // []) + $add_deps) else . end)
+          | (if $approve != "" then .designGate.approved = $approve else . end)
+          | (if $done_v != "" then .done = ($done_v == "true") else . end)
+        ) as $new
+      | (.steps | map(if .id == $step then $new else . end)) as $steps
+      | ( [ ($rm_prs[] | select(. as $r | ($cur.prs // []) | map(lc) | index($r | lc) | not) | "\($step): \(.) is not in prs"),
+            ($rm_deps[] | select(. as $r | ($cur.dependsOn // []) | index($r) | not) | "\($step): \(.) is not in dependsOn"),
+            ($add_prs | dups[] | "\($step): \(.) given twice"),
+            ($add_prs[] | select(. as $r | ($mid.prs // []) | map(lc) | index($r | lc)) | "\($step): \(.) is already in prs"),
+            ($add_deps | dups[] | "\($step): dependency \(.) given twice"),
+            ($add_deps[] | select(. == $step) | "\($step): a step cannot depend on itself"),
+            ($add_deps[] | select(. as $r | ($mid.dependsOn // []) | index($r)) | "\($step): \(.) is already in dependsOn"),
+            (if $approve != "" and (($cur.designGate.required // false) != true)
+             then "\($step): has no required design gate to approve" else empty end),
+            (if $done_v != "" and (($cur.doneWhen // "merged") != "manual")
+             then "\($step): is doneWhen \($cur.doneWhen // "merged"); done only means something for manual steps" else empty end)
+          ] ) as $errs
+      | ( if ($errs | length) == 0 then [cycle($steps)] else [] end ) as $cyc
+      | { errors: ($errs + $cyc), old: $cur, new: $new, doc: (. + {steps: $steps}),
+          counts: { prs_removed: ((($cur.prs // []) | length) - (($mid.prs // []) | length)),
+                    prs_added: ((($new.prs // []) | length) - (($mid.prs // []) | length)),
+                    deps_removed: ((($cur.dependsOn // []) | length) - (($mid.dependsOn // []) | length)),
+                    deps_added: ((($new.dependsOn // []) | length) - (($mid.dependsOn // []) | length)) } }
+    end' "$PLAN") || die "cannot evaluate $PLAN"
+
+ERRS=$(printf '%s' "$RES" | jq -r '.errors[]')
+if [ -n "$ERRS" ]; then
+  printf '%s\n' "$ERRS" | while IFS= read -r line; do echo "impl-plan-set: $line" >&2; done
+  exit 2
+fi
+
+NEW_DOC=$(printf '%s' "$RES" | jq --indent 2 '.doc') || die "cannot evaluate $PLAN"
+PROBLEMS=$(printf '%s' "$NEW_DOC" | shape_problems)
+if [ -n "$PROBLEMS" ]; then
+  printf '%s\n' "$PROBLEMS" | while IFS= read -r line; do echo "impl-plan-set: $line (nothing written)" >&2; done
+  exit 2
+fi
+
+if [ "$(printf '%s' "$NEW_DOC" | jq -cS .)" = "$(jq -cS . "$PLAN")" ]; then
+  echo "impl-plan-set: $STEP: no changes"
+  exit 0
+fi
+
+SUMMARY=""; RESCORE=0
+add_summary() { SUMMARY="${SUMMARY:+$SUMMARY, }$1"; }
+[ "$HAS_NOTE" -eq 0 ] || add_summary "statusNote"
+N_RM_PRS=$(printf '%s' "$RES" | jq -r '.counts.prs_removed')
+N_ADD_PRS=$(printf '%s' "$RES" | jq -r '.counts.prs_added')
+N_RM_DEPS=$(printf '%s' "$RES" | jq -r '.counts.deps_removed')
+N_ADD_DEPS=$(printf '%s' "$RES" | jq -r '.counts.deps_added')
+# The counts are what the edit really changed, not how many flags were given.
+[ "$N_RM_PRS" -le 0 ] || { add_summary "prs -$N_RM_PRS"; RESCORE=1; }
+[ "$N_ADD_PRS" -le 0 ] || { add_summary "prs +$N_ADD_PRS"; RESCORE=1; }
+[ "$N_RM_DEPS" -le 0 ] || { add_summary "dependsOn -$N_RM_DEPS"; RESCORE=1; }
+[ "$N_ADD_DEPS" -le 0 ] || { add_summary "dependsOn +$N_ADD_DEPS"; RESCORE=1; }
+[ -z "$APPROVE" ] || { add_summary "designGate.approved"; RESCORE=1; }
+[ -z "$DONE" ] || { add_summary "done"; RESCORE=1; }
+
+# Every temp path is removed on any exit, including a signal, so the trap comes before the first
+# mktemp.
+D=""; TMP=""
+cleanup() { [ -z "$TMP" ] || rm -f "$TMP"; [ -z "$D" ] || rm -rf "$D"; }
+trap cleanup EXIT
+trap 'exit 143' TERM
+trap 'exit 130' INT HUP
+
+if [ "$DRY" -eq 1 ]; then
+  D=$(mktemp -d "${TMPDIR:-/tmp}/impl-plan-set.XXXXXX") || die "cannot create a temp directory"
+  printf '%s' "$RES" | jq --indent 2 '.old' > "$D/old"
+  printf '%s' "$RES" | jq --indent 2 '.new' > "$D/new"
+  diff -u -L "$STEP (current)" -L "$STEP (after)" "$D/old" "$D/new"
+  echo "impl-plan-set: $STEP: dry run ($SUMMARY), nothing written"
+  exit 0
+fi
+
+# ---- atomic write ------------------------------------------------------------------------
+TARGET=$(readlink -f "$PLAN" 2>/dev/null || printf '%s' "$PLAN")
+TMP=$(mktemp "$(dirname "$TARGET")/.impl-plan-set.XXXXXX") || die "cannot write next to $PLAN"
+cp -p "$TARGET" "$TMP" || die "cannot copy the mode of $PLAN"
+printf '%s\n' "$NEW_DOC" > "$TMP" || die "cannot write $TMP"
+# Test seam: an executable run with the plan's path just before the final check.
+if [ -n "${IMPL_PLAN_SET_PRE_MV_HOOK:-}" ]; then "$IMPL_PLAN_SET_PRE_MV_HOOK" "$TARGET" || true; fi
+[ "$(plan_hash "$TARGET")" = "$PLAN_HASH" ] || die "plan changed while editing; rerun"
+mv -f "$TMP" "$TARGET" || die "cannot replace $PLAN"
+echo "impl-plan-set: $STEP: updated ($SUMMARY)"
+[ "$RESCORE" -eq 0 ] || echo "impl-plan-set: status and the page are out of date until impl-plan-sync runs"
