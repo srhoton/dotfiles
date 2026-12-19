@@ -186,6 +186,10 @@ Helper executables on `PATH` for Claude Code workflows.
   - A stale `.terraform` is re-initialised with `-backend=false`, or reported SKIPPED with `--no-install`.
   - `--changed` runs only the related tests; `--json`, `-C`.
   - Gradle and Node repos that need a CodeArtifact token get one from `ca-token` automatically when it isn't already set (Node only when an install will run).
+  - Gradle runs on the JDK `java-select` picks for the repo (its `JAVA_HOME` and `bin/` go first on PATH for that run only); the BUILD detail says `(JDK n)` when that differs from the inherited `JAVA_HOME`. `REPO_GATE_JAVA_SELECT` overrides the sibling script for tests.
+- `java-select` — `java-select [--with-level | --print-level] [repo-root]`: the one per-repo JDK choice for every Gradle run (`repo-gate` on the host; `local-implement`'s stage A install script and probe in the sandbox, and, via `--print-level` on the seeded tree, the `JAVA_HOME` and `PATH` of every stage container: `/usr/lib/jvm/temurin-25` for a 25 level, else `/opt/java`). Prints the `JAVA_HOME` to use, or nothing to leave the environment alone; always exits 0.
+  - 25 when a build file sets `sourceCompatibility`/`targetCompatibility` to 25, `options.release` to 25 or `jvmToolchain(25)` AND the Gradle wrapper is 9.1 or newer; otherwise 21 (a 25 level under an older wrapper warns on stderr). A toolchain `languageVersion.of(25)` alone does not need 25: the toolchain provisions it.
+  - JDKs: `JAVA_SELECT_JDK21` / `JAVA_SELECT_JDK25` (tests), else the sandbox paths `/opt/java` and `/usr/lib/jvm/temurin-25`, else macOS `java_home -v <n>`; a JDK whose `release` file reports another major version is not used. Not found: prints nothing and warns. Tests: `bin/tests/java-select.sh`.
 - `review-context` — reviewer orientation.
   - Prints the base branch (preferring `origin/<default>`), merge base, commits, diff stat and uncommitted changes, then `~/.claude/knowledge/defect-classes.md`.
   - `--files-only` prints just the deduplicated changed-file list for the review workflow: branch diff, staged, unstaged and untracked, with deleted files left out.

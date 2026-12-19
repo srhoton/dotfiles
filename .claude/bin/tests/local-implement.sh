@@ -656,7 +656,7 @@ new_world() { # name
   mkdir -p "$W/claude/bin" "$W/claude/rules" "$W/claude/sandbox/local-implement" "$W/claude/state/local-implement" "$W/fd" "$W/repo"
   local f
   for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token; do cp -p "$REAL_CTX/$f" "$W/claude/sandbox/local-implement/$f"; done
-  for f in repo-gate mutation-probe vet-diff redos-scan; do printf '#!/bin/bash\n# fake %s (%s)\n' "$f" "$1" > "$W/claude/bin/$f"; chmod +x "$W/claude/bin/$f"; done
+  for f in repo-gate mutation-probe vet-diff redos-scan java-select; do printf '#!/bin/bash\n# fake %s (%s)\n' "$f" "$1" > "$W/claude/bin/$f"; chmod +x "$W/claude/bin/$f"; done
   # A stand-in for the host's ca-token: the same one-line `export VAR='<tok>'` contract, with synthetic tokens (L1b). A
   # file named fail-npm or fail-gradle next to it makes that kind exit 1 as an expired SSO session does.
   cat > "$W/claude/bin/ca-token" <<'CAT'
@@ -799,10 +799,13 @@ has "--build prints the tag" "$OUT" "built $IMG_BUILT"
 case $IMG_BUILT in local-implement:????????????) ok "tag is local-implement:<12 hex digest chars>" ;; *) bad "tag shape" "$IMG_BUILT" ;; esac
 eq "image.json id is the fake docker's image id" "$(state_py "print(S['images']['$IMG_BUILT'])")" "$(python3 -I -c "import json;print(json.load(open('$W/claude/state/local-implement/image.json'))['id'])")"
 SNAP="$W/fd/ctx-snapshot"
-for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token stage/bin/repo-gate stage/bin/mutation-probe stage/bin/vet-diff stage/bin/redos-scan stage/rules/a.md stage/rules/b.md; do
+for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token stage/bin/repo-gate stage/bin/mutation-probe stage/bin/vet-diff stage/bin/redos-scan stage/bin/java-select stage/rules/a.md stage/rules/b.md; do
   check "build context has $f" test -f "$SNAP/$f"
 done
 check "stage copies are byte-identical to bin/repo-gate" cmp -s "$SNAP/stage/bin/repo-gate" "$W/claude/bin/repo-gate"
+check "stage copies are byte-identical to bin/java-select" cmp -s "$SNAP/stage/bin/java-select" "$W/claude/bin/java-select"
+eq "image.json records java-select's digest beside the other staged bin files" "$(shasum -a 256 < "$W/claude/bin/java-select" | cut -d' ' -f1)" "$(python3 -I -c "import json;print(json.load(open('$W/claude/state/local-implement/image.json'))['staged_bin_sha256'].get('java-select',''))")"
+check "the Dockerfile copies the whole stage/bin directory (java-select needs no line of its own)" grep -qx 'COPY stage/bin/ /opt/claude/bin/' "$REAL_CTX/Dockerfile"
 check "stage copies are byte-identical to rules/a.md" cmp -s "$SNAP/stage/rules/a.md" "$W/claude/rules/a.md"
 check "stage/bin has no ca-token (the image gets the offline stub)" test ! -e "$SNAP/stage/bin/ca-token"
 check "the stub ca-token is the one in the build context" cmp -s "$SNAP/ca-token" "$REAL_CTX/ca-token"
@@ -813,6 +816,8 @@ has "docker build was told to build the temporary context with a tag" "$(calls |
 check "the temporary tag is removed, the digest tag stays" bash -c "python3 -I -c \"import json;S=json.load(open('$W/fd/state.json'));import sys;sys.exit(0 if sorted(k for k in S['images'] if k!='local-implement:aaaaaaaaaaaa')==['$IMG_BUILT'] else 1)\""
 FAKE_BUILD_FAIL=1 li --build; eq "a failed docker build is exit 1" 1 "$RC"; has "failed build message" "$ERR" "docker build failed"
 check "a failed build leaves no temporary context" bash -c "[ -z \"\$(ls -d '$W'/claude/state/local-implement/build.* 2>/dev/null)\" ]"
+mv "$W/claude/bin/java-select" "$W/java-select.keep"; li --build; eq "a missing java-select stops the build" 1 "$RC"; has "names java-select" "$ERR" "java-select"
+mv "$W/java-select.keep" "$W/claude/bin/java-select"
 rm "$W/claude/bin/redos-scan"; li --build; eq "a missing sibling script stops the build" 1 "$RC"; has "names the missing file" "$ERR" "redos-scan"
 
 # =====================================================================================================
@@ -1163,6 +1168,8 @@ for shape in "$MODEL_C" "$GATE_C"; do
   has "stage env (R7-7): XDG_CACHE_HOME on the cache volume" "$shape" "XDG_CACHE_HOME=/cache/xdg"
   has "stage env: HOME on the tmpfs home" "$shape" "-e HOME=/home/impl"
   has "stage env: CI=true" "$shape" "-e CI=true"
+  has "stage env (J2): with no seeded tree to judge, JAVA_HOME is the image's JDK 21" "$shape" "-e JAVA_HOME=/opt/java "
+  has "stage env (J2): ...and PATH is LI_PATH, JDK 21's bin first" "$shape" "-e PATH=/opt/java/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
   lacks "no Docker socket" "$shape" "docker.sock"
 done
 has "stage B runs as impl 1000" "$MODEL_C" "--user 1000:1000"
@@ -1944,9 +1951,14 @@ done
 has "L5: the Node tarball is verified before it is extracted" "$DF" '"${node_sha}  /tmp/node.tar.xz" | sha256sum -c -'
 has "L5: the Terraform zip is verified before it is unzipped" "$DF" '"${tf_sha}  /tmp/tf.zip" | sha256sum -c -'
 has "L5: the JDK is still verified" "$DF" 'sha256sum -c -'
+has "JDK25: the Temurin 25 tarball is verified against the release's .sha256.txt before it is extracted" "$DF" '"${jdk25_url}.sha256.txt" | awk '
+has "JDK25: it is extracted into /usr/lib/jvm/temurin-25, where Gradle's toolchain auto-detection looks" "$DF" 'tar -xzf "/tmp/${jdk25_file}" -C /usr/lib/jvm/temurin-25 --strip-components=1'
+has "JDK25: the build fails if the extracted tree has no javac" "$DF" 'test -x /usr/lib/jvm/temurin-25/bin/javac'
 has "L5: pnpm is installed at an exact version from a verified tarball" "$DF" 'pnpm-${PNPM_VERSION}.tgz'
 has "L5: claude-code is installed at an exact version from a verified tarball" "$DF" 'anthropic-ai-claude-code-${CLAUDE_VERSION}.tgz'
 }
+check "JDK25: the tag and version ARGs are a GA release (jdk-25.x tag, no -ea)" bash -c "grep -Eq '^ARG TEMURIN25_TAG=jdk-25[0-9.]*%2B[0-9]+\$' '$REAL_CTX/Dockerfile' && grep -Eq '^ARG TEMURIN25_VERSION=25[0-9.]*_[0-9]+\$' '$REAL_CTX/Dockerfile'"
+check "JDK25: JDK 21 stays JAVA_HOME and first on PATH (the Gradle daemon JVM)" bash -c "grep -Eq 'JAVA_HOME=/opt/java' '$REAL_CTX/Dockerfile' && grep -Eq 'PATH=/opt/java/bin:' '$REAL_CTX/Dockerfile' && ! grep -Eq 'JAVA_HOME=/usr/lib/jvm' '$REAL_CTX/Dockerfile'"
 check "L5: no global npm install of anything but the verified local tarballs" bash -c "! grep -E 'npm install -g +[^\"]' '$REAL_CTX/Dockerfile'"
 check "L5: no curl piped into a shell or tar" bash -c "! grep -E 'curl[^;]*[|] *(ba)?sh([ ;]|\$)|curl[^;]*[|] *tar' '$REAL_CTX/Dockerfile'"
 check "M5: /work /cache /in are made writable by both stage users (1777)" grep -Eq 'chmod 1777 /work /cache /in' "$REAL_CTX/Dockerfile"
@@ -3660,6 +3672,82 @@ has "F4: ...and repo-gate's own exit status (3) still comes through the pipe" "$
 # shellcheck disable=SC2016  # grep's pattern is the script's own text
 eq "I4: no gradlew call in the install script lacks \$G (the flags variable)" 0 "$(grep -E '\./gradlew' "$PROG/SH_INSTALL.sh" | grep -vc '\$G' || true)"
 
+echo "-- J1: every Gradle run in the sandbox gets the JDK java-select picks (the install script, the probe), run on the host with fakes"
+# The fake java-select stands in for /opt/claude/bin/java-select: it records its argv, prints $J1_PICK (or nothing) and, with
+# J1_WARN set, a warning on stderr. The fake gradlew records the JAVA_HOME and the first PATH entry it ran with.
+J1="$WORK/j1"; rm -rf "$J1"; mkdir -p "$J1/work" "$J1/cache/gradle"
+cat > "$J1/java-select" <<'JS'
+#!/bin/bash
+echo "$*" >> "$J1_SELLOG"
+[ -z "${J1_WARN:-}" ] || echo "java-select: a warning" >&2
+[ -z "${J1_PICK:-}" ] || echo "$J1_PICK"
+exit 0
+JS
+chmod +x "$J1/java-select"
+printf 'plugins { id "java" }\n' > "$J1/work/build.gradle"
+cat > "$J1/work/gradlew" <<'GW'
+#!/bin/bash
+echo "JAVA_HOME=${JAVA_HOME-<unset>} PATH0=${PATH%%:*} $*" >> "$J1_GWLOG"
+exit 0
+GW
+chmod +x "$J1/work/gradlew"
+sed -E "s#/opt/claude/bin/java-select#$J1/java-select#g; s#/work#$J1/work#g; s#/cache([ /]|\$)#$J1/cache\\1#g; s#/tmp/a.log#$J1/a.log#g" "$PROG/SH_INSTALL.sh" > "$J1/install.sh"
+j1_install() { # <picked JAVA_HOME or ""> : runs the install script with JAVA_HOME=/inherited/jdk21 in its environment
+  : > "$J1/sel.log"; : > "$J1/gw.log"
+  ( cd "$J1/work" && J1_PICK="$1" J1_WARN="${2:-}" J1_SELLOG="$J1/sel.log" J1_GWLOG="$J1/gw.log" JAVA_HOME=/inherited/jdk21 PATH="$PATH" GRADLE_USER_HOME="$J1/cache/gradle" bash "$J1/install.sh" ) > "$J1/out" 2>&1
+  J1RC=$?
+}
+j1_install /picked/jdk25
+eq "J1: the install script finishes (exit 0)" 0 "$J1RC"
+eq "J1: java-select is asked once, about the work tree" "$J1/work" "$(cat "$J1/sel.log")"
+eq "J1: the prefetch, the base build and the clean (three gradlew runs) all ran on the picked JDK" 3 "$(grep -c '^JAVA_HOME=/picked/jdk25 PATH0=/picked/jdk25/bin ' "$J1/gw.log")"
+eq "J1: ...and on nothing else" 3 "$(grep -c . "$J1/gw.log")"
+has "J1: the pick is in the stage log (the excerpt of a red build shows it)" "$(cat "$J1/a.log")" "java-select: JAVA_HOME=/picked/jdk25"
+j1_install ""
+eq "J1: java-select printing nothing leaves JAVA_HOME alone for all three runs" 3 "$(grep -c '^JAVA_HOME=/inherited/jdk21 ' "$J1/gw.log")"
+j1_install "" warn
+eq "J1: a java-select warning is not a failure (exit 0)" 0 "$J1RC"
+has "J1: ...and it lands in the stage log" "$(cat "$J1/a.log")" "java-select: a warning"
+# a repo with no gradlew never asks java-select
+rm "$J1/work/gradlew"; j1_install /picked/jdk25
+eq "J1: no gradlew: java-select is not called" 0 "$(grep -c . "$J1/sel.log")"
+# the gate stage's probe (the caller's own ./gradlew command) gets the pick too; the gate itself (repo-gate) is a sibling of java-select
+sed "s#/opt/claude/bin/repo-gate#$J1/repo-gate#g; s#/opt/claude/bin/java-select#$J1/java-select#g; s#/work#$J1/work#g" "$PROG/SH_GATE.sh" > "$J1/gate.sh"
+printf '#!/bin/bash\necho gate\nexit 0\n' > "$J1/repo-gate"; chmod +x "$J1/repo-gate"
+( cd "$J1" && J1_PICK=/picked/jdk25 J1_SELLOG="$J1/sel.log" LI_GATE_TIMEOUT=20 LI_PROBE_CMD='echo "probe sees $JAVA_HOME ${PATH%%:*}"' bash "$J1/gate.sh" > "$J1/gate.out" 2>/dev/null )
+has "J1: the probe runs with the picked JAVA_HOME and its bin first on PATH" "$(cat "$J1/gate.out")" "probe sees /picked/jdk25 /picked/jdk25/bin"
+( cd "$J1" && J1_PICK="" J1_SELLOG="$J1/sel.log" JAVA_HOME=/inherited/jdk21 LI_GATE_TIMEOUT=20 LI_PROBE_CMD='echo "probe sees $JAVA_HOME"' bash "$J1/gate.sh" > "$J1/gate.out" 2>/dev/null )
+has "J1: with no pick the probe keeps the inherited JAVA_HOME" "$(cat "$J1/gate.out")" "probe sees /inherited/jdk21"
+# every container-side Gradle runner is either the install script's three gradlew calls (above) or the sibling-of-java-select repo-gate
+eq "J1: the embedded scripts run repo-gate only from /opt/claude/bin, beside java-select" 0 "$(cat "$PROG"/SH_*.sh | grep -v '^ *#' | grep -E 'repo-gate' | grep -vc '/opt/claude/bin/repo-gate' || true)"
+
+echo "-- I5: stage A's terraform init never rewrites a tracked .terraform.lock.hcl (the install script, run on the host with a fake terraform)"
+I5="$WORK/i5"
+i5_run() { # <lock state in terraform/: tracked|untracked|none> [fake terraform exit status] : runs SH_INSTALL on a root + terraform/ fixture; $I5/tf.log has one "cwd-basename argv" line per init
+  rm -rf "$I5"; mkdir -p "$I5/work/terraform" "$I5/cache" "$I5/bin"
+  echo 'resource "null_resource" "x" {}' > "$I5/work/main.tf"; echo 'resource "null_resource" "y" {}' > "$I5/work/terraform/main.tf"
+  [ "$1" = none ] || echo '# lock' > "$I5/work/terraform/.terraform.lock.hcl"
+  ( cd "$I5/work" && env "${GITENV[@]}" git init -q . && env "${GITENV[@]}" git add main.tf terraform/main.tf \
+    && { [ "$1" != tracked ] || env "${GITENV[@]}" git add terraform/.terraform.lock.hcl; } )
+  # shellcheck disable=SC2016  # the fake's own text, expanded when it runs
+  printf '#!/bin/bash\necho "$(basename "$PWD") $*" >> "$I5_LOG"\nexit "${I5_RC:-0}"\n' > "$I5/bin/terraform"; chmod +x "$I5/bin/terraform"
+  sed -E "s#/work#$I5/work#g; s#/cache([ /]|\$)#$I5/cache\\1#g; s#/tmp/a.log#$I5/a.log#g" "$PROG/SH_INSTALL.sh" > "$I5/install.sh"
+  ( cd "$I5/work" && PATH="$I5/bin:$PATH" I5_LOG="$I5/tf.log" I5_RC="${2:-0}" env "${GITENV[@]}" bash "$I5/install.sh" ) > "$I5/out" 2>&1
+  I5RC=$?
+}
+i5_run tracked
+eq "I5: the install script finishes (exit 0) with a tracked lock" 0 "$I5RC"
+eq "I5: a tracked lock in terraform/ gets -lockfile=readonly" "terraform init -backend=false -input=false -lockfile=readonly" "$(grep '^terraform ' "$I5/tf.log")"
+eq "I5: ...while the root (no lock) is init'ed without it" "work init -backend=false -input=false" "$(grep '^work ' "$I5/tf.log")"
+i5_run untracked
+eq "I5: an untracked lock gets no -lockfile flag" "terraform init -backend=false -input=false" "$(grep '^terraform ' "$I5/tf.log")"
+i5_run none
+eq "I5: no lock gets no -lockfile flag" 0 "$(grep -c -- '-lockfile' "$I5/tf.log")"
+i5_run tracked 1
+eq "I5: a failing read-only init is still a warning, not a failed install (exit 0)" 0 "$I5RC"
+has "I5: ...the warning names the directory" "$(cat "$I5/out")" "LI-WARN terraform init failed in terraform"
+eq "I5: ...and the init was not retried without -lockfile=readonly" 0 "$(grep '^terraform ' "$I5/tf.log" | grep -vc -- '-lockfile=readonly')"
+
 echo "-- tokens beyond npm: Gradle, Terraform, Font Awesome; the Gradle wrapper distribution"
 # gradle_world <name> <build.gradle text>: the node fixture plus a Gradle wrapper and a build file, committed.
 gradle_world() {
@@ -3698,6 +3786,65 @@ gradle_world gt-notoken2 '// a plain build'; gw_dist; : > "$W/claude/bin/fail-gr
 eq "a plain Gradle build with no Gradle token runs without one" 0 "$RC"; show 0
 has "...and says why" "$ERR" "the build does not mention CodeArtifact, so it runs without"
 eq "...the env-file holds only the npm token" "AWS_CODEARTIFACT_TOKEN=tok-npm-AAAA1111BBBB2222" "$(cat "$FAKE_DIR/envfile.li-$RUN_ID-install")"
+
+echo "-- J2: the per-repo JDK reaches every stage container's JAVA_HOME and PATH (li_jdk_pick, once per run, in stage A)"
+# The sandbox's JDK locations are fixed container paths; java-select is asked for the LEVEL only (--print-level), so the
+# host's own JDKs are never consulted and no host path can reach a container environment.
+J25H=/usr/lib/jvm/temurin-25
+J2_PATHREST="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+# j2_world <name> <what the fake host java-select prints for --print-level>: a Gradle tree and a fake java-select that records its argv
+j2_world() {
+  gradle_world "$1" '// a plain build'; gw_dist
+  cat > "$W/claude/bin/java-select" <<JS
+#!/bin/bash
+echo "\$*" >> "$FAKE_DIR/js.args"
+[ -z "\${FAKE_JS_OUT:-}" ] || printf '%s\n' "\$FAKE_JS_OUT"
+exit 0
+JS
+  chmod +x "$W/claude/bin/java-select"
+}
+j2_world j2-25; FAKE_JS_OUT=25 LI_GRADLE_HOME="$GH" run_li
+eq "J2: a 25-level tree: the run is ACCEPTED" 0 "$RC"; show 0
+eq "J2: java-select is asked once" 1 "$(grep -c . "$FAKE_DIR/js.args")"
+has "J2: ...with --print-level (the level only, no host JDK lookup)" "$(cat "$FAKE_DIR/js.args")" "--print-level "
+has "J2: ...about the seeded tree" "$(cat "$FAKE_DIR/js.args")" "/seed"
+for st in install a2g a2 model diff gate; do
+  has "J2: 25-level, stage $st: JAVA_HOME is the image's JDK 25" "$(cl $st)" "-e JAVA_HOME=$J25H"
+  has "J2: 25-level, stage $st: its bin is first on PATH, the rest unchanged" "$(cl $st)" "-e PATH=$J25H/bin:$J2_PATHREST"
+  lacks "J2: 25-level, stage $st: /opt/java is nowhere in the env" "$(cl $st)" "/opt/java"
+done
+j2_world j2-21; FAKE_JS_OUT=21 LI_GRADLE_HOME="$GH" run_li
+eq "J2: a 21-level tree: ACCEPTED" 0 "$RC"; show 0
+for st in install a2g a2 model diff gate; do
+  has "J2: 21-level, stage $st: JAVA_HOME stays /opt/java" "$(cl $st)" "-e JAVA_HOME=/opt/java "
+  has "J2: 21-level, stage $st: PATH stays LI_PATH" "$(cl $st)" "-e PATH=/opt/java/bin:$J2_PATHREST"
+  lacks "J2: 21-level, stage $st: no JDK 25 path" "$(cl $st)" "temurin-25"
+done
+j2_world j2-none; LI_GRADLE_HOME="$GH" run_li
+has "J2: java-select printing nothing: JAVA_HOME stays /opt/java" "$(cl model)" "-e JAVA_HOME=/opt/java "
+j2_world j2-host; FAKE_JS_OUT=/Library/Java/JavaVirtualMachines/amazon-corretto-25.jdk/Contents/Home LI_GRADLE_HOME="$GH" run_li
+eq "J2: a host path from java-select is not a level: ACCEPTED, JDK 21" 0 "$RC"
+for st in install a2g a2 model diff gate; do
+  lacks "J2: no host JDK path reaches stage $st" "$(cl $st)" "/Library/Java"
+  has "J2: ...JAVA_HOME stays /opt/java in stage $st" "$(cl $st)" "-e JAVA_HOME=/opt/java "
+done
+# a missing or failing java-select is JDK 21, never a failed run
+j2_world j2-fail; printf '#!/bin/bash\nexit 7\n' > "$W/claude/bin/java-select"; LI_GRADLE_HOME="$GH" run_li
+eq "J2: a failing java-select does not fail the run" 0 "$RC"
+has "J2: ...and leaves JAVA_HOME at /opt/java" "$(cl model)" "-e JAVA_HOME=/opt/java "
+j2_world j2-gone; rm "$W/claude/bin/java-select"; LI_GRADLE_HOME="$GH" run_li
+eq "J2: a missing java-select does not fail the run" 0 "$RC"
+# the real java-select against real trees, through li_jdk_pick and li_stage_env (no docker): the whole chain on the host
+j2_real() { # <wrapper version> <build.gradle text> -> the JAVA_HOME and first PATH entry li_stage_env builds for that tree
+  local t="$WORK/j2real"; rm -rf "$t"; mkdir -p "$t/gradle/wrapper"
+  printf 'distributionUrl=https\\://services.gradle.org/distributions/gradle-%s-bin.zip\n' "$1" > "$t/gradle/wrapper/gradle-wrapper.properties"
+  printf '#!/bin/sh\n' > "$t/gradlew"; printf '%s\n' "$2" > "$t/build.gradle"
+  LI_BIN_DIR="$REAL_BIN" bash -c '. "$1"; set +e; log() { :; }; li_jdk_pick "$2"; li_stage_env; printf "%s\n" "${LI_ENV[@]}" | grep -E "^(JAVA_HOME|PATH)=" | sort | tr "\n" " "' _ "$LI" "$t" 2>/dev/null
+}
+eq "J2 real: a 25 source level on Gradle 9.8.1 gives JDK 25 (JAVA_HOME and PATH)" "JAVA_HOME=$J25H PATH=$J25H/bin:$J2_PATHREST " "$(j2_real 9.8.1 'sourceCompatibility = JavaVersion.VERSION_25')"
+eq "J2 real: a toolchain-only 25 gives JDK 21" "JAVA_HOME=/opt/java PATH=/opt/java/bin:$J2_PATHREST " "$(j2_real 9.8.1 'java { toolchain { languageVersion = JavaLanguageVersion.of(25) } }')"
+eq "J2 real: a 25 level on Gradle 8.14.5 gives JDK 21" "JAVA_HOME=/opt/java PATH=/opt/java/bin:$J2_PATHREST " "$(j2_real 8.14.5 'sourceCompatibility = JavaVersion.VERSION_25')"
+eq "J2 real: no pick yet (a probe, no seed): the defaults" "JAVA_HOME=/opt/java PATH=/opt/java/bin:$J2_PATHREST " "$(LI_BIN_DIR="$REAL_BIN" bash -c '. "$1"; set +e; li_stage_env; printf "%s\n" "${LI_ENV[@]}" | grep -E "^(JAVA_HOME|PATH)=" | sort | tr "\n" " "' _ "$LI" 2>/dev/null)"
 run_world gt-tf; ( cd "$W/repo" && printf 'terraform {}\n' > main.tf && env "${GITENV[@]}" git add -A && env "${GITENV[@]}" git -c user.name=t -c user.email=t@t.t commit -q -m tf ); TF_TOKEN_app_harness_io=tok-tf-EEEE5555FFFF6666 run_li
 eq "a Terraform repo with a Harness token configured on the host" 0 "$RC"; show 0
 has "the Harness token goes in the env-file" "$(cat "$FAKE_DIR/envfile.li-$RUN_ID-install")" "TF_TOKEN_app_harness_io=tok-tf-EEEE5555FFFF6666"

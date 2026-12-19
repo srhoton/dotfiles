@@ -38,6 +38,10 @@
 #   gradle     gradlew + build.gradle[.kts]. BUILD = ./gradlew [spotlessApply] build
 #              (spotlessApply REFORMATS source files in the working tree);
 #              counts and failing tests come from build/test-results XML.
+#              Gradle runs on the JDK the sibling `java-select` picks for the
+#              repo (21, or 25 for a Java 25 source level on Gradle 9.1+): its
+#              JAVA_HOME and bin/ go in front for that run, and the BUILD detail
+#              says `(JDK n)` when it differs from the inherited JAVA_HOME.
 #              If ORG_GRADLE_PROJECT_codeartifactToken is unset, no
 #              `codeartifactToken=` is set in $GRADLE_USER_HOME/gradle.properties
 #              (default ~/.gradle) or the project's gradle.properties, and the
@@ -58,7 +62,8 @@
 #   terraform  *.tf at the root and/or in terraform/. LINT terraform fmt -check
 #              -recursive, TYPECHECK terraform validate (terraform init
 #              -backend=false first when .terraform is missing; that may create
-#              .terraform.lock.hcl). Never plans.
+#              .terraform.lock.hcl, but never changes a git-tracked one: init
+#              gets -lockfile=readonly then). Never plans.
 #
 # Output: `<TYPE> <GATE> PASS|FAIL|SKIPPED (<duration>) [detail]`, then
 # `logs: <dir>`, then the final line `REPO-GATE: PASS` or
@@ -73,6 +78,7 @@
 #   REPO_GATE_FAKE_BIN   directory prepended to PATH (stub pnpm/mise/jest/...)
 #   REPO_GATE_VET_DIFF   path to use instead of the sibling vet-diff
 #   REPO_GATE_CA_TOKEN   path to use instead of the sibling ca-token
+#   REPO_GATE_JAVA_SELECT path to use instead of the sibling java-select
 #
 set -uo pipefail
 
@@ -519,11 +525,30 @@ run_gradle() {
     fi
     GRADLE_CA_SET=1
   fi
+  # The JDK Gradle itself runs on, chosen per repo by java-select (stdout "<level> <JAVA_HOME>", or nothing to leave
+  # the environment alone; its warnings go to our stderr). Set for this one run via env(1), so nothing leaks.
+  local jdk_note="" sel="${REPO_GATE_JAVA_SELECT:-$SELF_DIR/java-select}" jdk_pick="" jdk_level="" jdk_home=""
+  if [ -x "$sel" ]; then
+    jdk_pick="$("$sel" --with-level "$ROOT" < /dev/null)" || jdk_pick=""
+    jdk_level="${jdk_pick%% *}"; jdk_home="${jdk_pick#* }"
+    if [ -n "$jdk_pick" ] && [ "$jdk_level" != "$jdk_pick" ] && [ -n "$jdk_home" ]; then
+      cmd=(env "JAVA_HOME=$jdk_home" "PATH=$jdk_home/bin:$PATH" "${cmd[@]}")
+      if [ "$jdk_home" != "${JAVA_HOME:-}" ]; then jdk_note=" (JDK $jdk_level)"; fi
+    fi
+  fi
   make_marker "$marker"
   run_cmd gradle BUILD "${cmd[@]}"
   local build_rc=$RC build_secs=$SECS build_log=$LOG
   find "$ROOT" -type d \( -name node_modules -o -name .git \) -prune -o \
     -type f -name '*.xml' -path '*/build/test-results/*' -newer "$marker" -print > "$list" 2>/dev/null
+  # A passing build with no fresh XML means Gradle skipped `test` as UP-TO-DATE (inputs unchanged), so the
+  # existing results are the current ones. Never done for a failing build: stale results must not read as green.
+  local uptodate=""
+  if [ ! -s "$list" ] && [ "$build_rc" -eq 0 ]; then
+    find "$ROOT" -type d \( -name node_modules -o -name .git \) -prune -o \
+      -type f -name '*.xml' -path '*/build/test-results/*' -print > "$list" 2>/dev/null
+    if [ -s "$list" ]; then uptodate=" (up to date)"; fi
+  fi
   local detail="" counts t=0 f=0 e=0 s=0 u=0 ex="$build_log.excerpt"
   if [ -s "$list" ]; then
     counts="$(python3 -c "$GRADLE_PY" "$list" "$ex" 2>/dev/null)"
@@ -532,7 +557,7 @@ run_gradle() {
       : > "$ex"
     else
       read -r t f e s u <<< "$counts"
-      detail="${t:-0} tests, ${f:-0} failures, ${e:-0} errors, ${s:-0} skipped"
+      detail="${t:-0} tests, ${f:-0} failures, ${e:-0} errors, ${s:-0} skipped$uptodate"
       if [ "${u:-0}" -gt 0 ]; then detail="$detail, ${u} unparseable result file(s)"; fi
     fi
   else
@@ -541,7 +566,7 @@ run_gradle() {
   fi
   local bad=$(( ${f:-0} + ${e:-0} + ${u:-0} ))
   if [ "$build_rc" -eq 0 ] && [ "$bad" -eq 0 ]; then
-    emit gradle BUILD PASS "$build_secs" "$detail"
+    emit gradle BUILD PASS "$build_secs" "$detail$jdk_note"
     return
   fi
   if [ ! -s "$ex" ]; then
@@ -549,7 +574,7 @@ run_gradle() {
     [ -s "$ex" ] || tail -20 "$build_log" > "$ex"
   fi
   [ "$build_rc" -eq 0 ] || detail="$detail, exit $build_rc"
-  emit gradle BUILD FAIL "$build_secs" "$detail" "$ex"
+  emit gradle BUILD FAIL "$build_secs" "$detail$jdk_note" "$ex"
 }
 
 # ---- Go ----------------------------------------------------------------------
@@ -636,21 +661,65 @@ run_python() {
 
 # ---- Terraform ---------------------------------------------------------------
 # validate output that means "run terraform init", not "your code is wrong"
-TF_INIT_HINT='Missing required provider|Module not installed|Inconsistent dependency lock file|terraform init|Required plugins are not installed|Module source has changed'
+TF_INIT_HINT='Missing required provider|Module not installed|Inconsistent dependency lock file|terraform init|Required plugins are not installed|Module source has changed|there is no package for .* cached in \.terraform/providers'
+# A .terraform.lock.hcl that exists but is not tracked by git (usually gitignored) is local state, not
+# code under review: it can pin a provider outside the configured constraint, which fails a plain
+# init, while the local-implement sandbox (seeded from git) never sees it. Such a lock gets
+# `init -upgrade`. A tracked lock never does (a committed-lock mismatch is a real failure), and
+# outside a git work tree nothing changes. Returns 0 only when the lock exists and is untracked.
+tf_lock_untracked() { # dir
+  [ -f "$1/.terraform.lock.hcl" ] || return 1
+  git -C "$1" rev-parse --is-inside-work-tree > /dev/null 2>&1 || return 1
+  ! git -C "$1" ls-files --error-unmatch -- .terraform.lock.hcl > /dev/null 2>&1
+}
+# A tracked lock is code under review, and a gate must never rewrite it: a plain init adds the host's
+# platform hash and rewrites the constraints line. A tracked lock gets `init -lockfile=readonly`
+# (a provider missing from the committed lock then fails the init, which is a real failure and is never
+# retried without it). Returns 0 only when the lock exists and is tracked.
+tf_lock_tracked() { # dir
+  [ -f "$1/.terraform.lock.hcl" ] || return 1
+  git -C "$1" rev-parse --is-inside-work-tree > /dev/null 2>&1 || return 1
+  git -C "$1" ls-files --error-unmatch -- .terraform.lock.hcl > /dev/null 2>&1
+}
 run_terraform_dir() {
-  local d=$1 label=""
+  local d=$1 label="" init_up="" init_note=""
   if [ "$d" = "." ]; then RUN_DIR="$ROOT"; LOGTAG="root"; else RUN_DIR="$ROOT/$d"; LOGTAG="$d"; label="$d/"; fi
+  # init_up is a single flag word, so it is left unquoted below (an empty array breaks under set -u on bash 3.2)
+  if tf_lock_untracked "$RUN_DIR"; then init_up="-upgrade"; init_note="untracked lock file, -upgrade"
+  elif tf_lock_tracked "$RUN_DIR"; then init_up="-lockfile=readonly"; init_note="tracked lock file, -lockfile=readonly"; fi
 
   run_cmd terraform LINT terraform fmt -check -recursive
   if [ "$RC" -eq 0 ]; then
     emit terraform LINT PASS "$SECS" "${label}terraform fmt -check"
   else
-    local n; n="$(grep -c . "$LOG")"
-    head -20 "$LOG" > "$LOG.excerpt"
-    if [ "$RC" -eq 3 ]; then
-      emit terraform LINT FAIL "$SECS" "${label:+$label: }$n file(s) need formatting" "$LOG.excerpt"
+    local fmt_rc=$RC listed="$LOG" ignored=0
+    if [ "$fmt_rc" -eq 3 ] && git -C "$RUN_DIR" rev-parse --is-inside-work-tree > /dev/null 2>&1; then
+      # fmt -check exit 3 lists the unformatted files, one per line relative to RUN_DIR. Gitignored files
+      # (e.g. a generated _backend.tf) are not part of the code under review and the local-implement sandbox,
+      # which seeds from git, never sees them, so they must not fail LINT. Only check-ignore exit 0 means
+      # ignored: exit 1 (not ignored) and 128 (error) keep the line, and a tracked file is never reported ignored.
+      local kept="$LOG.kept" line
+      : > "$kept"
+      while IFS= read -r line || [ -n "$line" ]; do
+        [ -n "$line" ] || continue
+        if git -C "$RUN_DIR" check-ignore -q -- "$line" 2> /dev/null; then
+          ignored=$((ignored + 1))
+        else
+          printf '%s\n' "$line" >> "$kept"
+        fi
+      done < "$LOG"
+      if [ "$ignored" -gt 0 ]; then listed="$kept"; fi
+    fi
+    local n; n="$(grep -c . "$listed")"
+    if [ "$fmt_rc" -eq 3 ] && [ "$ignored" -gt 0 ] && [ "$n" -eq 0 ]; then
+      emit terraform LINT PASS "$SECS" "${label}terraform fmt -check ($ignored ignored file(s) skipped)"
     else
-      emit terraform LINT FAIL "$SECS" "${label:+$label: }fmt exit $RC" "$LOG.excerpt"
+      head -20 "$listed" > "$LOG.excerpt"
+      if [ "$fmt_rc" -eq 3 ]; then
+        emit terraform LINT FAIL "$SECS" "${label:+$label: }$n file(s) need formatting" "$LOG.excerpt"
+      else
+        emit terraform LINT FAIL "$SECS" "${label:+$label: }fmt exit $fmt_rc" "$LOG.excerpt"
+      fi
     fi
   fi
 
@@ -661,17 +730,19 @@ run_terraform_dir() {
       RUN_DIR="$ROOT"; LOGTAG=""
       return
     fi
-    run_cmd terraform INIT terraform init -backend=false -input=false
+    # shellcheck disable=SC2086
+    run_cmd terraform INIT terraform init -backend=false -input=false $init_up
     did_init=1
     if [ "$RC" -ne 0 ]; then
       tail -20 "$LOG" > "$LOG.excerpt"
-      emit terraform TYPECHECK FAIL "$SECS" "${label:+$label: }init -backend=false exit $RC" "$LOG.excerpt"
+      emit terraform TYPECHECK FAIL "$SECS" "${label:+$label: }init -backend=false exit $RC${init_note:+ ($init_note)}" "$LOG.excerpt"
       init_failed=1
     fi
   fi
   if [ "$init_failed" -eq 0 ]; then
     run_cmd terraform VALIDATE terraform validate
     local note=""
+    if [ "$did_init" -eq 1 ]; then note="$init_note"; fi
     # A stale .terraform (provider/module added since init) is an environment
     # problem, not a code failure: re-init once and re-validate, or SKIP under
     # --no-install. Only when we did not just init ourselves.
@@ -682,16 +753,17 @@ run_terraform_dir() {
         return
       fi
       local first_secs=$SECS
-      run_cmd terraform REINIT terraform init -backend=false -input=false
+      # shellcheck disable=SC2086
+      run_cmd terraform REINIT terraform init -backend=false -input=false $init_up
       if [ "$RC" -ne 0 ]; then
         tail -20 "$LOG" > "$LOG.excerpt"
-        emit terraform TYPECHECK FAIL "$((first_secs + SECS))" "${label:+$label: }re-init exit $RC" "$LOG.excerpt"
+        emit terraform TYPECHECK FAIL "$((first_secs + SECS))" "${label:+$label: }re-init exit $RC${init_note:+ ($init_note)}" "$LOG.excerpt"
         RUN_DIR="$ROOT"; LOGTAG=""
         return
       fi
       run_cmd terraform VALIDATE2 terraform validate
       SECS=$((first_secs + SECS))
-      note="re-initialised"
+      note="re-initialised${init_note:+, $init_note}"
     fi
     if [ "$RC" -eq 0 ]; then
       emit terraform TYPECHECK PASS "$SECS" "${label}terraform validate${note:+ ($note)}"

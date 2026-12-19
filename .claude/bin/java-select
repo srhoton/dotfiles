@@ -1,0 +1,146 @@
+#!/bin/bash
+#
+# java-select - the JAVA_HOME a Gradle run on a repo tree should use.
+#
+# One shared per-repo JDK choice, used wherever Gradle runs on a repo (repo-gate on the host, and the
+# local-implement sandbox stages). Prints the JAVA_HOME to use on stdout, or nothing to leave the
+# environment alone. Never fails the caller: every problem is a warning on stderr and exit 0.
+#
+# Usage:
+#   java-select [--with-level | --print-level] [repo-root]
+#
+#   --with-level   print "<21|25> <JAVA_HOME>" instead of just the JAVA_HOME (repo-gate labels its
+#                  BUILD line with the level).
+#   --print-level  print only "21" or "25", without looking for a JDK on this machine (local-implement
+#                  maps the level to the container's own JDK paths). Same wrapper warning; nothing
+#                  for a tree with no Gradle project.
+#   repo-root     the Gradle project root (default: cwd).
+#
+# The choice:
+#   Gradle project   a gradlew, a gradle/wrapper/gradle-wrapper.properties, or a root build.gradle[.kts].
+#                    Anything else prints nothing.
+#   Required level   25 when any build.gradle / build.gradle.kts / *.gradle in the tree (subprojects,
+#                    gradle/ convention plugins, buildSrc, build-logic; node_modules, build, .gradle and
+#                    .git are skipped; comment lines are ignored) sets sourceCompatibility or
+#                    targetCompatibility to 25 (JavaVersion.VERSION_25, '25' or 25), options.release = 25 /
+#                    release.set(25), or jvmToolchain(25). A toolchain `languageVersion.of(25)` alone does
+#                    NOT require it: the toolchain provisions that JDK itself. Otherwise 21.
+#   Wrapper          the Gradle version in distributionUrl. Gradle can run on JDK 25 from 9.1.
+#   Chosen           25 only when the level is 25 AND the wrapper is >= 9.1. Otherwise 21; a level of 25
+#                    under an older (or unreadable) wrapper warns on stderr, since the build cannot work.
+#
+# Finding a JDK (the first that exists, is executable and reports the right major version):
+#   override  JAVA_SELECT_JDK21 / JAVA_SELECT_JDK25 (when set, the only candidate: tests use it)
+#   sandbox   21 = /opt/java, 25 = /usr/lib/jvm/temurin-25
+#   macOS     /usr/libexec/java_home -v <n>
+# A JDK that cannot be found prints nothing and warns on stderr. Exit status is always 0.
+#
+# Environment (for tests):
+#   JAVA_SELECT_JDK21, JAVA_SELECT_JDK25   JAVA_HOME to use for that level instead of looking.
+#
+set -u
+
+SELF="${BASH_SOURCE[0]}"
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
+warn() { echo "java-select: $*" >&2; }
+
+WITH_LEVEL=0; PRINT_LEVEL=0; ROOT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --with-level) WITH_LEVEL=1 ;;
+    --print-level) PRINT_LEVEL=1 ;;
+    -h|--help) usage; exit 0 ;;
+    -*) warn "ignoring unknown option: $1" ;;
+    *) ROOT="$1" ;;
+  esac
+  shift
+done
+[ -n "$ROOT" ] || ROOT="."
+if [ ! -d "$ROOT" ]; then warn "not a directory: $ROOT"; exit 0; fi
+ROOT="${ROOT%/}"; [ -n "$ROOT" ] || ROOT="/"
+
+WPROPS="$ROOT/gradle/wrapper/gradle-wrapper.properties"
+if [ ! -f "$ROOT/gradlew" ] && [ ! -f "$WPROPS" ] && [ ! -f "$ROOT/build.gradle" ] && [ ! -f "$ROOT/build.gradle.kts" ]; then
+  exit 0
+fi
+
+# ---- the Gradle wrapper version (major.minor...) or empty ---------------------------------------------
+wrapper_version() {
+  [ -f "$WPROPS" ] || return 0
+  grep -E '^[[:space:]]*distributionUrl' "$WPROPS" 2>/dev/null | head -1 \
+    | sed -nE 's/.*gradle-([0-9]+(\.[0-9]+)*)(-[A-Za-z0-9]+)*-(bin|all)\.zip.*/\1/p'
+}
+# true when $1 (a version) is >= 9.1
+wrapper_ge_91() {
+  local v=$1 major minor rest
+  [ -n "$v" ] || return 1
+  major=${v%%.*}
+  case "$v" in *.*) rest=${v#*.}; minor=${rest%%.*} ;; *) minor=0 ;; esac
+  case "$major$minor" in *[!0-9]*|"") return 1 ;; esac
+  [ "$major" -gt 9 ] || { [ "$major" -eq 9 ] && [ "$minor" -ge 1 ]; }
+}
+
+# ---- does any build file need Gradle itself to run on JDK 25 ------------------------------------------
+Q=$'["\']'
+END='([^0-9._A-Za-z]|$)'
+PAT25="((source|target)Compatibility[[:space:]]*[=:]?[[:space:]]*(JavaVersion\\.(VERSION_25|toVersion\\([[:space:]]*${Q}?25${Q}?[[:space:]]*\\))|${Q}25${Q}|25)${END})"
+PAT25="$PAT25|((^|[^A-Za-z0-9_])release(\\.set\\(|[[:space:]]*=)[[:space:]]*25${END})"
+PAT25="$PAT25|(jvmToolchain[[:space:]]*\\(?[[:space:]]*25${END})"
+# a hit on a line that is not a comment
+file_needs_25() {
+  grep -E -e "$PAT25" -- "$1" 2>/dev/null | grep -Eqv '^[[:space:]]*(//|/\*|\*|#)'
+}
+needs_25() {
+  local f
+  while IFS= read -r -d '' f; do
+    if file_needs_25 "$f"; then return 0; fi
+  done < <(find "$ROOT" \
+    \( -type d \( -name node_modules -o -name .git -o -name build -o -name .gradle -o -name .terraform \) -prune \) -o \
+    -type f \( -name '*.gradle' -o -name '*.gradle.kts' \
+               -o \( \( -path '*/buildSrc/*' -o -path '*/build-logic/*' \) \( -name '*.kt' -o -name '*.groovy' \) \) \) \
+    -print0 2>/dev/null)
+  return 1
+}
+
+# ---- locate a JDK -------------------------------------------------------------------------------------
+# jdk_home <21|25>: print its JAVA_HOME, or return 1. A candidate must have an executable bin/java and, when
+# it has a `release` file, the right major version (java_home -v 17 happily answers with a 25).
+jdk_home() {
+  local n=$1 var="JAVA_SELECT_JDK$1" cand="" sbx v
+  if [ -n "${!var:-}" ]; then
+    cand="${!var}"
+  else
+    case "$n" in 21) sbx=/opt/java ;; *) sbx=/usr/lib/jvm/temurin-25 ;; esac
+    if [ -x "$sbx/bin/java" ]; then
+      cand="$sbx"
+    elif [ -x /usr/libexec/java_home ]; then
+      cand="$(/usr/libexec/java_home -v "$n" 2>/dev/null | head -1)"
+    fi
+  fi
+  [ -n "$cand" ] && [ -x "$cand/bin/java" ] || return 1
+  if [ -f "$cand/release" ]; then
+    v="$(sed -nE 's/^JAVA_VERSION="?([0-9]+).*/\1/p' "$cand/release" 2>/dev/null | head -1)"
+    [ -z "$v" ] || [ "$v" = "$n" ] || return 1
+  fi
+  printf '%s\n' "$cand"
+}
+
+# ---- choose ---------------------------------------------------------------------------------------------
+WV="$(wrapper_version)"
+WANT=21
+if needs_25; then
+  if wrapper_ge_91 "$WV"; then
+    WANT=25
+  else
+    warn "$ROOT needs a JDK 25 build but its Gradle wrapper (${WV:-unknown}) cannot run on JDK 25 (needs 9.1+); using JDK 21"
+  fi
+fi
+
+if [ "$PRINT_LEVEL" -eq 1 ]; then printf '%s\n' "$WANT"; exit 0; fi
+
+if HOME_DIR="$(jdk_home "$WANT")" && [ -n "$HOME_DIR" ]; then
+  if [ "$WITH_LEVEL" -eq 1 ]; then printf '%s %s\n' "$WANT" "$HOME_DIR"; else printf '%s\n' "$HOME_DIR"; fi
+else
+  warn "no JDK $WANT found for $ROOT (set JAVA_SELECT_JDK$WANT); leaving JAVA_HOME alone"
+fi
+exit 0
