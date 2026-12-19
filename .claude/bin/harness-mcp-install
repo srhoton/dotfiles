@@ -1,0 +1,111 @@
+#!/bin/bash
+#
+# harness-mcp-install - install the pinned Harness MCP server (npm package harness-mcp-v2)
+# under a private prefix, and optionally register `harness-mcp` as a user-scope MCP server.
+# The wrapper `harness-mcp` refuses to start unless exactly this version is installed; it
+# never installs anything itself.
+#
+# Usage: harness-mcp-install [--register] [--dry-run]
+#        harness-mcp-install -h | --help
+#
+#   (no flag)     if the pinned version is already installed under the prefix (package.json at
+#                 the pin and build/index.js present; a partial install is repaired), print
+#                 `already installed <version>` and stop. Otherwise run
+#                   npm install --prefix <prefix> --no-fund --no-audit harness-mcp-v2@<pin>
+#                 and check that the installed version is the pin (exit 1 if not).
+#   --register    after the install step, run
+#                   claude mcp remove harness-mcp-server -s user     (a failure, e.g. when
+#                                                                      absent, is ignored)
+#                   claude mcp add harness-mcp-server -s user -- $HOME/.claude/bin/harness-mcp
+#                 There is no -e flag: the wrapper supplies its own environment and reads the
+#                 token from the keychain, so no secret reaches ~/.claude.json. It refuses
+#                 (exit 1, before removing anything) when $HOME/.claude/bin/harness-mcp is not
+#                 executable, e.g. dotfiles-sync has not copied it yet.
+#   --dry-run     print the commands it would run and run nothing. It still reads the
+#                 installed version, to know whether the install step would run.
+#
+# Environment:
+#   HARNESS_MCP_VERSION  the pinned version (default 3.2.46)
+#   HARNESS_MCP_PREFIX   the install root (default $HOME/.local/share/harness-mcp)
+#   NPM_BIN              npm to run (default npm)
+#   CLAUDE_BIN           claude to run (default claude)
+#
+# Exit codes: 0 ok, 1 the install, the version check or the registration failed, 3 usage.
+#
+set -euo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
+die_usage() {
+  echo "harness-mcp-install: $1" >&2
+  echo "usage: harness-mcp-install [--register] [--dry-run]" >&2
+  exit 3
+}
+
+PIN="${HARNESS_MCP_VERSION:-3.2.46}"
+PREFIX="${HARNESS_MCP_PREFIX:-$HOME/.local/share/harness-mcp}"
+NPM="${NPM_BIN:-npm}"
+CLAUDE="${CLAUDE_BIN:-claude}"
+PKG_JSON="$PREFIX/node_modules/harness-mcp-v2/package.json"
+ENTRY="$PREFIX/node_modules/harness-mcp-v2/build/index.js"
+WRAPPER="$HOME/.claude/bin/harness-mcp"
+SERVER_NAME="harness-mcp-server"
+
+REGISTER=0; DRY=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --register) REGISTER=1 ;;
+    --dry-run) DRY=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) die_usage "unknown argument: $1" ;;
+  esac
+  shift
+done
+
+# the pin goes into an npm spec: no leading dash, no spaces, no shell or path characters
+case "$PIN" in
+  ""|-*|*[!0-9A-Za-z._+-]*) die_usage "HARNESS_MCP_VERSION is not a plain version: $PIN" ;;
+esac
+
+installed_version() {
+  [ -f "$PKG_JSON" ] || return 0
+  awk -F'"' '/^[[:space:]]*"version"[[:space:]]*:/ { print $4; exit }' "$PKG_JSON"
+}
+
+# print a command line the way a shell would need it typed
+show_cmd() { printf 'would run:'; printf ' %q' "$@"; printf '\n'; }
+
+have=$(installed_version)
+if [ "$have" = "$PIN" ] && [ -f "$ENTRY" ]; then
+  echo "already installed $have"
+else
+  NPM_ARGS=(install --prefix "$PREFIX" --no-fund --no-audit "harness-mcp-v2@$PIN")
+  if [ "$DRY" -eq 1 ]; then
+    show_cmd "$NPM" "${NPM_ARGS[@]}"
+  else
+    mkdir -p "$PREFIX"
+    "$NPM" "${NPM_ARGS[@]}"
+    have=$(installed_version)
+    if [ "$have" != "$PIN" ]; then
+      echo "harness-mcp-install: after npm install the installed version is ${have:-none}, expected $PIN ($PKG_JSON)" >&2
+      exit 1
+    fi
+    echo "installed $have"
+  fi
+fi
+
+if [ "$REGISTER" -eq 1 ]; then
+  if [ "$DRY" -eq 1 ]; then
+    [ -x "$WRAPPER" ] || echo "note: $WRAPPER is not executable yet (run dotfiles-sync); a real --register would refuse" >&2
+    show_cmd "$CLAUDE" mcp remove "$SERVER_NAME" -s user
+    show_cmd "$CLAUDE" mcp add "$SERVER_NAME" -s user -- "$WRAPPER"
+  else
+    if [ ! -x "$WRAPPER" ]; then
+      echo "harness-mcp-install: $WRAPPER is not executable; copy it into place first (dotfiles-sync --apply)" >&2
+      exit 1
+    fi
+    "$CLAUDE" mcp remove "$SERVER_NAME" -s user >/dev/null 2>&1 || true
+    "$CLAUDE" mcp add "$SERVER_NAME" -s user -- "$WRAPPER"
+    echo "registered $SERVER_NAME (user scope) -> $WRAPPER"
+  fi
+fi

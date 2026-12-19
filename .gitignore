@@ -3,3 +3,8 @@
 
 # Python bytecode from running the generator and its tests.
 __pycache__/
+
+# Stray Harness MCP server log. The repo root mirrors $HOME, so this was ~/harness-mcp.log,
+# written from a cwd-relative default; bin/harness-mcp now sets HARNESS_MCP_LOG_FILE to
+# ~/.claude/scratch/harness-mcp.log.
+harness-mcp.log

@@ -78,6 +78,18 @@ SKIP_MCP = {"Github"}
 CONNECTOR_MCP = {
     "Port": {"type": "http", "url": "https://mcp.us.port.io/v1"},
 }
+# Servers always emitted with a home-relative wrapper launch, whether or not (or however) a
+# config registers them: ~/.claude.json holds an absolute path (claude mcp add needs one),
+# and opencode's command array is not shell-expanded, so the wrapper is started through
+# bash, which expands $HOME.
+# The wrapper (bin/harness-mcp) reads its token from the keychain, so the server's env
+# (a HARNESS_API_KEY passthrough) is dropped. No -l: a login shell's profile can hang.
+HOME_WRAPPER_MCP = {
+    "harness-mcp-server": {
+        "command": "bash",
+        "args": ["-c", 'exec "$HOME/.claude/bin/harness-mcp"'],
+    },
+}
 # settings.json env keys safe to write literally into a server's environment.
 SAFE_ENV = {"AWS_PROFILE", "AWS_REGION"}
 
@@ -292,6 +304,8 @@ def build_mcp(mcp_sources: list[Path], plugin_dirs: list[Path], settings_env: di
         mcp_file = plugin_dir / ".mcp.json"
         if mcp_file.exists():
             servers.update(json.loads(mcp_file.read_text()).get("mcpServers", {}))
+    for name, wrapper in HOME_WRAPPER_MCP.items():
+        servers[name] = dict(wrapper)
     return {
         name: mcp_entry(name, server, settings_env)
         for name, server in sorted(servers.items())
