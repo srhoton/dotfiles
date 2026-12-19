@@ -1,0 +1,144 @@
+#!/bin/bash
+#
+# impl-plan-show - look inside an /impl-plan plan.json without hand-written python or jq.
+#
+# Usage:
+#   impl-plan-show PLAN.json [STEP...] [--questions] [--json]
+#   impl-plan-show -h|--help
+#
+# Pure and read-only: it never writes PLAN.json or any other file and makes no network call.
+# Use impl-plan-set to change the fields the model owns, impl-plan-sync to re-score.
+#
+# Without STEP: a compact table of every step, in steps[] order: id, phase, status ("(stale)"
+# after it when gh failed), dependsOn ids, the number of PRs and the title.
+# With STEP...: each named step's full fields: plain, work, repos, tickets, prs (with the
+# prStates last read, when there are some), dependsOn, designGate, doneWhen and done, statusWhy
+# and statusNote. An unknown step id is an error (exit 2, nothing printed).
+# --questions: the open questions and the steps each one blocks (with those steps' status).
+#   With STEP..., only the open questions that block at least one of those steps.
+# --json: the same content as JSON. Without STEP an array of {id, phase, status, stale,
+#   dependsOn, prs, title}; with STEP the named steps' complete objects, as stored; with
+#   --questions an array of {id, question, owner, blocks:[{id, status}]}.
+#
+# Exit codes: 0 ok, 2 unreadable or invalid plan (the shape check of lib/impl_plan_shape.jq,
+# the one impl-plan-next uses), an unknown step id, or a usage error, 3 jq missing.
+#
+# Tests: bin/tests/impl-plan-tools.sh (IMPL_PLAN_SHOW_BIN runs it against another copy)
+#
+set -uo pipefail
+
+SELF="${BASH_SOURCE[0]}"
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$SELF"; }
+die() { echo "impl-plan-show: $1" >&2; exit 2; }
+die_usage() {
+  echo "impl-plan-show: $1" >&2
+  echo "usage: impl-plan-show PLAN.json [STEP...] [--questions] [--json] [-h|--help]" >&2
+  exit 2
+}
+# realpath-style lookup so a symlinked or PATH-invoked script still finds lib/.
+SHAPE_JQ="$(cd "$(dirname "$(readlink -f "$SELF" 2>/dev/null || printf '%s' "$SELF")")" && pwd)/lib/impl_plan_shape.jq"
+
+PLAN=""; STEPS=(); AS_JSON=0; QUESTIONS=0; ONLY_POS=0
+while [ $# -gt 0 ]; do
+  if [ "$ONLY_POS" -eq 1 ]; then
+    if [ -z "$PLAN" ]; then PLAN=$1; else STEPS+=("$1"); fi
+    shift; continue
+  fi
+  case "$1" in
+    --json) AS_JSON=1 ;;
+    --questions) QUESTIONS=1 ;;
+    -h|--help) usage; exit 0 ;;
+    --) ONLY_POS=1 ;;
+    -*) die_usage "unknown option: $1" ;;
+    *) if [ -z "$PLAN" ]; then PLAN=$1; else STEPS+=("$1"); fi ;;
+  esac
+  shift
+done
+[ -n "$PLAN" ] || die_usage "expected PLAN.json"
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "impl-plan-show: jq not found" >&2
+  exit 3
+fi
+
+[ -f "$PLAN" ] && [ -r "$PLAN" ] || die "cannot read $PLAN"
+jq -e . "$PLAN" >/dev/null 2>&1 || die "$PLAN is not valid JSON"
+PROBLEMS=$(jq -r -f "$SHAPE_JQ" "$PLAN" 2>&1) || die "cannot evaluate $PLAN: $PROBLEMS"
+if [ -n "$PROBLEMS" ]; then
+  printf '%s\n' "$PROBLEMS" | while IFS= read -r line; do echo "impl-plan-show: $line" >&2; done
+  exit 2
+fi
+
+# The requested ids, in the order given, without repeats; every one must name a step.
+IDS=$(jq -nc '$ARGS.positional | reduce .[] as $x ([]; if index($x) then . else . + [$x] end)' \
+  --args ${STEPS[@]+"${STEPS[@]}"}) || die "cannot evaluate the step ids"
+UNKNOWN=$(jq -r --argjson ids "$IDS" '(.steps | map(.id)) as $known | $ids[] | select(. as $i | $known | index($i) | not)' "$PLAN") \
+  || die "cannot evaluate $PLAN"
+if [ -n "$UNKNOWN" ]; then
+  printf '%s\n' "$UNKNOWN" | while IFS= read -r id; do echo "impl-plan-show: unknown step id: $id" >&2; done
+  exit 2
+fi
+
+# ---- questions ---------------------------------------------------------------------------
+if [ "$QUESTIONS" -eq 1 ]; then
+  jq -r --argjson ids "$IDS" --argjson as_json "$AS_JSON" '
+    (.steps | map({key: .id, value: (.status // null)}) | from_entries) as $st
+    | [ (.questions // [])[]
+        | select(.status == "open")
+        | select(($ids | length) == 0 or any(.blocks[]?; . as $b | $ids | index($b)))
+        | {id, question, owner: (.owner // null),
+           blocks: [(.blocks // [])[] | {id: ., status: ($st[.] // null)}]} ] as $qs
+    | if $as_json == 1 then ($qs | tojson)
+      else
+        "Open questions (\($qs | length)):",
+        (if ($qs | length) == 0 then "  none"
+         else ($qs[]
+               | "  \(.id)  blocks: \(if (.blocks | length) > 0 then ([.blocks[] | "\(.id) (\(.status // "no status"))"] | join(", ")) else "nothing" end)\(if .owner then "  [owner: \(.owner)]" else "" end)",
+                 "      \(.question | gsub("\n"; "\n      "))") end)
+      end' "$PLAN" || die "cannot evaluate $PLAN"
+  exit 0
+fi
+
+# ---- named steps -------------------------------------------------------------------------
+if [ "$(jq -n --argjson ids "$IDS" '$ids | length')" -gt 0 ]; then
+  jq -r --argjson ids "$IDS" --argjson as_json "$AS_JSON" '
+    (.steps | map({key: .id, value: .}) | from_entries) as $by
+    | [$ids[] | $by[.]] as $sel
+    | def indent($n): gsub("\n"; "\n" + (" " * $n));
+      def list($a): if ($a | length) > 0 then ($a | join(", ")) else "none" end;
+      def detail:
+        "\(.id)  [\(.phase // "-")] \(.status // "no status")\(if .stale == true then " (stale)" else "" end)  \(.title // "(no title)")",
+        "  plain:      \((.plain // "-") | indent(14))",
+        "  work:       \((.work // "-") | indent(14))",
+        "  repos:      \(if ((.repos // []) | length) > 0 then ([.repos[] | .name + (if (.exists // false) then "" else " (new repo)" end)] | join(", ")) else "none" end)",
+        "  tickets:    \(list(.tickets // []))",
+        "  prs:        \(if ((.prs // []) | length) > 0 then ([(.prStates // {}) as $ps | .prs[] | . + (if $ps[.] then " (\($ps[.]))" else "" end)] | join(", ")) else "none" end)",
+        "  dependsOn:  \(list(.dependsOn // []))",
+        "  designGate: \(if .designGate then (if .designGate.required then "required - \(.designGate.reason // "")\(if .designGate.approved then "; approved \(.designGate.approved)" else "; not approved" end)" else "not required" end) else "none" end)",
+        "  doneWhen:   \(.doneWhen // "merged")\(if (.doneWhen // "merged") == "manual" then ", done: \(.done // false)" else "" end)",
+        "  statusWhy:  \((.statusWhy // "-") | indent(14))",
+        "  statusNote: \((.statusNote // "-") | indent(14))";
+      if $as_json == 1 then ($sel | tojson) else ($sel | map([detail] | join("\n") | gsub(" +\n"; "\n")) | join("\n\n")) end' "$PLAN" \
+    || die "cannot evaluate $PLAN"
+  exit 0
+fi
+
+# ---- table of all steps ------------------------------------------------------------------
+jq -r --argjson as_json "$AS_JSON" '
+  [.steps[] | {id, phase: (.phase // null), status: (.status // null), stale: (.stale == true),
+               dependsOn: (.dependsOn // []), prs: (.prs // []), title: (.title // null)}] as $rows
+  | def pad($n): . + ([range(0; $n - length)] | map(" ") | join(""));
+    if $as_json == 1 then ($rows | tojson)
+    else
+      ($rows | map([.id, (.phase // "-"),
+                    ((.status // "-") + (if .stale then " (stale)" else "" end)),
+                    (if (.dependsOn | length) > 0 then (.dependsOn | join(",")) else "-" end),
+                    (.prs | length | tostring),
+                    (.title // "(no title)")])) as $cells
+      | ([["ID", "PHASE", "STATUS", "DEPS", "PRS", "TITLE"]] + $cells) as $all
+      | ([range(0; 5)] | map(. as $c | $all | map(.[$c] | length) | max)) as $w
+      | $all[]
+      | . as $row
+      | ([range(0; 5)] | map(. as $c | $row[$c] | pad($w[$c]))) + [$row[5]]
+      | join("  ")
+    end' "$PLAN" || die "cannot evaluate $PLAN"

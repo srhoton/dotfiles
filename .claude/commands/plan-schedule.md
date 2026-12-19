@@ -49,13 +49,13 @@ Rules for the whole file:
 For `refresh`:
 
 > You are refreshing one plan artifact, unattended: nobody can answer questions, so never ask any and make only the changes the skill authorises. Artifact: `<url>` (`<label>`).
-> Read `~/.claude/skills/impl-plan/SKILL.md` and follow its step 7 (`--refresh`) for this URL, in its Unattended form. Your work directory is `<work>` (it exists): save the plan.json exactly as you read it to `<work>/plan.before.json`, work on `<work>/plan.json`, and render with `~/.claude/bin/impl-plan-render <work>/plan.json --out <work>/index.html`.
+> Read `~/.claude/skills/impl-plan/SKILL.md` and follow its step 7 (`--refresh`) for this URL, in its Unattended form. Your work directory is `<work>` (it exists): save the plan.json exactly as you read it to `<work>/plan.json` and the artifact's current index.html to `<work>/live.index.html`, then run `~/.claude/bin/impl-plan-sync <work>/plan.json --discover --before <work>/plan.before.json --live <work>/live.index.html --stage <work>/stage` (it saves `<work>/plan.before.json` itself, scores, renders and stages; publish only when it prints `publish: yes`, with the `files` it printed).
 > Your final message is at most 5 lines, and its last line is exactly one line starting at column 0: `SCHEDULE-RESULT {"url":"<url>","changes":N,"summary":"<the changes table compressed to one line, or no changes>"}` with `changes` the number of steps whose status changed, valid JSON, no extra text on that line.
 > Write that same final message to `<result>` with the Write tool, then reply with it.
 
 For `sweep`:
 
 > You are sweeping one status artifact, unattended: nobody can answer questions, so never ask any and make only the changes the command authorises. Artifact: `<url>` (`<label>`).
-> Read `~/.claude/commands/doc-sweep.md` and follow it for this URL in its Unattended form, never with `--jira`. Your work directory is `<work>` (it exists): the step-1 refresh of a `plan.json` artifact uses it exactly as the impl-plan skill's Unattended step 7 says (`<work>/plan.before.json`, `<work>/plan.json`, render with `--out`).
+> Read `~/.claude/commands/doc-sweep.md` and follow it for this URL in its Unattended form, never with `--jira`. Your work directory is `<work>` (it exists): the step-1 refresh of a `plan.json` artifact uses it exactly as the impl-plan skill's Unattended step 7 says (`<work>/plan.json`, then `impl-plan-sync ... --before <work>/plan.before.json --live <work>/live.index.html --stage <work>/stage`).
 > Your final message is at most 5 lines, and its last line is exactly one line starting at column 0: `SCHEDULE-RESULT {"url":"<url>","changes":N,"summary":"<the changes table compressed to one line, or no changes>"}` with `changes` the number of doc edits you applied PLUS the number of step statuses the step-1 refresh changed (a Monday status change must still be reported), valid JSON, no extra text on that line.
 > Write that same final message to `<result>` with the Write tool, then reply with it.

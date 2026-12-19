@@ -20,7 +20,7 @@
 # The prompt is the first positional argument (--allowedTools is variadic and would
 # swallow it); every argument is printf %q-quoted into one bash -c string. Under
 # dontAsk a tool that is not on the allow list is refused: THE ALLOW LIST IS THE
-# BOUNDARY (subagents inherit it). It holds the impl-plan-status/-render, pr-status,
+# BOUNDARY (subagents inherit it). It holds the impl-plan-status/-render/-sync, pr-status,
 # pr-context, repo-peek and plan-schedule helpers (not all of ~/.claude/bin), gh read
 # verbs, jq, mkdir -p under scratch, Read/Glob/Grep of scratch, skills, commands and
 # knowledge, Write/Edit of scratch, Skill, Agent, CronCreate/CronList/CronDelete, the
@@ -350,8 +350,10 @@ load_rows() {
 build_tool_lists() {
   local h t f
   ALLOW=()
-  # the helpers the commands use (not all of ~/.claude/bin), in both path forms
-  for h in impl-plan-status impl-plan-render pr-status pr-context repo-peek plan-schedule; do
+  # the helpers the commands use (not all of ~/.claude/bin), in both path forms.
+  # impl-plan-show and impl-plan-set are deliberately NOT here: an unattended run reads and
+  # refreshes a plan (status, render, sync), it never edits the fields the model owns.
+  for h in impl-plan-status impl-plan-render impl-plan-sync pr-status pr-context repo-peek plan-schedule; do
     ALLOW+=("Bash(~/.claude/bin/$h:*)" "Bash($HOME/.claude/bin/$h:*)")
   done
   ALLOW+=("Bash(command -v ~/.claude/bin/repo-peek)" "Bash(command -v $HOME/.claude/bin/repo-peek)")
@@ -416,7 +418,7 @@ resolve_timeout() { # sets TMO to the timeout command, or "" when there is none
   if [ -n "${TIMEOUT_BIN:-}" ]; then
     command -v "$TIMEOUT_BIN" >/dev/null 2>&1 && TMO=$TIMEOUT_BIN
   elif command -v gtimeout >/dev/null 2>&1; then TMO=gtimeout
-  elif command -v timeout >/dev/null 2>&1; then TMO=timeout
+  elif command -v timeout >/dev/null 2>&1; then TMO="timeout"
   fi
   return 0
 }
