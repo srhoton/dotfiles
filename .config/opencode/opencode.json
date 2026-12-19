@@ -38,14 +38,12 @@
     "harness-mcp-server": {
       "type": "local",
       "command": [
-        "/Users/steverhoton/go/bin/harness-mcp-server",
-        "stdio"
+        "bash",
+        "-c",
+        "exec \"$HOME/.claude/bin/harness-mcp\""
       ],
       "environment": {
-        "AWS_PROFILE": "fb-dev-non-prod/Admin",
-        "HARNESS_API_KEY": "{env:HARNESS_API_KEY}",
-        "HARNESS_BASE_URL": "{env:HARNESS_BASE_URL}",
-        "HARNESS_TOOLSETS": "{env:HARNESS_TOOLSETS}"
+        "AWS_PROFILE": "fb-dev-non-prod/Admin"
       }
     },
     "micro-status": {

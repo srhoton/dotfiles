@@ -311,12 +311,57 @@ class GenerateTest(unittest.TestCase):
         with self.assertRaisesRegex(c2o.GenerationError, "Bad_Name"):
             c2o.generate(src, self.root / "out", home, mcp)
 
+    def test_harness_server_uses_home_relative_wrapper_without_env(self) -> None:
+        src, home, mcp = make_source(self.root)
+        harness = self.root / "harness.json"
+        harness.write_text(
+            json.dumps(
+                {
+                    "mcpServers": {
+                        "harness-mcp-server": {
+                            "command": "/Users/someone/.claude/bin/harness-mcp",
+                            "env": {"HARNESS_API_KEY": "pat.must.not.leak"},
+                        }
+                    }
+                }
+            )
+        )
+        out = self.root / "out"
+        c2o.generate(src, out, home, [*mcp, harness])
+        text = (out / "opencode.json").read_text()
+        entry = json.loads(text)["mcp"]["harness-mcp-server"]
+        self.assertEqual(
+            entry,
+            {
+                "type": "local",
+                "command": ["bash", "-c", 'exec "$HOME/.claude/bin/harness-mcp"'],
+                "environment": {"AWS_PROFILE": "fb-dev-non-prod/Admin"},
+            },
+        )
+        self.assertNotIn("HARNESS_API_KEY", text)
+        self.assertNotIn("/Users/someone", text)
+
+    def test_harness_server_is_emitted_when_no_source_registers_it(self) -> None:
+        out = self.run_generate()
+        mcp = json.loads((out / "opencode.json").read_text())["mcp"]
+        self.assertEqual(
+            mcp["harness-mcp-server"],
+            {
+                "type": "local",
+                "command": ["bash", "-c", 'exec "$HOME/.claude/bin/harness-mcp"'],
+                "environment": {"AWS_PROFILE": "fb-dev-non-prod/Admin"},
+            },
+        )
+
     def test_mcp_env_values_never_copied(self) -> None:
         planted = "kagi-value-that-must-not-leak"
         out = self.run_generate(kagi_value=planted)
         config = json.loads((out / "opencode.json").read_text())
         mcp = config["mcp"]
-        self.assertEqual(sorted(mcp), ["Atlassian", "Kagi", "Port", "aws-mcp"])
+        self.assertEqual(
+            sorted(mcp),
+            ["Atlassian", "Kagi", "Port", "aws-mcp", "harness-mcp-server"],
+        )
         self.assertEqual(
             mcp["Port"], {"type": "remote", "url": "https://mcp.us.port.io/v1"}
         )
