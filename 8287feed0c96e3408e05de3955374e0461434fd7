@@ -1,0 +1,4 @@
+Tests: pr-find 166/0; pr-status 125/0 (default output asserted byte-identical); impl-plan-status 261/0; plan-schedule 692/0.
+Mutation probes: 18 mutants across both rounds, all caught.
+Review: review-fanout round 1, 0 CRITICAL/HIGH; 2 MEDIUM (GraphQL partial data shown as none; plain 403 retried as rate limit) + 6 LOW fixed in one round.
+Live reads: pr-find RC-2261 DP-548 correct; RC-226 gives none; pr-status --fields on srhoton/dotfiles#120 correct.
