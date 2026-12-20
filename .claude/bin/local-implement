@@ -162,6 +162,13 @@
 # it does nothing unless LI_UNDER_TEST is also set, which only the test harness sets), LI_APPLY_BEFORE_APPLY (a test hook of
 # the same kind: a command run between the snapshot and `git apply`), LI_DOCKER_RM_TIMEOUT (seconds `docker volume rm` of a
 # run's base volume may take on a settle or rollback; default 30).
+# LI_GRADLE_CA_MIRROR (1 or 0; default 1): in a Gradle repo whose stage A holds the CodeArtifact Gradle token, stage A writes
+# an init script (init.d/li-ca-mirror.gradle in the shared cache's Gradle home, so every later stage's copy of the cache has it
+# too) that puts the org's CodeArtifact fullbay-maven repository FIRST in the plugin, dependency and buildscript repositories,
+# ahead of the repo's own (Central rate-limits the sandbox's installs with 429; CodeArtifact proxies Central). The script holds
+# no secret (it reads the Gradle property codeartifactToken: the real one in stage A, the offline dummy later); the same
+# script in every stage keeps Gradle's per-repository cache entries valid offline. 0 writes no script and removes one an
+# earlier run left in the shared cache. The host's own gates never see it.
 
 set -euo pipefail
 
@@ -189,7 +196,10 @@ PPROXY_PORT=3128
 PROXY_MEMORY=256m
 DUMMY_KEY=sandbox-dummy
 # (4.3-e) the stage A CONNECT allow-list; a miss fails the install, it is never widened silently.
-ALLOW_HOSTS="registry.npmjs.org,fullbay-851725176053.d.codeartifact.us-west-2.amazonaws.com,npm.fontawesome.com,repo.maven.apache.org,plugins.gradle.org,services.gradle.org,app.harness.io,registry.terraform.io,releases.hashicorp.com,plugins-artifacts.gradle.org"
+CA_HOST=fullbay-851725176053.d.codeartifact.us-west-2.amazonaws.com
+# The org's CodeArtifact Maven repository (the URL the Gradle repos themselves use), the one the stage A Gradle mirror puts first.
+CA_MAVEN_URL="https://$CA_HOST/maven/fullbay-maven/"
+ALLOW_HOSTS="registry.npmjs.org,$CA_HOST,npm.fontawesome.com,repo.maven.apache.org,plugins.gradle.org,services.gradle.org,app.harness.io,registry.terraform.io,releases.hashicorp.com,plugins-artifacts.gradle.org"
 # LI_PATH repeats the PATH in the Dockerfile's ENV on purpose: every stage passes `-e PATH=` explicitly, so a
 # change of the image's PATH cannot silently change what a stage sees. `--probe p0` fails when the two differ.
 LI_PATH=/opt/java/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -3230,6 +3240,55 @@ PY
 # the payload (a gate's text, a hash list); stderr carries "LI-STEP", "LI-FAIL <reason> <detail>", "LI-WARN",
 # "LI-BASELINE <sha>", "LI-DRIFT <path>" and "LI-GATE-RC <n>" lines. A script that decided a FALLBACK exits 20.
 
+# GRADLE_CA_INIT: the Gradle init script behind LI_GRADLE_CA_MIRROR (@CA_URL@ is CA_MAVEN_URL). Stage A installs it as
+# $GRADLE_USER_HOME/init.d/li-ca-mirror.gradle in the shared cache, which Gradle applies to every build of every stage that has a
+# copy of that cache (stages A, A', B and G; the host's gates use the host's own Gradle home and never see it). It puts the
+# CodeArtifact repository first in the plugin repositories (the Gradle Plugin Portal is added behind it when the settings name
+# none: plugin markers exist only there), the dependency repositories and the buildscript repositories, and leaves every
+# repository the build declares behind it. The credential is the Gradle property codeartifactToken, read when Gradle runs: this
+# text holds no secret. Without that property (or with an empty one) it adds nothing.
+# Gradle keys its metadata cache by repository (URL, authentication kind, metadata sources; not the password and not the name),
+# so the SAME script must run in every stage: an entry cached through this repository in stage A is only found offline by a
+# build that has this repository too.
+read -r -d '' GRADLE_CA_INIT <<'GRADLE' || true
+// li-ca-mirror (local-implement): the org CodeArtifact fullbay-maven repository FIRST, the build's own repositories behind it.
+// No secret here: the credential is the Gradle property codeartifactToken, read at run time. Without it this adds nothing.
+def liCaUrl = '@CA_URL@'
+def liCaFirst = { repos, String token ->
+    def r = repos.maven {
+        name = 'liCaMirror'
+        url = liCaUrl
+        credentials {
+            username = 'aws'
+            password = token
+        }
+    }
+    repos.remove(r)
+    repos.addFirst(r)
+}
+gradle.ext.liCaToken = null
+gradle.ext.liCaMode = null
+gradle.settingsEvaluated { settings ->
+    def token = settings.providers.gradleProperty('codeartifactToken').orNull
+    if (token == null || token.trim().isEmpty()) return
+    gradle.ext.liCaToken = token
+    def pm = settings.pluginManagement.repositories
+    if (pm.isEmpty()) pm.gradlePluginPortal()
+    liCaFirst(pm, token)
+    def drm = settings.dependencyResolutionManagement
+    gradle.ext.liCaMode = drm.repositoriesMode.get().toString()
+    if (!drm.repositories.isEmpty() || gradle.ext.liCaMode != 'PREFER_PROJECT') liCaFirst(drm.repositories, token)
+}
+gradle.beforeProject { p ->
+    def token = gradle.ext.liCaToken
+    if (token == null) return
+    liCaFirst(p.buildscript.repositories, token)
+    p.afterEvaluate {
+        if (gradle.ext.liCaMode == 'PREFER_PROJECT' && !p.repositories.isEmpty()) liCaFirst(p.repositories, token)
+    }
+}
+GRADLE
+
 # Stage A: fetch only. Network via li-pproxy, real tokens in the environment (I1: everything here is the script's own code, no model bytes).
 read -r -d '' SH_INSTALL <<'SH' || true
 #li-stage: install
@@ -4117,6 +4176,44 @@ li_wrapper_seed() {
   li_tar_cp "$dir" "gradle/wrapper/dists/$dist/$(basename "$dir")" "$c:/cache" || die "cannot copy the Gradle distribution into $c"
 }
 
+# li_ca_mirror_setup: LI_CA_WANTED=1 when stage A installs the CodeArtifact Gradle mirror (GRADLE_CA_INIT): a Gradle repo, stage A
+# holds the Gradle token (the script needs the property; the FALLBACK for a missing token is decided in li_tokens_collect and
+# stays as it is) and LI_GRADLE_CA_MIRROR is not 0. Any other value than 1 or 0 is a usage error, never a silent default.
+LI_CA_WANTED=0
+LI_CA_INIT_REL=gradle/init.d/li-ca-mirror.gradle   # below /cache, which is GRADLE_USER_HOME's parent in every stage
+li_ca_mirror_setup() {
+  local on=1
+  case ${LI_GRADLE_CA_MIRROR:-1} in
+    1) ;;
+    0) on=0 ;;
+    *) die_usage "LI_GRADLE_CA_MIRROR must be 1 or 0, not '${LI_GRADLE_CA_MIRROR}'" ;;
+  esac
+  LI_CA_WANTED=0
+  [ "$LI_GRADLE_REPO" = 1 ] || return 0
+  if [ "$on" = 0 ]; then log "Gradle: the CodeArtifact mirror is off (LI_GRADLE_CA_MIRROR=0)"; return 0; fi
+  if li_have_tok ORG_GRADLE_PROJECT_codeartifactToken; then LI_CA_WANTED=1; else log "Gradle: no Gradle token held, so no CodeArtifact mirror init script"; fi
+}
+# li_ca_init_text: GRADLE_CA_INIT with the CodeArtifact URL filled in, what the shared cache's init.d file holds.
+li_ca_init_text() { printf '%s\n' "${GRADLE_CA_INIT//@CA_URL@/$CA_MAVEN_URL}"; }
+# li_ca_mirror_seed <container>: before the container starts, GRADLE_CA_INIT into the shared cache's Gradle home (the same way
+# li_wrapper_seed puts the wrapper distribution there). Every later stage copies that cache, so each has the same script.
+li_ca_mirror_seed() {
+  local c=$1 d="$LI_RUN_TMP/ca-init"
+  [ "$LI_CA_WANTED" = 1 ] || return 0
+  mkdir -p "$d"
+  li_ca_init_text > "$d/li-ca-mirror.gradle"
+  chmod 644 "$d/li-ca-mirror.gradle"
+  li_tar_cp "$d" "$(dirname "$LI_CA_INIT_REL")" "$c:/cache" || die "cannot copy the Gradle CodeArtifact mirror script into $c"
+  log "Gradle: the CodeArtifact mirror init script is installed in the shared cache (no secret in it)"
+}
+# li_ca_mirror_clear <container>: after the container starts, in a Gradle repo that does not want the mirror this run, the script an
+# earlier run left in the shared cache goes (otherwise every later stage's cache copy would still apply it).
+li_ca_mirror_clear() {
+  local c=$1
+  { [ "$LI_GRADLE_REPO" = 1 ] && [ "$LI_CA_WANTED" = 0 ]; } || return 0
+  docker exec -u 1000:1000 "$c" rm -f -- "/cache/$LI_CA_INIT_REL" >/dev/null || die "cannot remove a stale Gradle mirror script from the shared cache in $c"
+}
+
 # li_collect_deny <since>: the allow-list misses li-pproxy logged during stage A, for the report.
 li_collect_deny() {
   local f="$LI_RUN_TMP/deny.txt"
@@ -4242,6 +4339,7 @@ li_stage_A() {
   if [ -f "$LI_RUN_TMP/seed/gradlew" ]; then LI_GRADLE_REPO=1; else LI_GRADLE_REPO=0; fi
   li_jdk_pick "$LI_RUN_TMP/seed"
   li_tokens_collect
+  li_ca_mirror_setup
   li_tok_envfile; envf=$TMPF
   li_stage_env; li_proxy_env; li_dummy_env A
   LI_A_SCAN_PENDING=1   # (F3, F14) from here every FALLBACK scans first (see fallback)
@@ -4250,8 +4348,10 @@ li_stage_A() {
   drop_tmp "$envf"
   li_tar_cp "$LI_RUN_TMP/seed" "" "$c:/work" || die "cannot copy the seed into $c"
   li_wrapper_seed "$c"
+  li_ca_mirror_seed "$c"
   li_seed_drop
   docker start "$c" >/dev/null || die "cannot start $c"
+  li_ca_mirror_clear "$c"
   li_watch_start "$c" "/work=$CAP_WORK_KB" "/cache=$CAP_CACHE_KB"
   li_rem
   li_xs "$c" 1000:1000 "$LI_REM" "$out" "$err" "$SH_INSTALL" -e "LI_TOKEN_NAMES=${LI_TOK_NAMES[*]-}" || rc=$?
