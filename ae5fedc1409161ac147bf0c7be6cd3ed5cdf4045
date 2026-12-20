@@ -1,0 +1,2 @@
+Tests: hooks/tests/pre-commit-checks.sh 49/0 (worktree copy and the live copy); existing hook suites all pass (guard-agent-model 33, guard-pr-state-approve 50, guard-pr-state-body 50, guard-prod-readonly 38, guard-session-scope 18, implementer-gate 18). shellcheck clean.
+Found via wor-labor-line-svc: spotless and Lombok failed in the hook on JDK 25, everything passes on 21.
