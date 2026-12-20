@@ -163,16 +163,46 @@ elif [ -f "pyproject.toml" ] || [ -f "requirements.txt" ]; then
     RUN=()
   fi
 
-  if [ "${#RUN[@]}" -gt 0 ] || command -v ruff >/dev/null 2>&1; then
-    "${RUN[@]}" ruff format . 2>&1 >&2 || true
-    git add -u 2>/dev/null || true
+  # Format only when the repo has adopted ruff, and only the staged .py files:
+  # `ruff format .` plus `git add -u` reformatted and staged every file of a
+  # repo that never used ruff (qa-coverage-tools, DP-536).
+  uses_ruff() {
+    [ -f "ruff.toml" ] || [ -f ".ruff.toml" ] ||
+      { [ -f "pyproject.toml" ] && grep -q '^\[tool\.ruff' pyproject.toml; }
+  }
+  if uses_ruff && { [ "${#RUN[@]}" -gt 0 ] || command -v ruff >/dev/null 2>&1; }; then
+    STAGED_PY=()
+    while IFS= read -r -d '' f; do STAGED_PY+=("$f"); done \
+      < <(git diff --cached --name-only --diff-filter=ACMR -z -- '*.py')
+    if [ "${#STAGED_PY[@]}" -gt 0 ]; then
+      "${RUN[@]}" ruff format -- "${STAGED_PY[@]}" 2>&1 >&2 || true
+      git add -- "${STAGED_PY[@]}" 2>/dev/null || true
+    fi
   fi
 
-  if [ "${#RUN[@]}" -gt 0 ] || command -v pytest >/dev/null 2>&1; then
-    if ! "${RUN[@]}" pytest 2>&1 >&2; then
-      echo "ERROR: Tests failed. Fix test failures before committing." >&2
-      FAILED=1
+  # Run pytest only in a repo set up for it. Script-style suites (each test_*.py
+  # runs its checks at import and exits) crash pytest's collection, so for a repo
+  # with no pytest configuration and no pytest dependency the hook says loudly
+  # that it did not run the tests rather than blocking or passing silently.
+  uses_pytest() {
+    [ "${#RUN[@]}" -gt 0 ] || [ -f "pytest.ini" ] || [ -f "conftest.py" ] || [ -f "tests/conftest.py" ] ||
+      { [ -f "pyproject.toml" ] && grep -qE '^\[tool\.pytest|pytest' pyproject.toml; } ||
+      { [ -f "setup.cfg" ] && grep -q '^\[tool:pytest\]' setup.cfg; } ||
+      { [ -f "tox.ini" ] && grep -q '^\[pytest\]' tox.ini; } ||
+      grep -qiE '^pytest' requirements*.txt 2>/dev/null
+  }
+  if uses_pytest; then
+    if [ "${#RUN[@]}" -gt 0 ] || command -v pytest >/dev/null 2>&1; then
+      "${RUN[@]}" pytest 2>&1 >&2
+      PYTEST_RC=$?
+      # 5 = no tests collected: nothing to fail.
+      if [ $PYTEST_RC -ne 0 ] && [ $PYTEST_RC -ne 5 ]; then
+        echo "ERROR: Tests failed. Fix test failures before committing." >&2
+        FAILED=1
+      fi
     fi
+  else
+    echo "NOTICE: no pytest configuration or dependency; this hook did not run the tests. Run the repo's own test runner (see its README)." >&2
   fi
 
 elif [ -f "main.tf" ] || compgen -G "*.tf" >/dev/null 2>&1; then
