@@ -534,6 +534,13 @@ elif cmd == "exec":
         sys.stdout.write(rd("stage." + sn + ".out", out_d))
         sys.stderr.write(rd("stage." + sn + ".err", err_d))
         sys.exit(int(rd("stage." + sn + ".rc", "0").strip() or 0))
+    if c[:3] == ["rm", "-f", "--"] and len(c) == 4:  # the stale Gradle mirror script of an earlier run, in the shared cache volume
+        vdir = vol_dir(name, c[3])
+        if vdir is None:
+            die("fake docker: nothing is mounted at " + c[3])
+        if os.path.exists(vdir):
+            os.remove(vdir)
+        sys.exit(0)
     if c[:3] == ["python3", "-I", "-c"] and "ls-files" in joined and "hashlib" in joined and len(c) > 4:
         # the tree hash of stage A: computed for real over what `docker cp` unpacked into the volume mounted at that path
         vdir = vol_dir(name, c[4])
@@ -685,7 +692,7 @@ CAT
   export LI_CLAUDE_DIR="$W/claude" FAKE_DIR="$W/fd" LI_RUN_ID="$RUN_ID" LI_NOW="$NOW0"
   unset LI_STATE_DIR LI_PARITY_FILE LI_KEY_FILE LI_LOCAL_URL LI_LOCAL_URL_CMD LI_URL_CMD_TIMEOUT LI_MODEL FAKE_BREAK_SHAPE FAKE_BUILD_FAIL FAKE_FAIL_CP FAKE_FAIL_CHOWN FAKE_FREE_PCT
   unset FAKE_FAIL_VOLINSPECT FAKE_FAIL_VOLRM FAKE_HANG_VOLRM FAKE_FAIL_LOCKINSPECT LI_DOCKER_RM_TIMEOUT LI_APPLY_BEFORE_APPLY
-  unset FAKE_OOM FAKE_FAIL_EXEC FAKE_FAIL_RUNNING LI_XS_OUT_MAX LI_XS_ERR_MAX LI_STREAM_ERR_MAX LI_DEADLINE_SCAN_T LI_WATCH_INTERVAL LI_WATCH_FAILS LI_WATCH_EXEC_T LI_STREAM_MAX LI_STOP_ON_COMPACT LI_GRADLE_HOME TF_TOKEN_app_harness_io FONT_AWESOME_AUTH_TOKEN
+  unset FAKE_OOM FAKE_FAIL_EXEC FAKE_FAIL_RUNNING LI_XS_OUT_MAX LI_XS_ERR_MAX LI_STREAM_ERR_MAX LI_DEADLINE_SCAN_T LI_WATCH_INTERVAL LI_WATCH_FAILS LI_WATCH_EXEC_T LI_STREAM_MAX LI_STOP_ON_COMPACT LI_GRADLE_HOME LI_GRADLE_CA_MIRROR TF_TOKEN_app_harness_io FONT_AWESOME_AUTH_TOKEN
   IMG_ID="sha256:$(printf 'a%.0s' $(seq 64))"
   # A passing P1 parity record for the world's repo and image: `run` refuses a repo without one (FALLBACK parity).
   REPOKEY=$(cd "$W/repo" && pwd -P)
@@ -3786,6 +3793,130 @@ gradle_world gt-notoken2 '// a plain build'; gw_dist; : > "$W/claude/bin/fail-gr
 eq "a plain Gradle build with no Gradle token runs without one" 0 "$RC"; show 0
 has "...and says why" "$ERR" "the build does not mention CodeArtifact, so it runs without"
 eq "...the env-file holds only the npm token" "AWS_CODEARTIFACT_TOKEN=tok-npm-AAAA1111BBBB2222" "$(cat "$FAKE_DIR/envfile.li-$RUN_ID-install")"
+
+echo "-- LI_GRADLE_CA_MIRROR: the CodeArtifact-first Gradle init script (stage A puts it in the shared cache's Gradle home; every stage's cache copy has it)"
+# ca_split <dir>: the stdin of every docker exec, one file per embedded stage script ("#li-stage: NAME" first line), in order
+ca_split() {
+  rm -rf "$1"; mkdir -p "$1"
+  python3 -I -c 'import os, re, sys
+t = open(sys.argv[1]).read() if os.path.exists(sys.argv[1]) else ""
+for i, c in enumerate(x for x in re.split(r"(?m)^(?=#li-stage: )", t) if x.startswith("#li-stage: ")):
+    open("%s/%02d-%s" % (sys.argv[2], i, re.match(r"#li-stage: (\S+)", c).group(1)), "w").write(c)' "$FAKE_DIR/exec_stdin.log" "$1"
+}
+# ca_files: every li-ca-mirror.gradle in any volume of the fake docker (the shared cache's name normalised)
+ca_files() { find "$FAKE_DIR/vols" -name li-ca-mirror.gradle 2>/dev/null | sed -E "s#^$FAKE_DIR/vols/##; s#^li-cache-[a-z0-9.-]+-[0-9a-f]{6}#li-cache-X#" | sort | tr '\n' ' ' | sed 's/ $//'; }
+# ca_exec: every `docker exec` of the run (the run id and the cache name normalised) except the stale-script removal
+ca_exec() { calls | grep -E '^exec ' | grep -vF -- ' rm -f -- ' | sed -E "s/$RUN_ID/RUN/g; s/li-cache-[a-z0-9.-]+-[0-9a-f]{6}/li-cache-X/g"; }
+ca_text() { bash -c ". '$LI'; li_ca_init_text"; }
+CAU="https://fullbay-851725176053.d.codeartifact.us-west-2.amazonaws.com/maven/fullbay-maven/"
+
+gradle_world ca-on '// uses codeartifact'; gw_dist; LI_GRADLE_HOME="$GH" run_li
+eq "CA mirror, default on: a Gradle repo that holds its token is ACCEPTED" 0 "$RC"; show 0
+CA_ON_EXEC=$(ca_exec); ca_split "$WORK/ca-on-split"
+eq "...the script is in the shared cache's Gradle home (init.d), and in no other volume: not in the work tree, not in any stage's" "li-cache-X/gradle/init.d/li-ca-mirror.gradle" "$(ca_files)"
+CAF=$(find "$FAKE_DIR/vols" -name li-ca-mirror.gradle | head -n 1)
+check "...it is what li_ca_init_text prints" cmp -s "$CAF" <(ca_text)
+has "...it names the org's CodeArtifact fullbay-maven repository" "$(cat "$CAF")" "def liCaUrl = '$CAU'"
+has "...with the user name aws" "$(cat "$CAF")" "username = 'aws'"
+has "...and the password read from the codeartifactToken property" "$(cat "$CAF")" "settings.providers.gradleProperty('codeartifactToken')"
+lacks "...it holds no token value" "$(cat "$CAF")" "tok-gradle-CCCC3333DDDD4444"
+lacks "...and no placeholder is left" "$(cat "$CAF")" "@CA_URL@"
+eq "...mode 0644" "644" "$(python3 -I -c 'import os,sys;print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])' "$CAF")"
+eq "ALLOW_HOSTS is what it was (the CodeArtifact host is now spelled once, in CA_HOST)" "registry.npmjs.org,fullbay-851725176053.d.codeartifact.us-west-2.amazonaws.com,npm.fontawesome.com,repo.maven.apache.org,plugins.gradle.org,services.gradle.org,app.harness.io,registry.terraform.io,releases.hashicorp.com,plugins-artifacts.gradle.org" "$(bash -c ". '$LI'; printf '%s' \"\$ALLOW_HOSTS\"")"
+for st in install a2 a2g model gate; do
+  has "CA mirror: stage $st runs Gradle on the cache's Gradle home (GRADLE_USER_HOME=/cache/gradle), where init.d is read" "$(cl $st)" "-e GRADLE_USER_HOME=/cache/gradle"
+done
+has "CA mirror: stage A mounts the shared cache read-write (it writes the script there)" "$(cl install)" "-v li-cache-"
+eq "CA mirror: stages A', B and G each get their own COPY of the shared cache (so the script is in every one), nothing else mounts it writable" 3 "$(calls | grep -F 'create --name' | grep -F ':/cachesrc:ro' | grep -c . || true)"
+for v in cache-a2 cache-b cache-g; do
+  has "...the $v copy" "$(calls)" "-v li-$RUN_ID-$v:/cache"
+done
+lacks "CA mirror: no docker call and no stage script names the init script (Gradle finds it by itself; no stage's command line changed)" "$(calls)" "li-ca-mirror"
+lacks "...no stage script either" "$(cat "$FAKE_DIR/exec_stdin.log")" "li-ca-mirror"
+eq "CA mirror: the run sent the embedded stage scripts (what the byte comparisons below range over)" "00-install 01-baseline 02-baseline-gate 03-diff 04-gate-prep 05-gate" "$(find "$WORK/ca-on-split" -type f | sort | xargs -n1 basename | tr '\n' ' ' | sed 's/ $//')"
+check "CA mirror: stage A's script is SH_INSTALL, byte for byte" cmp -s "$WORK/ca-on-split/00-install" <(bash -c ". '$LI'; printf '%s\n' \"\$SH_INSTALL\"")
+check "CA mirror: the host's own Gradle home has no init script (the host gate never sees it)" test -z "$(find "$GH" -name 'li-ca*' -o -name init.d 2>/dev/null)"
+has "CA mirror: the run says it installed the script (and that no secret is in it)" "$ERR" "the CodeArtifact mirror init script is installed in the shared cache (no secret in it)"
+no_leaks "CA mirror: no token in any argv, env, state or output"
+
+# the opt-out: stage A's command and every stage's script are what they are without the mirror
+gradle_world ca-off '// uses codeartifact'; gw_dist; LI_GRADLE_CA_MIRROR=0 LI_GRADLE_HOME="$GH" run_li
+eq "CA mirror, LI_GRADLE_CA_MIRROR=0: ACCEPTED" 0 "$RC"; show 0
+eq "...no init script in any volume" "" "$(ca_files)"
+ca_split "$WORK/ca-off-split"
+check "...every stage script is byte-identical to the one the mirror run sent" diff -r "$WORK/ca-on-split" "$WORK/ca-off-split"
+eq "...every docker exec argv is identical too (the mirror never touched a stage's command line)" "$CA_ON_EXEC" "$(ca_exec)"
+eq "...the only extra call is the removal of a script an earlier run may have left in the shared cache" 1 "$(calls | grep -cF ' rm -f -- /cache/gradle/init.d/li-ca-mirror.gradle' || true)"
+has "...and the run says the mirror is off" "$ERR" "the CodeArtifact mirror is off (LI_GRADLE_CA_MIRROR=0)"
+
+# a script an earlier run left in the shared cache is removed by a run that does not want the mirror
+gradle_world ca-stale '// uses codeartifact'; gw_dist; LI_GRADLE_HOME="$GH" run_li
+eq "CA mirror, stale script: the first run (mirror on) is ACCEPTED and leaves the script in the cache" "0|li-cache-X/gradle/init.d/li-ca-mirror.gradle" "$RC|$(ca_files)"
+LI_RUN_ID=20261129T100001-ab13 LI_GRADLE_CA_MIRROR=0 LI_GRADLE_HOME="$GH" run_li
+eq "...a second run with LI_GRADLE_CA_MIRROR=0 is ACCEPTED and removes it" "0|" "$RC|$(ca_files)"; show 0
+export LI_RUN_ID="$RUN_ID"
+
+# no Gradle token: no mirror (the existing "no CodeArtifact Gradle token" paths are unchanged), and a stale script goes
+gradle_world ca-notok '// a plain build'; gw_dist; : > "$W/claude/bin/fail-gradle"; LI_GRADLE_HOME="$GH" run_li
+eq "CA mirror, no Gradle token (a plain build): ACCEPTED, no init script" "0|" "$RC|$(ca_files)"; show 0
+has "...and the run says why" "$ERR" "no Gradle token held, so no CodeArtifact mirror init script"
+eq "...the removal call ran (a script of an earlier run must not outlive the token)" 1 "$(calls | grep -cF ' rm -f -- /cache/gradle/init.d/li-ca-mirror.gradle' || true)"
+# a repo without Gradle: nothing, not even the removal
+run_world ca-node; run_li
+eq "CA mirror, a node repo: ACCEPTED, no init script, no removal call" "0||0" "$RC|$(ca_files)|$(calls | grep -cF ' rm -f -- ' || true)"; show 0
+# a value that is neither 1 nor 0 is refused, never read as a default
+gradle_world ca-bad '// uses codeartifact'; gw_dist; LI_GRADLE_CA_MIRROR=yes LI_GRADLE_HOME="$GH" run_li
+eq "CA mirror, LI_GRADLE_CA_MIRROR=yes: refused (exit 1)" 1 "$RC"
+has "...naming the variable" "$ERR" "LI_GRADLE_CA_MIRROR must be 1 or 0, not 'yes'"
+lacks "...and no script was written" "$(ca_files)" "li-ca-mirror"
+
+# the script under a real Gradle, applied the way the stages get it: from $GRADLE_USER_HOME/init.d
+if command -v gradle >/dev/null 2>&1 && gradle --version >/dev/null 2>&1; then
+  CAG="$WORK/cag"; rm -rf "$CAG"; mkdir -p "$CAG/gh/init.d"
+  ca_text > "$CAG/gh/init.d/li-ca-mirror.gradle"
+  # runs after the script above (init.d is read in name order) and reports what it left in each repository list
+  cat > "$CAG/gh/init.d/zz-show.gradle" <<'SHOW'
+def nm = { it.name == 'liCaMirror' ? "liCaMirror=${it.url}:${it.credentials.username}" : it.name }
+gradle.settingsEvaluated { s ->
+  println "PM " + s.pluginManagement.repositories.collect(nm)
+  println "DRM " + s.dependencyResolutionManagement.repositories.collect(nm) + " " + s.dependencyResolutionManagement.repositoriesMode.get()
+}
+gradle.beforeProject { p -> p.afterEvaluate { println "PROJ " + p.repositories.collect(nm); println "BS1 " + p.buildscript.repositories.collect(nm).take(1) } }
+SHOW
+  # cag_run <settings text> <build text> <token|-|empty>: the PM/DRM/PROJ/BS1 lines Gradle printed (offline: nothing is downloaded)
+  cag_run() {
+    local p="$CAG/p"; rm -rf "$p"; mkdir -p "$p"; printf '%s\n' "$1" > "$p/settings.gradle"; printf '%s\n' "$2" > "$p/build.gradle"
+    case $3 in
+      -) ( cd "$p" && env -u ORG_GRADLE_PROJECT_codeartifactToken GRADLE_USER_HOME="$CAG/gh" gradle --no-daemon --offline -q help 2>&1 ) ;;
+      empty) ( cd "$p" && env ORG_GRADLE_PROJECT_codeartifactToken= GRADLE_USER_HOME="$CAG/gh" gradle --no-daemon --offline -q help 2>&1 ) ;;
+      *) ( cd "$p" && env ORG_GRADLE_PROJECT_codeartifactToken="$3" GRADLE_USER_HOME="$CAG/gh" gradle --no-daemon --offline -q help 2>&1 ) ;;
+    esac | grep -E '^(PM|DRM|PROJ|BS1) |rror|FAIL' || true
+  }
+  M="liCaMirror=$CAU:aws"
+  R=$(cag_run "rootProject.name = 'p'" "plugins { id 'java' }
+repositories { mavenCentral() }" dummy-token)
+  eq "real Gradle, token set, the settings name no repository: plugins get the mirror, then the Plugin Portal (added, or the plugin markers would be lost)" "PM [$M, Gradle Central Plugin Repository]" "$(grep '^PM ' <<<"$R")"
+  eq "...the project's own repositories come after the mirror" "PROJ [$M, MavenRepo]" "$(grep '^PROJ ' <<<"$R")"
+  eq "...the buildscript's first repository is the mirror" "BS1 [$M]" "$(grep '^BS1 ' <<<"$R")"
+  eq "...and the settings' dependency repositories stay empty (PREFER_PROJECT, none declared)" "DRM [] PREFER_PROJECT" "$(grep '^DRM ' <<<"$R")"
+  R=$(cag_run "rootProject.name = 'p'" "plugins { id 'java' }
+repositories { mavenCentral() }" -)
+  eq "real Gradle, no codeartifactToken property: it adds nothing (plugins, dependencies, buildscript)" "PM []|DRM [] PREFER_PROJECT|PROJ [MavenRepo]|BS1 [Gradle Central Plugin Repository]" "$(printf '%s' "$R" | tr '\n' '|' | sed 's/|$//')"
+  R=$(cag_run "rootProject.name = 'p'" "plugins { id 'java' }
+repositories { mavenCentral() }" empty)
+  eq "real Gradle, an empty codeartifactToken: it adds nothing either" "PM []|DRM [] PREFER_PROJECT|PROJ [MavenRepo]|BS1 [Gradle Central Plugin Repository]" "$(printf '%s' "$R" | tr '\n' '|' | sed 's/|$//')"
+  R=$(cag_run "pluginManagement { repositories { gradlePluginPortal(); mavenCentral() } }
+rootProject.name = 'p'" "plugins { id 'java' }" dummy-token)
+  eq "real Gradle, plugin repositories declared by the settings: the mirror is first, theirs follow in order" "PM [$M, Gradle Central Plugin Repository, MavenRepo]" "$(grep '^PM ' <<<"$R")"
+  R=$(cag_run "dependencyResolutionManagement { repositoriesMode = RepositoriesMode.FAIL_ON_PROJECT_REPOS; repositories { mavenCentral() } }
+rootProject.name = 'p'" "plugins { id 'java' }" dummy-token)
+  eq "real Gradle, FAIL_ON_PROJECT_REPOS: the mirror goes to the settings' repositories, none is added to the project (that would fail the build)" "DRM [$M, MavenRepo] FAIL_ON_PROJECT_REPOS|PROJ []" "$(grep -E '^(DRM|PROJ) ' <<<"$R" | tr '\n' '|' | sed 's/|$//')"
+  R=$(cag_run "dependencyResolutionManagement { repositories { mavenCentral() } }
+rootProject.name = 'p'" "plugins { id 'java' }" dummy-token)
+  eq "real Gradle, repositories only in the settings (the project declares none): the project still declares none, so the settings' list (mirror first) is used" "DRM [$M, MavenRepo] PREFER_PROJECT|PROJ []" "$(grep -E '^(DRM|PROJ) ' <<<"$R" | tr '\n' '|' | sed 's/|$//')"
+else
+  echo "SKIP  CA mirror under a real Gradle: no working gradle on PATH"
+fi
 
 echo "-- J2: the per-repo JDK reaches every stage container's JAVA_HOME and PATH (li_jdk_pick, once per run, in stage A)"
 # The sandbox's JDK locations are fixed container paths; java-select is asked for the LEVEL only (--print-level), so the
