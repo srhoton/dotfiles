@@ -1,0 +1,3 @@
+Tests: local-implement 4181/0 (51 new assertions), repo-gate 325/0, java-select 65/0 (default tier; docker tier not run while a live sweep used docker).
+mutation-probe VALID on the mirror tests; hand mutations caught (mirror last: 5 fail; no-op stale clear: 3 fail).
+Motivation: parity re-sweep 2026-12-20, repeated install FAILs from Maven Central 429 (prt-pricing-scales-svc, fin-stripeevent-fun, others). CodeArtifact returned 200 for spotless-lib-3.1.1.pom while Central returned 429.
