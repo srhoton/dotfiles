@@ -1,0 +1,5 @@
+Checked on temp repos (staged badly formatted a.py, unstaged modified b.py):
+- no ruff config: a.py and b.py untouched, NOTICE printed, exit 0 (master: both reformatted and staged, exit 2)
+- ruff.toml: only a.py reformatted and staged; b.py untouched
+- pytest config + failing test: exit 2; pytest config, no tests: exit 0
+hooks/tests/pre-commit-checks.sh 49/0.
