@@ -46,6 +46,28 @@ if [ -f "build.gradle" ] || [ -f "build.gradle.kts" ]; then
   # Java/Gradle project
   echo "Detected Java/Gradle project. Running spotlessApply..." >&2
   if [ -f "./gradlew" ]; then
+    # Gradle must run on the JDK the repo needs, not whatever /usr/bin/java picks
+    # (the highest installed JDK when JAVA_HOME is unset, which breaks
+    # google-java-format and Lombok on JDK 25). java-select makes the per-repo
+    # choice, as repo-gate does. A JAVA_HOME the caller already set is respected;
+    # no pick leaves the environment as it is.
+    if [ -z "${JAVA_HOME:-}" ]; then
+      JAVA_SELECT_BIN="${JAVA_SELECT:-$HOME/.claude/bin/java-select}"
+      if [ -x "$JAVA_SELECT_BIN" ]; then
+        # stdout "<level> <JAVA_HOME>", or nothing; its warnings go to our stderr.
+        JDK_PICK=$("$JAVA_SELECT_BIN" --with-level "$PWD" </dev/null) || JDK_PICK=""
+        JDK_LEVEL="${JDK_PICK%% *}"
+        JDK_HOME="${JDK_PICK#* }"
+        if [ -n "$JDK_PICK" ] && [ "$JDK_LEVEL" != "$JDK_PICK" ] && [ -n "$JDK_HOME" ]; then
+          export JAVA_HOME="$JDK_HOME"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          echo "pre-commit: JDK $JDK_LEVEL via java-select" >&2
+        fi
+      else
+        echo "pre-commit: java-select not found; Gradle runs on the default JDK." >&2
+      fi
+    fi
+
     if ./gradlew spotlessApply 2>&1 >&2; then
       echo "Spotless formatting applied." >&2
       git add -u 2>/dev/null || true
