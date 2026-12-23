@@ -32,7 +32,22 @@
     "anthropic-skills:google-workspace": "name-only",
     "anthropic-skills:morning": "name-only",
     "anthropic-skills:import-memory": "name-only",
-    "anthropic-skills:skill-creator": "name-only"
+    "anthropic-skills:skill-creator": "name-only",
+    "dataviz": "name-only",
+    "claude-api": "name-only",
+    "keybindings-help": "name-only",
+    "plugin-authoring": "name-only",
+    "run": "name-only",
+    "init": "name-only",
+    "security-review": "name-only",
+    "schedule": "name-only",
+    "loop": "name-only",
+    "anthropic-skills:computer-use": "name-only",
+    "anthropic-skills:built-in-browser": "name-only",
+    "anthropic-skills:chrome-browser": "name-only",
+    "anthropic-skills:deep-research": "name-only",
+    "anthropic-skills:android-widget-builder": "name-only",
+    "anthropic-skills:iphone-widget-builder": "name-only"
   },
   "hooks": {
     "Notification": [
@@ -260,10 +275,10 @@
     "aws-core@agent-toolkit-for-aws": false,
     "aws-data-analytics@agent-toolkit-for-aws": true,
     "discord@claude-plugins-official": false,
-    "gopls-lsp@claude-plugins-official": true,
+    "gopls-lsp@claude-plugins-official": false,
     "jdtls-lsp@claude-plugins-official": false,
-    "pyright-lsp@claude-plugins-official": true,
-    "typescript-lsp@claude-plugins-official": true
+    "pyright-lsp@claude-plugins-official": false,
+    "typescript-lsp@claude-plugins-official": false
   },
   "extraKnownMarketplaces": {
     "agent-toolkit-for-aws": {
@@ -295,6 +310,9 @@
     },
     {
       "serverName": "claude.ai Atlassian (2)"
+    },
+    {
+      "serverName": "claude.ai BambooHR"
     },
     {
       "serverName": "claude.ai Chili Piper"
@@ -354,6 +372,12 @@
       "serverName": "claude.ai Lucid"
     },
     {
+      "serverName": "claude.ai Masset"
+    },
+    {
+      "serverName": "claude.ai Meji Analytics"
+    },
+    {
       "serverName": "claude.ai Microsoft 365"
     },
     {
@@ -375,7 +399,13 @@
       "serverName": "claude.ai Planful"
     },
     {
+      "serverName": "claude.ai Ramp"
+    },
+    {
       "serverName": "claude.ai Retell"
+    },
+    {
+      "serverName": "claude.ai Rillet"
     },
     {
       "serverName": "claude.ai Salesforce"
@@ -393,6 +423,9 @@
       "serverName": "claude.ai Sparktoro"
     },
     {
+      "serverName": "claude.ai Stackadapt MCP"
+    },
+    {
       "serverName": "claude.ai Stripe"
     },
     {
@@ -400,6 +433,9 @@
     },
     {
       "serverName": "claude.ai Unbounce Landing Page Builder"
+    },
+    {
+      "serverName": "claude.ai Wingify"
     },
     {
       "serverName": "claude.ai Wispr Flow"
