@@ -42,11 +42,13 @@ export GH="$WORK/gh" WORK_LOG="$WORK/gh.log"
 
 ok()  { PASS=$((PASS + 1)); echo "ok    $1"; }
 bad() { FAIL=$((FAIL + 1)); echo "FAIL  $1"; echo "      got: $2"; }
+# A here-string, not a pipe: under pipefail `grep -q` closing a pipe early makes a match on a
+# large output look like a miss (and a `reject` pass).
 expect() {  # CASE OUTPUT PATTERN  (extended regex that must match)
-  if printf '%s\n' "$2" | grep -Eq -- "$3"; then ok "$1"; else bad "$1 (wanted /$3/)" "$2"; fi
+  if grep -Eq -- "$3" <<<"$2"; then ok "$1"; else bad "$1 (wanted /$3/)" "$2"; fi
 }
 reject() {  # CASE OUTPUT PATTERN  (extended regex that must NOT match)
-  if printf '%s\n' "$2" | grep -Eq -- "$3"; then bad "$1 (did not want /$3/)" "$2"; else ok "$1"; fi
+  if grep -Eq -- "$3" <<<"$2"; then bad "$1 (did not want /$3/)" "$2"; else ok "$1"; fi
 }
 eq() {  # CASE ACTUAL EXPECTED
   if [ "$2" = "$3" ]; then ok "$1"; else bad "$1" "'$2' (wanted '$3')"; fi
@@ -224,15 +226,15 @@ if [ -n "$REAL_HOOKS" ] && [ -f "$REAL_HOOKS/pre-commit-checks.sh" ]; then
   eq "the real pre-commit-checks.sh lets a plain repo commit" "$RC" 0
 
   # The real hook runs `git add -u` after formatting, which sweeps every modified
-  # tracked file into the index. Stub ruff rewrites a.txt (an --add path) and
-  # stub pytest passes; the hook sees a pyproject.toml, so it takes the Python path.
+  # tracked file into the index. Stub gofmt rewrites a.txt (an --add path) and
+  # stub go passes; the hook sees a go.mod, so it takes the Go path.
   mkdir -p "$WORK/stubbin"
-  printf '#!/bin/sh\n[ "$1" = format ] && echo formatted >> a.txt\nexit 0\n' > "$WORK/stubbin/ruff"
-  printf '#!/bin/sh\nexit 0\n' > "$WORK/stubbin/pytest"
-  chmod +x "$WORK/stubbin/ruff" "$WORK/stubbin/pytest"
+  printf '#!/bin/sh\necho formatted >> a.txt\nexit 0\n' > "$WORK/stubbin/gofmt"
+  printf '#!/bin/sh\nexit 0\n' > "$WORK/stubbin/go"
+  chmod +x "$WORK/stubbin/gofmt" "$WORK/stubbin/go"
   mkrepo
-  echo '[project]' > "$R/pyproject.toml"; echo a0 > "$R/a.txt"; echo b0 > "$R/b.txt"
-  git -C "$R" add pyproject.toml a.txt b.txt; git -C "$R" commit -q -m "py project"
+  echo 'module synthetic' > "$R/go.mod"; echo a0 > "$R/a.txt"; echo b0 > "$R/b.txt"
+  git -C "$R" add go.mod a.txt b.txt; git -C "$R" commit -q -m "go project"
   echo a1 >> "$R/a.txt"; echo b1 >> "$R/b.txt"
   OUT=$(cd "$R" && PATH="$WORK/stubbin:$PATH" COMMIT_NOTES_HOOKS_DIR="$REAL_HOOKS" "$CN" -m "$MSGF" --add a.txt 2>&1); RC=$?
   eq "real hook sweeping b.txt with git add -u: exit 0" "$RC" 0
@@ -516,6 +518,87 @@ mkrepo
 echo s > "$R/staged.txt"
 cn -m "$MSGF" --add staged.txt
 reject "no warning when nothing is left untracked" "$OUT" "WARNING"
+
+# ---- quiet hook output -----------------------------------------------------------
+# A hook that prints far more than anyone should read: 3000 numbered lines.
+noisy() { printf '#!/bin/bash\ncat >/dev/null\nfor i in $(seq 1 3000); do echo "noise-line-$i"; echo "err-line-$i" >&2; done\n%s\n' "$1"; }
+log_of() { printf '%s\n' "$OUT" | sed -n "s/.*$1.*(log: \(.*\))\$/\1/p" | head -1; }
+mkdir -p "$WORK/hooks-noisy-ok" "$WORK/hooks-noisy-fail" "$WORK/hooks-noisy-push" "$WORK/hooks-warn"
+noisy 'exit 0' > "$WORK/hooks-noisy-ok/pre-commit-checks.sh"
+noisy 'exit 0' > "$WORK/hooks-noisy-ok/guard-pr-state.sh"
+noisy 'exit 2' > "$WORK/hooks-noisy-fail/pre-commit-checks.sh"
+noisy 'exit 7' > "$WORK/hooks-noisy-push/guard-pr-state.sh"
+printf '#!/bin/bash\ncat >/dev/null\necho "{\\"hookSpecificOutput\\":{\\"additionalContext\\":\\"PR #5 has 1 approval(s)\\"}}"\n' > "$WORK/hooks-warn/guard-pr-state.sh"
+
+mkrepo
+echo q > "$R/q.txt"
+OUT=$(cd "$R" && COMMIT_NOTES_HOOKS_DIR="$WORK/hooks-noisy-ok" "$CN" -m "$MSGF" --add q.txt --push 2>&1); RC=$?
+eq "noisy passing hooks: exit 0" "$RC" 0
+reject "  their output is not streamed" "$OUT" "(noise|err)-line-"
+expect "  pre-commit: one line with a log path" "$OUT" "^commit-notes: pre-commit-checks\.sh: passed \(log: .+\)$"
+expect "  pre-push: one line with a log path" "$OUT" "^commit-notes: guard-pr-state\.sh: passed \(log: .+\)$"
+eq "  the log holds the whole output, stdout and stderr" "$(grep -c . "$(log_of pre-commit-checks)")" "6000"
+if [ "$(printf '%s' "$OUT" | wc -c)" -lt 2500 ]; then ok "  the whole run prints little"; else bad "  the whole run prints little" "$(printf '%s' "$OUT" | wc -c) bytes"; fi
+expect "  the staged stat is still printed" "$OUT" "q\.txt \| 1 \+"
+expect "  and git's own short summary" "$OUT" "1 file changed, 1 insertion"
+
+mkrepo
+echo f > "$R/f.txt"; before=$(git -C "$R" rev-parse HEAD)
+OUT=$(cd "$R" && COMMIT_NOTES_HOOKS_DIR="$WORK/hooks-noisy-fail" "$CN" -m "$MSGF" --add f.txt 2>&1); RC=$?
+eq "noisy failing hook: its exit code" "$RC" 2
+eq "  and the commit is blocked" "$(git -C "$R" rev-parse HEAD)" "$before"
+expect "  shows the last line" "$OUT" "^err-line-3000$"
+reject "  but not the start" "$OUT" "^noise-line-1$"
+eq "  only the last 40 lines" "$(printf '%s\n' "$OUT" | grep -cE '^(noise|err)-line-')" "40"
+expect "  names the full log" "$OUT" "full log: .+pre-commit-checks\.sh\.log"
+expect "  says it blocked" "$OUT" "pre-commit-checks\.sh blocked the commit \(exit 2\)"
+
+mkrepo
+echo w > "$R/w.txt"
+OUT=$(cd "$R" && COMMIT_NOTES_HOOKS_DIR="$WORK/hooks-noisy-push" "$CN" -m "$MSGF" --add w.txt --push 2>&1); RC=$?
+eq "noisy failing pre-push hook: its exit code" "$RC" 7
+expect "  shows the tail" "$OUT" "^err-line-3000$"
+eq "  nothing reached origin" "$(git --git-dir="$O" branch --list feature/synthetic | wc -l | tr -d ' ')" "0"
+
+# One huge line is capped by bytes.
+mkrepo
+mkdir -p "$R/.git/hooks"
+printf '#!/bin/sh\nawk '\''BEGIN{for(i=0;i<20000;i++) printf "x"; print ""}'\''\nexit 1\n' > "$R/.git/hooks/pre-commit"
+chmod +x "$R/.git/hooks/pre-commit"
+echo h > "$R/h.txt"
+cn -m "$MSGF" --add h.txt
+eq "failing git hook with one 20k line: blocked" "$RC" 1
+if [ "$(printf '%s' "$OUT" | wc -c)" -lt 6000 ]; then ok "  output is capped by bytes"; else bad "  output is capped by bytes" "$(printf '%s' "$OUT" | wc -c) bytes"; fi
+
+# A noisy git hook that passes (commit and push both).
+mkrepo
+mkdir -p "$R/.git/hooks"
+printf '#!/bin/sh\nseq 1 500 | sed s/^/githook-/\nexit 0\n' > "$R/.git/hooks/pre-commit"
+cp "$R/.git/hooks/pre-commit" "$R/.git/hooks/pre-push"
+chmod +x "$R/.git/hooks/pre-commit" "$R/.git/hooks/pre-push"
+echo g > "$R/g.txt"
+cn -m "$MSGF" --add g.txt --push
+eq "noisy passing git hooks: exit 0" "$RC" 0
+reject "  not streamed" "$OUT" "githook-"
+expect "  git commit line with log" "$OUT" "^commit-notes: git commit: passed \(log: .+\)$"
+expect "  git push line with log" "$OUT" "^commit-notes: git push: passed \(log: .+\)$"
+expect "  still reports the push" "$OUT" "commit-notes: pushed [0-9a-f]+ to feature/synthetic"
+
+# --full-log streams everything.
+mkrepo
+echo q > "$R/q.txt"
+OUT=$(cd "$R" && COMMIT_NOTES_HOOKS_DIR="$WORK/hooks-noisy-ok" "$CN" -m "$MSGF" --add q.txt --full-log 2>&1); RC=$?
+eq "--full-log: exit 0" "$RC" 0
+expect "  streams the first line" "$OUT" "^noise-line-1$"
+expect "  and the last" "$OUT" "^err-line-3000$"
+reject "  with no log line" "$OUT" "passed \(log:"
+
+# A passing hook's warning to the harness is still shown.
+mkrepo
+echo q > "$R/q.txt"
+OUT=$(cd "$R" && COMMIT_NOTES_HOOKS_DIR="$WORK/hooks-warn" "$CN" -m "$MSGF" --add q.txt --push 2>&1); RC=$?
+eq "guard-pr-state warning on a passing push: exit 0" "$RC" 0
+expect "  the warning is printed" "$OUT" "PR #5 has 1 approval"
 
 # ---- usage ----------------------------------------------------------------------
 mkrepo

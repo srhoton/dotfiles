@@ -9,7 +9,7 @@
 # default branch.
 #
 # Usage:
-#   commit-notes -m MSGFILE [-n NOTESFILE] [--add PATH...] [--push] [-N]
+#   commit-notes -m MSGFILE [-n NOTESFILE] [--add PATH...] [--push] [-N] [--full-log]
 #
 #   -m MSGFILE    commit message file (required); committed with `git commit -F`
 #   -n NOTESFILE  note text; attached to the new commit with `git notes add -F`
@@ -39,6 +39,15 @@
 #   -N            dry run: print every command it would run and the staged stat;
 #                 changes nothing visible (staging is done in a throwaway index).
 #                 The hook is not run, so the stat can differ from a real run.
+#   --full-log    stream all hook, `git commit` and `git push` output as it
+#                 comes, instead of the short form below.
+#
+# Output of hooks: each Claude Code hook, `git commit` and `git push` (which run
+# git's own hooks) write to a log file in a temp dir. On success a Claude hook
+# prints `<name>: passed (log: PATH)`, plus any warning it sent to the harness
+# (`additionalContext`); git output of up to 15 lines and 2000 bytes is shown as is, longer
+# output becomes the same one line. On failure the last 40 lines (at most 4000
+# bytes) and the log path are printed. Exit codes are the commands' own.
 #
 # Exit codes: 0 ok, 3 usage or guard refusal, otherwise the failing command's
 # exit code (git, or a Claude Code hook that blocked).
@@ -65,7 +74,7 @@ usage() { sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//' | sed '1d'; }
 die_usage() { echo "$SELF: $*" >&2; echo "try: $SELF --help" >&2; exit 3; }
 refuse() { echo "$SELF: $*" >&2; exit 3; }
 
-MSG=""; NOTES=""; PUSH=0; DRY=0
+MSG=""; NOTES=""; PUSH=0; DRY=0; FULL_LOG=0; LOGDIR=""
 ADD=()
 
 while [ $# -gt 0 ]; do
@@ -82,6 +91,7 @@ while [ $# -gt 0 ]; do
       [ "$got" = 1 ] || die_usage "--add needs at least one path" ;;
     --push) PUSH=1; shift ;;
     -N) DRY=1; shift ;;
+    --full-log) FULL_LOG=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die_usage "unknown argument '$1'" ;;
   esac
@@ -115,6 +125,48 @@ step() {
   "$@"
 }
 
+# Run CMD... with stdout and stderr in a log file, then report briefly. KIND
+# `hook` prints one line on success; `git` shows short output as is. Returns
+# CMD's exit code. With --full-log, or when no log dir can be made, CMD just runs.
+run_logged() { # KIND NAME CMD...
+  local kind=$1 name=$2 log rc
+  shift 2
+  if [ "$FULL_LOG" = 1 ]; then "$@"; return; fi
+  if [ -z "$LOGDIR" ]; then
+    LOGDIR=$(mktemp -d "${TMPDIR:-/tmp}/commit-notes-logs.XXXXXX") || { LOGDIR=""; "$@"; return; }
+  fi
+  log="$LOGDIR/${name// /-}.log"
+  "$@" > "$log" 2>&1
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    { echo "$SELF: $name failed (exit $rc); last lines of its output:"
+      tail -n 40 "$log" | tail -c 4000
+      echo "$SELF: full log: $log"
+    } >&2
+  elif [ "$kind" = git ] && [ "$(wc -l < "$log")" -le 15 ] && [ "$(wc -c < "$log")" -le 2000 ]; then
+    cat "$log"
+  else
+    echo "$SELF: $name: passed (log: $log)"
+    # A hook can pass and still warn through the harness protocol (guard-pr-state: approvals
+    # that a push would dismiss). That must not disappear into the log.
+    grep -a '"additionalContext"' "$log" | head -c 2000
+  fi
+  return "$rc"
+}
+
+hook_exec() { # HOOK-PATH COMMAND-TEXT
+  printf '{"tool_input":{"command":"%s"}}' "$2" | (cd "$TOP" && bash "$1")
+}
+
+# `step` for git commands whose output includes git's own hooks.
+git_step() { # NAME CMD...
+  local name=$1
+  shift
+  printf '%s' "$PFX"; printf ' %q' "$@"; printf '\n'
+  [ "$DRY" = 1 ] && return 0
+  run_logged git "$name" "$@"
+}
+
 # Run a Claude Code hook with the stdin the harness would send for COMMAND.
 # Returns the hook's exit code. A hook file that is not installed is skipped.
 claude_hook() { # HOOK-FILENAME COMMAND-TEXT
@@ -122,7 +174,7 @@ claude_hook() { # HOOK-FILENAME COMMAND-TEXT
   printf '%s hook %s (as for: %s)\n' "$PFX" "$1" "$2"
   [ "$DRY" = 1 ] && return 0
   [ -f "$hook" ] || return 0
-  printf '{"tool_input":{"command":"%s"}}' "$2" | (cd "$TOP" && bash "$hook")
+  run_logged hook "$1" hook_exec "$hook" "$2"
 }
 
 # Paths staged in the index (relative to the repo root; one entry per path, no
@@ -266,7 +318,7 @@ if [ "$DRY" != 1 ]; then
   echo "$SELF: staged changes (after the pre-commit hook):"
   git diff --cached --stat
 fi
-step git commit -F "$MSG" || commit_failed $?
+git_step "git commit" git commit -F "$MSG" || commit_failed $?
 
 # ---- notes ----------------------------------------------------------------------
 if [ -n "$NOTES" ]; then
@@ -295,9 +347,9 @@ claude_hook guard-pr-state.sh "git push" || { rc=$?; echo "$SELF: guard-pr-state
 UPSTREAM=$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null) || UPSTREAM=""
 UP_REMOTE=$(git config --get "branch.$BRANCH.remote" 2>/dev/null) || UP_REMOTE=""
 if [ -n "$UPSTREAM" ] && [ -n "$UP_REMOTE" ] && [ "$UPSTREAM" = "$UP_REMOTE/$BRANCH" ]; then
-  step git push || { rc=$?; echo "$SELF: push failed (exit $rc); the commit exists locally" >&2; exit "$rc"; }
+  git_step "git push" git push || { rc=$?; echo "$SELF: push failed (exit $rc); the commit exists locally" >&2; exit "$rc"; }
 else
-  step git push -u origin HEAD || { rc=$?; echo "$SELF: push failed (exit $rc); the commit exists locally" >&2; exit "$rc"; }
+  git_step "git push" git push -u origin HEAD || { rc=$?; echo "$SELF: push failed (exit $rc); the commit exists locally" >&2; exit "$rc"; }
 fi
 
 if [ "$DRY" = 1 ]; then
@@ -312,7 +364,7 @@ echo "$SELF: pushed $(git rev-parse --short=7 HEAD) to $BRANCH"
 if [ -n "$NOTES" ]; then
   git ls-remote --exit-code "$REMOTE" refs/notes/commits >/dev/null 2>&1
   case $? in
-    0) step git push "$REMOTE" refs/notes/commits || { rc=$?; echo "$SELF: the commit was pushed but pushing refs/notes/commits failed (exit $rc)" >&2; exit "$rc"; } ;;
+    0) git_step "git push notes" git push "$REMOTE" refs/notes/commits || { rc=$?; echo "$SELF: the commit was pushed but pushing refs/notes/commits failed (exit $rc)" >&2; exit "$rc"; } ;;
     2) echo "$SELF: NOTICE: $REMOTE has no refs/notes/commits, so the note stays local (not pushed unasked). To publish it: git push $REMOTE refs/notes/commits" ;;
     *) echo "$SELF: WARNING: could not check $REMOTE for refs/notes/commits; notes not pushed" ;;
   esac

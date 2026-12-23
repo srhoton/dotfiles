@@ -1,0 +1,550 @@
+#!/usr/bin/env python3
+#
+# test-run - run a few tests (Gradle, vitest or jest) with the repo's setup and print a short result.
+#
+# Usage:
+#   test-run [-C dir] [--full-log] [--task NAME] <test filter>...
+#
+#   <test filter>  Gradle: each one becomes `--tests <filter>` (class, method or pattern).
+#                  vitest/jest: passed to the runner as test-file filters.
+#   -C dir         Run against the git repo containing dir (default: cwd).
+#   --task NAME    Gradle only: the Test task to run instead of `test` (e.g. dynamoLocalTest,
+#                  :core:test).
+#   --full-log     Print the whole runner log before the summary.
+#   -h, --help     Show this help.
+#
+# Detected at the repo root, as repo-gate does: gradle = gradlew + build.gradle[.kts], node =
+# package.json (vitest or jest from the test script, else the dependencies). A repo with both picks
+# node when every filter looks like a file path (has a / or a .js/.ts ending), else gradle.
+#
+# gradle   JDK from the sibling java-select; CodeArtifact token from ca-token only under repo-gate's
+#          conditions. A temporary init script makes every Test task run (never UP-TO-DATE or from
+#          the build cache), lets a task with no matching test pass so this script can judge the
+#          whole run, and turns off Jacoco coverage verification (a filtered run cannot meet it).
+#          Only result XML written by this run is counted.
+# node     Package manager from the lockfile (pnpm through `mise exec` when the repo has a mise
+#          config); frozen install first when node_modules is missing or stale (pnpm's
+#          ERR_PNPM_IGNORED_BUILDS is noted and does not stop the run). Runs the runner
+#          itself with coverage off, keeping the test script's leading VAR=value settings and its
+#          --config / --maxWorkers / --runInBand / --forceExit options. Counts come from the
+#          runner's JSON report of this run.
+#
+# Output: totals, failing test names, the first failure (or compile errors when the build fails
+# before any test), `log: <path>`, then `TEST-RUN: PASS` or `TEST-RUN: FAIL`. PASS needs at least one
+# passing test, no failure and a zero exit from the runner: no matching tests is a FAIL. A
+# CodeArtifact 401 adds a hint: the token is likely stale, and how to refresh it.
+#
+# Exit codes: 0 PASS; 1 FAIL; 2 usage error, not a git repo, or no recognizable project; 130
+# interrupted.
+#
+# Environment (for tests):
+#   TEST_RUN_FAKE_BIN     directory prepended to PATH (stub pnpm/mise/...)
+#   TEST_RUN_CA_TOKEN     path to use instead of the sibling ca-token
+#   TEST_RUN_JAVA_SELECT  path to use instead of the sibling java-select
+#
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+SELF = os.path.realpath(__file__)
+SELF_DIR = os.path.dirname(SELF)
+sys.path.insert(0, os.path.join(SELF_DIR, "lib"))
+sys.dont_write_bytecode = True
+
+import gradle_xml  # noqa: E402
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+JS_FILTER = re.compile(r"/|\.(?:[cm]?[jt]sx?)$")
+
+INIT_SCRIPT = """allprojects {
+    tasks.withType(Test).configureEach {
+        outputs.upToDateWhen { false }
+        outputs.doNotCacheIf('test-run always runs the tests') { true }
+        filter.failOnNoMatchingTests = false
+    }
+    tasks.configureEach { t ->
+        if (t.class.name.contains('JacocoCoverageVerification')) {
+            t.enabled = false
+        }
+    }
+}
+"""
+
+
+def usage() -> None:
+    with open(SELF) as fh:
+        lines = fh.read().splitlines()[1:]
+    for line in lines:
+        if not line.startswith("#"):
+            break
+        print(line[2:] if line.startswith("# ") else line[1:])
+
+
+def die_usage(msg: str) -> None:
+    print(f"test-run: {msg}", file=sys.stderr)
+    print("usage: test-run [-C dir] [--full-log] [--task NAME] <test filter>...", file=sys.stderr)
+    sys.exit(2)
+
+
+class Run:
+    def __init__(self, root: str, full_log: bool) -> None:
+        self.root = root
+        self.full_log = full_log
+        self.logdir = tempfile.mkdtemp(prefix="test-run.")
+        self.log = os.path.join(self.logdir, "test.log")
+        self.secrets: list[str] = []
+
+    def execute(self, cmd: list[str], env: dict[str, str] | None = None, log: str | None = None) -> int:
+        """Run cmd in the repo root, output to the log (ANSI stripped, any token blanked)."""
+        log = log or self.log
+        with open(log, "wb") as fh:
+            try:
+                rc = subprocess.run(
+                    cmd, cwd=self.root, env=env, stdin=subprocess.DEVNULL, stdout=fh, stderr=subprocess.STDOUT
+                ).returncode
+            except OSError as exc:
+                fh.write(f"{cmd[0]}: {exc.strerror}\n".encode())
+                rc = 127
+        text = ANSI.sub("", read(log))
+        for secret in self.secrets:
+            text = text.replace(secret, "***")
+        with open(log, "w") as fh:
+            fh.write(text)
+        return rc
+
+    def finish(self, lines: list[str], passed: bool, log: str | None = None) -> int:
+        log = log or self.log
+        if self.full_log and os.path.exists(log):
+            print(read(log).rstrip("\n"))
+        for line in lines:
+            for secret in self.secrets:
+                line = line.replace(secret, "***")
+            print(line)
+        print(f"log: {log}" if os.path.exists(log) else f"log: {self.logdir}")
+        print("TEST-RUN: PASS" if passed else "TEST-RUN: FAIL")
+        return 0 if passed else 1
+
+    def ca_token(self, kind: str, var: str, env: dict[str, str]) -> str | None:
+        """Put VAR (from ca-token) into env. Returns an error line, or None."""
+        if env.get(var):
+            self.secrets.append(env[var])
+            return None
+        ca = os.environ.get("TEST_RUN_CA_TOKEN") or os.path.join(SELF_DIR, "ca-token")
+        try:
+            proc = subprocess.run(
+                [ca, "--env", kind], capture_output=True, text=True, stdin=subprocess.DEVNULL, check=False
+            )
+            rc, out, err = proc.returncode, proc.stdout.strip(), proc.stderr
+        except OSError as exc:
+            rc, out, err = 127, "", str(exc)
+        m = re.fullmatch(rf"export {var}='([^\n]+)'", out)
+        if rc == 0 and m:
+            env[var] = m.group(1).replace("'\\''", "'")
+            self.secrets.append(env[var])
+            return None
+        hint = next((ln.replace("ca-token: ", "") for ln in err.splitlines() if "aws sso login" in ln), "")
+        return f"CodeArtifact token unavailable (ca-token exit {rc})" + (f": {hint}" if hint else "")
+
+
+def read(path: str) -> str:
+    with open(path, errors="replace") as fh:
+        return fh.read()
+
+
+def grep(paths: list[str], pattern: str, flags: int = 0) -> bool:
+    rx = re.compile(pattern, flags)
+    return any(os.path.isfile(p) and rx.search(read(p)) for p in paths)
+
+
+# Stack frames inside libraries and the runtime say nothing about the failing test.
+NOISE_FRAME = re.compile(
+    r"^\s*at .*(node_modules|node:internal|<anonymous>\)$)"
+    r"|^\s*at (app//|java\.base\S*/)?(org\.junit\.|java\.|jdk\.)"
+)
+
+
+def excerpt_lines(text: str, root: str, limit: int) -> list[str]:
+    """The first `limit` useful lines of a failure message, paths relative to the repo."""
+    for prefix in {os.path.realpath(root) + os.sep, root + os.sep}:
+        text = text.replace(prefix, "")
+    return [ln for ln in text.splitlines() if not NOISE_FRAME.search(ln)][:limit]
+
+
+# ---- Gradle --------------------------------------------------------------------------------------
+def result_files(root: str) -> dict[str, tuple[int, int, int]]:
+    """Every build/test-results XML with what identifies this particular write of it."""
+    found = {}
+    for base, dirs, files in os.walk(root):
+        dirs[:] = [d for d in dirs if d not in ("node_modules", ".git")]
+        if "/build/test-results/" not in base + "/":
+            continue
+        for name in files:
+            if name.endswith(".xml"):
+                path = os.path.join(base, name)
+                st = os.stat(path)
+                found[path] = (st.st_mtime_ns, st.st_ino, st.st_size)
+    return found
+
+
+def build_failure_excerpt(log_text: str) -> list[str]:
+    lines = log_text.splitlines()
+    compile_rx = re.compile(r"\.(?:java|kt|kts|groovy):\d+: error:|^e: |^error: ")
+    out: list[str] = []
+    shown = -1
+    for i, line in enumerate(lines):
+        if out and line.startswith("FAILURE:"):  # Gradle repeats the errors below this
+            break
+        if compile_rx.search(line):
+            for j in range(max(i, shown + 1), min(i + 4, len(lines))):
+                if j > i and (lines[j].startswith("> Task") or lines[j].startswith("FAILURE:")):
+                    break
+                out.append("  " + lines[j])
+                shown = j
+        if len(out) >= 30:
+            break
+    if out:
+        return ["Compile errors:"] + out[:30]
+    for i, line in enumerate(lines):
+        if "What went wrong" in line:
+            return ["Build failed:"] + ["  " + ln for ln in lines[i : i + 20]]
+    return ["Output tail:"] + ["  " + ln for ln in lines[-20:]]
+
+
+def failure_excerpt(r, root: str) -> list[str]:
+    """gradle_xml's excerpt, cut short: the XML's text repeats its message as the first line."""
+    if not r.names:
+        return []
+    first = (r.first or "").splitlines()
+    if len(first) > 1 and first[0] == first[1]:
+        first = first[1:]
+    first = excerpt_lines("\n".join(first), root, 12)
+    return gradle_xml.excerpt(r._replace(first="\n".join(first))).splitlines()
+
+
+def auth_hint(log_text: str, kind: str) -> list[str]:
+    """A CodeArtifact 401: almost always a stale token, not a missing package."""
+    status = re.search(r"status code 401|\b401 Unauthorized\b|ERR_PNPM_FETCH_401|\bE401\b", log_text)
+    if not status or not re.search("codeartifact", log_text, re.I):
+        return []
+    where = " (it may be an old codeartifactToken in ~/.gradle/gradle.properties)" if kind == "gradle" else ""
+    return [
+        f"CodeArtifact answered 401: the token is likely stale{where}. Refresh and rerun in one command:",
+        f'  eval "$(~/.claude/bin/ca-token --env {kind} --refresh)" && test-run ...',
+    ]
+
+
+def run_gradle(run: Run, task: str, filters: list[str]) -> int:
+    root = run.root
+    env = dict(os.environ, NO_COLOR="1")
+    build_files = [
+        os.path.join(root, n)
+        for n in ("build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts")
+    ]
+    gradle_home = env.get("GRADLE_USER_HOME") or os.path.join(os.path.expanduser("~"), ".gradle")
+    configured = grep(
+        [os.path.join(gradle_home, "gradle.properties"), os.path.join(root, "gradle.properties")],
+        r"^[ \t]*codeartifactToken[ \t]*[=:][ \t]*[^ \t\n]",
+        re.M,
+    )
+    var = "ORG_GRADLE_PROJECT_codeartifactToken"
+    if env.get(var):
+        run.secrets.append(env[var])
+    elif grep(build_files, "codeartifact", re.I) and not configured:
+        err = run.ca_token("gradle", var, env)
+        if err:
+            return run.finish([err], False)
+
+    note = ""
+    sel = os.environ.get("TEST_RUN_JAVA_SELECT") or os.path.join(SELF_DIR, "java-select")
+    if os.access(sel, os.X_OK):
+        pick = subprocess.run(
+            [sel, "--with-level", root], stdout=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL, check=False
+        ).stdout.strip()
+        level, _, home = pick.partition(" ")
+        if home:
+            env["JAVA_HOME"] = home
+            env["PATH"] = f"{home}/bin:{env.get('PATH', '')}"
+            note = f" (JDK {level})"
+
+    init = os.path.join(run.logdir, "test-run.init.gradle")
+    with open(init, "w") as fh:
+        fh.write(INIT_SCRIPT)
+    cmd = ["./gradlew", task]
+    for f in filters:
+        cmd += ["--tests", f]
+    cmd += ["--init-script", init, "--console=plain"]
+
+    before = result_files(root)
+    t0 = time.monotonic()
+    rc = run.execute(cmd, env)
+    secs = int(time.monotonic() - t0)
+    fresh = sorted(p for p, sig in result_files(root).items() if before.get(p) != sig)
+
+    r = gradle_xml.parse(fresh)
+    lines = [
+        f"gradle {task}{note}: {r.tests} tests, {r.failures} failures, {r.errors} errors, {r.skipped} skipped"
+        f" ({secs}s)"
+    ]
+    if r.unparseable:
+        lines.append(f"{r.unparseable} unparseable result file(s)")
+    bad = r.failures + r.errors + r.unparseable
+    lines += failure_excerpt(r, root)
+    if rc != 0:
+        lines.append(f"gradle exit {rc}")
+        if not r.names:
+            text = read(run.log)
+            lines += build_failure_excerpt(text) + auth_hint(text, "gradle")
+    elif not bad and r.tests - r.skipped <= 0:
+        if r.tests:
+            lines.append(f"no tests ran: all {r.skipped} matched test(s) are skipped")
+        else:
+            lines.append(f"no tests matched: {' '.join(filters)} (or task {task} ran no tests)")
+    return run.finish(lines, rc == 0 and not bad and r.tests - r.skipped > 0)
+
+
+# ---- Node ----------------------------------------------------------------------------------------
+def detect_runner(pkg: dict) -> str:
+    text = str((pkg.get("scripts") or {}).get("test", ""))
+    deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
+    for source in (text, deps):
+        for name in ("vitest", "jest"):
+            if name in source:
+                return name
+    return ""
+
+
+def script_settings(scripts: dict, runner: str, name: str = "test", depth: int = 0) -> tuple[dict, list[str]]:
+    """(VAR=value settings, options worth keeping) of the runner call inside the test script."""
+    for segment in re.split(r"&&|\|\||;", str(scripts.get(name, ""))):
+        try:
+            toks = shlex.split(segment)
+        except ValueError:
+            continue
+        env: dict[str, str] = {}
+        while toks and (toks[0] == "cross-env" or re.match(r"^[A-Za-z_]\w*=", toks[0])):
+            tok = toks.pop(0)
+            if tok != "cross-env":
+                key, _, value = tok.partition("=")
+                env[key] = value
+        at = next((i for i, t in enumerate(toks) if os.path.basename(t) in (runner, f"{runner}.js")), None)
+        if at is not None:
+            opts: list[str] = []
+            rest = toks[at + 1 :]
+            i = 0
+            while i < len(rest):
+                flag = rest[i].split("=", 1)[0]
+                if flag in ("--config", "-c", "--maxWorkers"):
+                    opts.append(rest[i])
+                    if "=" not in rest[i] and i + 1 < len(rest):
+                        i += 1
+                        opts.append(rest[i])
+                elif flag in ("--runInBand", "-i", "--forceExit"):
+                    opts.append(rest[i])
+                i += 1
+            return env, opts
+        if depth < 3 and toks and toks[0] in ("pnpm", "npm", "yarn"):
+            words = [t for t in toks[1:] if t != "run"]
+            if words and words[0] in scripts:
+                sub_env, opts = script_settings(scripts, runner, words[0], depth + 1)
+                if sub_env or opts:
+                    return {**env, **sub_env}, opts
+    return {}, []
+
+
+def package_manager(root: str) -> tuple[list[str], list[str], str, list[str]]:
+    """(exec prefix, frozen install command, lockfile or "", install markers), as repo-gate picks."""
+    here = lambda *p: os.path.join(root, *p)  # noqa: E731
+    mise_cfg = any(os.path.isfile(here(n)) for n in ("mise.toml", ".mise.toml", ".tool-versions"))
+    if os.path.isfile(here("pnpm-lock.yaml")):
+        from shutil import which
+
+        pm = ["mise", "exec", "--", "pnpm"] if mise_cfg and which("mise") else ["pnpm"]
+        return (
+            pm + ["exec"],
+            pm + ["install", "--frozen-lockfile"],
+            here("pnpm-lock.yaml"),
+            [here("node_modules", ".modules.yaml")],
+        )
+    if os.path.isfile(here("package-lock.json")):
+        return (
+            ["npx", "--no-install"],
+            ["npm", "ci"],
+            here("package-lock.json"),
+            [here("node_modules", ".package-lock.json")],
+        )
+    if os.path.isfile(here("yarn.lock")):
+        return (
+            ["yarn"],
+            ["yarn", "install", "--immutable"],
+            here("yarn.lock"),
+            [here("node_modules", ".yarn-integrity"), here("node_modules", ".yarn-state.yml")],
+        )
+    return ["npx", "--no-install"], [], "", []
+
+
+def stale(lockfile: str, markers: list[str]) -> bool:
+    marker = next((m for m in markers if os.path.isfile(m)), "")
+    return not marker or os.stat(lockfile).st_mtime_ns > os.stat(marker).st_mtime_ns
+
+
+def run_node(run: Run, filters: list[str]) -> int:
+    root = run.root
+    try:
+        pkg = json.loads(read(os.path.join(root, "package.json")))
+        scripts = pkg.get("scripts") or {}
+        runner = detect_runner(pkg)
+    except (ValueError, AttributeError, TypeError):
+        return run.finish(["package.json unparseable"], False)
+    if not runner:
+        return run.finish(["neither vitest nor jest in the test script or the dependencies"], False)
+
+    env = dict(os.environ, NO_COLOR="1", FORCE_COLOR="0")
+    if env.get("AWS_CODEARTIFACT_TOKEN"):  # before the install, whose output must be blanked too
+        run.secrets.append(env["AWS_CODEARTIFACT_TOKEN"])
+    notes: list[str] = []
+    exec_prefix, install, lockfile, markers = package_manager(root)
+    missing = not os.path.isdir(os.path.join(root, "node_modules"))
+    if install and (missing or stale(lockfile, markers)):
+        npmrc = os.path.join(root, ".npmrc")
+        if not env.get("AWS_CODEARTIFACT_TOKEN") and grep([npmrc], "AWS_CODEARTIFACT_TOKEN"):
+            err = run.ca_token("npm", "AWS_CODEARTIFACT_TOKEN", env)
+            if err:
+                return run.finish([err], False)
+        install_log = os.path.join(run.logdir, "install.log")
+        rc = run.execute(install, env, install_log)
+        if rc != 0 and "ERR_PNPM_IGNORED_BUILDS" in read(install_log):
+            # pnpm installed everything and then exits 1 because it ran no dependency build script.
+            notes.append(f"note: pnpm skipped dependency build scripts (ERR_PNPM_IGNORED_BUILDS), see {install_log}")
+        elif rc != 0:
+            tail = read(install_log).splitlines()[-20:]
+            out = [f"{' '.join(install)} failed (exit {rc})"] + ["  " + ln for ln in tail]
+            return run.finish(out + auth_hint(read(install_log), "npm"), False, install_log)
+
+    settings, opts = script_settings(scripts, runner)
+    env.update(settings)
+    report = os.path.join(run.logdir, "report.json")
+    if runner == "jest":
+        cmd = exec_prefix + ["jest", *opts, "--passWithNoTests=false", "--coverage=false", "--json"]
+        cmd += [f"--outputFile={report}", *filters]
+    else:
+        cmd = exec_prefix + ["vitest", "run", *opts, "--passWithNoTests=false", "--coverage.enabled=false"]
+        cmd += ["--reporter=default", "--reporter=json", f"--outputFile.json={report}", *filters]
+
+    t0 = time.monotonic()
+    rc = run.execute(cmd, env)
+    secs = int(time.monotonic() - t0)
+
+    try:
+        doc = json.loads(read(report))
+        total, passed, failed = doc["numTotalTests"], doc["numPassedTests"], doc["numFailedTests"]
+        suites = doc["testResults"]
+    except (OSError, ValueError, KeyError, TypeError):
+        tail = read(run.log).splitlines()[-20:]
+        return run.finish(
+            [f"{runner}: no test report (exit {rc})", "Output tail:"] + ["  " + ln for ln in tail], False
+        )
+
+    names: list[str] = []
+    first = ""
+    broken: list[tuple[str, str]] = []
+    for suite in suites:
+        path = os.path.relpath(suite.get("name") or "?", os.path.realpath(root))
+        bad = [a for a in suite.get("assertionResults") or [] if a.get("status") == "failed"]
+        for a in bad:
+            names.append(f"{path} > {a.get('fullName') or a.get('title')}")
+            if not first:
+                first = ANSI.sub("", "\n".join(a.get("failureMessages") or []))
+        if not bad and suite.get("status") == "failed":
+            broken.append((path, ANSI.sub("", suite.get("message") or "")))
+
+    lines = [
+        *notes,
+        f"{runner}: {total} tests, {passed} passed, {failed} failed, {total - passed - failed} skipped ({secs}s)",
+    ]
+    if names:
+        lines += ["Failing tests:"] + [f"  - {n}" for n in names[:15]]
+        lines += ["First failure:"] + ["  " + ln for ln in excerpt_lines(first, root, 12)]
+    if broken:
+        lines += ["Test files that failed to run:"] + [f"  - {p}" for p, _ in broken[:15]]
+        lines += ["  " + ln for ln in excerpt_lines(broken[0][1].strip(), root, 20)]
+    if total == 0 and not broken:
+        lines.append(f"no tests matched: {' '.join(filters)}")
+    elif passed == 0 and failed == 0 and not broken:
+        lines.append(f"no tests ran: all {total} matched test(s) are skipped")
+    ok = rc == 0 and passed > 0 and failed == 0 and not broken
+    if rc != 0 and total and not names and not broken:
+        lines.append(f"{runner} exit {rc}")
+        lines += ["Output tail:"] + ["  " + ln for ln in read(run.log).splitlines()[-20:]]
+    return run.finish(lines, ok)
+
+
+# ---- main ----------------------------------------------------------------------------------------
+def main(argv: list[str]) -> int:
+    directory, full_log, task = ".", False, ""
+    filters: list[str] = []
+    args = list(argv)
+    while args:
+        a = args.pop(0)
+        if a in ("-h", "--help"):
+            usage()
+            return 0
+        if a == "--full-log":
+            full_log = True
+        elif a in ("-C", "--task"):
+            if not args or not args[0]:
+                die_usage(f"{a} needs a value")
+            if a == "-C":
+                directory = args.pop(0)
+            else:
+                task = args.pop(0)
+                if task.startswith("-"):
+                    die_usage(f"--task is a task name, got {task}")
+        elif a.startswith("-"):
+            die_usage(f"unknown argument: {a}")
+        elif not a:
+            die_usage("empty test filter")
+        else:
+            filters.append(a)
+    if not filters:
+        die_usage("give at least one test filter (the full suite is repo-gate's job)")
+
+    if os.environ.get("TEST_RUN_FAKE_BIN"):
+        os.environ["PATH"] = os.environ["TEST_RUN_FAKE_BIN"] + os.pathsep + os.environ.get("PATH", "")
+    if not os.path.isdir(directory):
+        die_usage(f"not a directory: {directory}")
+    top = subprocess.run(
+        ["git", "-C", directory, "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=False
+    )
+    root = top.stdout.strip()
+    if top.returncode != 0 or not root:
+        die_usage(f"not inside a git repository: {directory}")
+
+    here = lambda n: os.path.isfile(os.path.join(root, n))  # noqa: E731
+    gradle = here("gradlew") and (here("build.gradle") or here("build.gradle.kts"))
+    node = here("package.json")
+    if not gradle and not node:
+        die_usage(f"no Gradle or Node project at {root} (looked for gradlew+build.gradle, package.json)")
+    if gradle and node:
+        gradle = not (task == "" and all(JS_FILTER.search(f) for f in filters))
+    if task and not gradle:
+        die_usage("--task is for Gradle projects only")
+
+    run = Run(root, full_log)
+    if gradle:
+        return run_gradle(run, task or "test", filters)
+    return run_node(run, filters)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except KeyboardInterrupt:
+        print("TEST-RUN: FAIL (interrupted)")
+        sys.exit(130)

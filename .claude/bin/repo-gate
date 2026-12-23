@@ -37,7 +37,8 @@
 #              TESTS      package.json test script.
 #   gradle     gradlew + build.gradle[.kts]. BUILD = ./gradlew [spotlessApply] build
 #              (spotlessApply REFORMATS source files in the working tree);
-#              counts and failing tests come from build/test-results XML.
+#              counts and failing tests come from build/test-results XML (parsed by
+#              the sibling lib/gradle_xml.py, shared with test-run).
 #              Gradle runs on the JDK the sibling `java-select` picks for the
 #              repo (21, or 25 for a Java 25 source level on Gradle 9.1+): its
 #              JAVA_HOME and bin/ go in front for that run, and the BUILD detail
@@ -455,47 +456,6 @@ run_node() {
 }
 
 # ---- Gradle ------------------------------------------------------------------
-GRADLE_PY='
-import sys, xml.etree.ElementTree as ET
-lst, out = sys.argv[1], sys.argv[2]
-t = f = e = s = bad_files = 0
-names, first = [], None
-def num(v):
-    try:
-        return int(v)
-    except Exception:
-        return 0
-for p in open(lst).read().splitlines():
-    try:
-        root = ET.parse(p).getroot()
-    except Exception:
-        bad_files += 1
-        continue
-    suites = root.findall("testsuite") if root.tag == "testsuites" else [root]
-    for su in suites:
-        if su.tag != "testsuite":
-            continue
-        t += num(su.get("tests")); f += num(su.get("failures"))
-        e += num(su.get("errors")); s += num(su.get("skipped"))
-        for tc in su.iter("testcase"):
-            bad = tc.find("failure")
-            if bad is None:
-                bad = tc.find("error")
-            if bad is not None:
-                names.append("%s.%s" % (tc.get("classname") or "", tc.get("name") or ""))
-                if first is None:
-                    first = ((bad.get("message") or "") + "\n" + (bad.text or "")).strip()
-print(t, f, e, s, bad_files)
-with open(out, "w") as fh:
-    if names:
-        fh.write("Failing tests:\n")
-        for n in names[:15]:
-            fh.write("  - %s\n" % n)
-        fh.write("First failure:\n")
-        for ln in (first or "").splitlines()[:20]:
-            fh.write("  %s\n" % ln)
-'
-
 make_marker() { # backdated 2s so same-second writes still count as newer
   local m=$1 ts
   : > "$m"
@@ -551,7 +511,7 @@ run_gradle() {
   fi
   local detail="" counts t=0 f=0 e=0 s=0 u=0 ex="$build_log.excerpt"
   if [ -s "$list" ]; then
-    counts="$(python3 -c "$GRADLE_PY" "$list" "$ex" 2>/dev/null)"
+    counts="$(python3 "$SELF_DIR/lib/gradle_xml.py" "$list" "$ex" 2>/dev/null)"
     if [ -z "$counts" ]; then
       u=1; detail="could not parse test result XML"
       : > "$ex"

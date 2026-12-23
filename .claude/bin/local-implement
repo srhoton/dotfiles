@@ -118,7 +118,7 @@
 #              With a run id: remove that run's containers, volumes, host temp dir and lock (refuses a live run).
 #              With --cache <repo root>: remove that repo's shared li-cache-* volume (refuses while any run is live).
 #   --build    Build local-implement:<digest> from ~/.claude/sandbox/local-implement/ plus fresh copies of
-#              bin/{repo-gate,mutation-probe,vet-diff,redos-scan,java-select} and rules/*.md, then record the image in
+#              bin/{repo-gate,mutation-probe,vet-diff,redos-scan,java-select,lib/gradle_xml.py} and rules/*.md, then record the image in
 #              ~/.claude/state/local-implement/image.json. The copies live in a temporary build context.
 #   --probe    p0 containment (from a stage-B-shaped and a stage-G-shaped container); p1 parity record writer
 #              (stage A and A' on --repo, then the host's repo-gate; or two result files via --sandbox-gate and
@@ -1258,7 +1258,7 @@ cmd_build() {
   for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token; do
     [ -f "$CTX_DIR/$f" ] || die "build context file missing: $CTX_DIR/$f"
   done
-  for f in repo-gate mutation-probe vet-diff redos-scan java-select; do
+  for f in repo-gate mutation-probe vet-diff redos-scan java-select lib/gradle_xml.py; do
     [ -f "$BIN_DIR/$f" ] || die "cannot stage $BIN_DIR/$f"
   done
   mkdir -p "$STATE_DIR"
@@ -1267,8 +1267,8 @@ cmd_build() {
   # shellcheck disable=SC2064
   trap "rm -rf '$tmpbuild'" EXIT
   for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token; do cp -p "$CTX_DIR/$f" "$ctx/$f"; done
-  mkdir -p "$ctx/stage/bin" "$ctx/stage/rules"
-  for f in repo-gate mutation-probe vet-diff redos-scan java-select; do cp -p "$BIN_DIR/$f" "$ctx/stage/bin/$f"; done
+  mkdir -p "$ctx/stage/bin/lib" "$ctx/stage/rules"
+  for f in repo-gate mutation-probe vet-diff redos-scan java-select lib/gradle_xml.py; do cp -p "$BIN_DIR/$f" "$ctx/stage/bin/$f"; done
   [ ! -e "$ctx/stage/bin/ca-token" ] || die "stage/bin/ca-token must not exist (the image gets the offline stub)"
   for f in "$CLAUDE_DIR"/rules/*.md; do [ -f "$f" ] && cp -p "$f" "$ctx/stage/rules/"; done
   built=$(date -u +%Y-%m-%dT%H:%M:%SZ)
@@ -1281,7 +1281,8 @@ cmd_build() {
   docker tag "$tag" "local-implement:$short" || die "cannot tag the built image"
   docker rmi "$tag" >/dev/null 2>&1 || true
   src=$(cd "$ctx/stage/bin" && python3 -I -c 'import hashlib,json,os
-print(json.dumps({f: hashlib.sha256(open(f,"rb").read()).hexdigest() for f in sorted(os.listdir("."))}))')
+fs = sorted(os.path.relpath(os.path.join(d, n), ".") for d, _, ns in os.walk(".") for n in ns)
+print(json.dumps({f: hashlib.sha256(open(f,"rb").read()).hexdigest() for f in fs}))')
   python3 -I - "$IMAGE_JSON" "local-implement:$short" "$id" "$built" "$src" <<'PY'
 import json, os, sys
 path, tag, iid, built, src = sys.argv[1:6]

@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+#
+# jar-peek - find a jar in the Gradle cache and list its classes or a class's signatures.
+#
+# Usage:
+#   jar-peek <artifact[:version] | group:artifact[:version] | path.jar>
+#   jar-peek <artifact...> <class> [--code]
+#
+#   <artifact>  the artifact id (quarkus-arc, fin-commons-lib), optionally group:artifact and/or
+#               :version. A path to a .jar uses that file.
+#   <class>     simple (ObjectMapper), nested (Outer.Inner) or fully qualified name.
+#   --code      bytecode too (javap -c), not only signatures.
+#   -h, --help
+#
+# Without <class>: the matching jars and their classes (capped; says how many more).
+# With <class>: `javap -p` of it. When several jars or classes match, they are listed and nothing is
+# guessed: add the version or the package. Sources and javadoc jars are left out.
+#
+# Searches $GRADLE_USER_HOME/caches/modules-2/files-2.1 (default ~/.gradle). javap is
+# $JAVA_HOME/bin/javap, else javap on PATH.
+#
+# Exit codes: 0 ok; 1 nothing matched, or more than one; 2 usage error.
+#
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import zipfile
+
+JAR_CAP = 20
+CLASS_CAP = 150
+MATCH_CAP = 30
+
+
+def usage() -> None:
+    with open(os.path.realpath(__file__)) as fh:
+        lines = fh.read().splitlines()[1:]
+    for line in lines:
+        if not line.startswith("#"):
+            break
+        print(line[2:] if line.startswith("# ") else line[1:])
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(f"jar-peek: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def cache_root() -> str:
+    home = os.environ.get("GRADLE_USER_HOME") or os.path.join(os.path.expanduser("~"), ".gradle")
+    return os.path.join(home, "caches", "modules-2", "files-2.1")
+
+
+def version_key(v: str):
+    return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.split(r"(\d+)", v) if p]
+
+
+def split_spec(spec: str) -> tuple[str, str, str]:
+    """(group, artifact, version); group and version are "" when not given."""
+    parts = spec.split(":")
+    if len(parts) == 1:
+        return "", parts[0], ""
+    if len(parts) == 2:
+        if parts[1][:1].isdigit():
+            return "", parts[0], parts[1]
+        return parts[0], parts[1], ""
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    die(f"not an artifact spec: {spec}", 2)
+    raise AssertionError
+
+
+def subdirs(path: str) -> list[str]:
+    try:
+        return sorted(e.name for e in os.scandir(path) if e.is_dir())
+    except OSError:
+        return []
+
+
+def find_jars(spec: str) -> list[tuple[str, str]]:
+    """[(label, path)] of every matching binary jar, oldest version first."""
+    if spec.endswith(".jar"):
+        if not os.path.isfile(spec):
+            die(f"no such jar: {spec}")
+        return [(os.path.basename(spec), spec)]
+    group, artifact, version = split_spec(spec)
+    root = cache_root()
+    if not os.path.isdir(root):
+        die(f"no Gradle cache at {root}")
+    found = []
+    similar = set()
+    for g in [group] if group else subdirs(root):
+        for a in subdirs(os.path.join(root, g)):
+            if a != artifact:
+                if artifact.lower() in a.lower():
+                    similar.add(f"{g}:{a}")
+                continue
+            for v in subdirs(os.path.join(root, g, a)):
+                if version and v != version:
+                    continue
+                for h in subdirs(os.path.join(root, g, a, v)):
+                    d = os.path.join(root, g, a, v, h)
+                    for name in sorted(os.listdir(d)):
+                        if name.endswith(".jar") and not name.endswith(("-sources.jar", "-javadoc.jar")):
+                            found.append((f"{g}:{a}:{v}", os.path.join(d, name)))
+    if not found:
+        hint = ""
+        if similar:
+            names = sorted(similar)
+            more = f" (and {len(names) - MATCH_CAP} more)" if len(names) > MATCH_CAP else ""
+            hint = "\nsimilar artifacts:\n" + "\n".join(f"  {n}" for n in names[:MATCH_CAP]) + more
+        die(f"no jar matches {spec} in {root}{hint}")
+    found.sort(key=lambda item: (item[0].rsplit(":", 1)[0], version_key(item[0].rsplit(":", 1)[1]), item[1]))
+    return found
+
+
+def class_names(jar: str) -> list[str]:
+    """Internal names (com/x/Outer$Inner), without module-info and multi-release copies."""
+    try:
+        with zipfile.ZipFile(jar) as z:
+            entries = z.namelist()
+    except (OSError, zipfile.BadZipFile) as exc:
+        die(f"cannot read {jar}: {exc}")
+    return sorted(
+        e[: -len(".class")]
+        for e in entries
+        if e.endswith(".class") and not e.startswith("META-INF/") and not e.endswith("module-info.class")
+    )
+
+
+def dotted(internal: str) -> str:
+    return internal.replace("/", ".").replace("$", ".")
+
+
+def list_jars(jars: list[tuple[str, str]]) -> None:
+    for label, path in jars[-JAR_CAP:]:
+        print(f"{label}  {path}")
+    if len(jars) > JAR_CAP:
+        print(f"... and {len(jars) - JAR_CAP} older jar(s): add :version")
+    left = CLASS_CAP
+    hidden = 0
+    for label, path in reversed(jars[-JAR_CAP:]):
+        names = class_names(path)
+        if left:
+            print(f"classes in {label} ({os.path.basename(path)}): {len(names)}")
+            for n in names[:left]:
+                print("  " + n.replace("/", "."))
+        hidden += max(0, len(names) - left)
+        left = max(0, left - len(names))
+    if hidden:
+        print(f"... and {hidden} more class(es)")
+
+
+def javap() -> str:
+    home = os.environ.get("JAVA_HOME")
+    if home and os.access(os.path.join(home, "bin", "javap"), os.X_OK):
+        return os.path.join(home, "bin", "javap")
+    found = shutil.which("javap")
+    if not found:
+        die("javap not found (set JAVA_HOME)")
+    return found
+
+
+def show_class(jars: list[tuple[str, str]], wanted: str, code: bool) -> int:
+    query = wanted.replace("/", ".").replace("$", ".")
+    if query.endswith(".class"):
+        query = query[: -len(".class")]
+    hits = []
+    for label, path in jars:
+        for n in class_names(path):
+            d = dotted(n)
+            if d == query or d.endswith("." + query):
+                hits.append((label, path, n))
+    exact = [h for h in hits if dotted(h[2]) == query]
+    hits = exact or hits
+    if not hits:
+        die(f"no class {wanted} in {len(jars)} matching jar(s): run jar-peek without a class to list them")
+    if len(hits) > 1:
+        print(f"jar-peek: {len(hits)} matches for {wanted}, add the package or :version", file=sys.stderr)
+        for label, path, n in hits[-MATCH_CAP:]:
+            print(f"  {n.replace('/', '.')}  in {label}  {path}", file=sys.stderr)
+        if len(hits) > MATCH_CAP:
+            print(f"  ... and {len(hits) - MATCH_CAP} more", file=sys.stderr)
+        return 1
+    label, path, n = hits[0]
+    print(f"{label}  {path}", flush=True)
+    cmd = [javap(), "-p", *(["-c"] if code else []), "-cp", path, n.replace("/", ".")]
+    return 0 if subprocess.run(cmd, check=False).returncode == 0 else 1
+
+
+def main(argv: list[str]) -> int:
+    if "-h" in argv or "--help" in argv:
+        usage()
+        return 0
+    code = "--code" in argv
+    args = [a for a in argv if a != "--code"]
+    if len(args) not in (1, 2) or any(a.startswith("-") or not a for a in args):
+        die("usage: jar-peek <artifact[:version]> [class] [--code]", 2)
+    if code and len(args) == 1:
+        die("--code needs a class", 2)
+    jars = find_jars(args[0])
+    if len(args) == 1:
+        list_jars(jars)
+        return 0
+    return show_class(jars, args[1], code)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

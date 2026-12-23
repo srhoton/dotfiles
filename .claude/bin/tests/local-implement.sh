@@ -664,6 +664,7 @@ new_world() { # name
   local f
   for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token; do cp -p "$REAL_CTX/$f" "$W/claude/sandbox/local-implement/$f"; done
   for f in repo-gate mutation-probe vet-diff redos-scan java-select; do printf '#!/bin/bash\n# fake %s (%s)\n' "$f" "$1" > "$W/claude/bin/$f"; chmod +x "$W/claude/bin/$f"; done
+  mkdir -p "$W/claude/bin/lib"; printf '# fake gradle_xml.py (%s)\n' "$1" > "$W/claude/bin/lib/gradle_xml.py"
   # A stand-in for the host's ca-token: the same one-line `export VAR='<tok>'` contract, with synthetic tokens (L1b). A
   # file named fail-npm or fail-gradle next to it makes that kind exit 1 as an expired SSO session does.
   cat > "$W/claude/bin/ca-token" <<'CAT'
@@ -806,13 +807,15 @@ has "--build prints the tag" "$OUT" "built $IMG_BUILT"
 case $IMG_BUILT in local-implement:????????????) ok "tag is local-implement:<12 hex digest chars>" ;; *) bad "tag shape" "$IMG_BUILT" ;; esac
 eq "image.json id is the fake docker's image id" "$(state_py "print(S['images']['$IMG_BUILT'])")" "$(python3 -I -c "import json;print(json.load(open('$W/claude/state/local-implement/image.json'))['id'])")"
 SNAP="$W/fd/ctx-snapshot"
-for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token stage/bin/repo-gate stage/bin/mutation-probe stage/bin/vet-diff stage/bin/redos-scan stage/bin/java-select stage/rules/a.md stage/rules/b.md; do
+for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token stage/bin/repo-gate stage/bin/mutation-probe stage/bin/vet-diff stage/bin/redos-scan stage/bin/java-select stage/bin/lib/gradle_xml.py stage/rules/a.md stage/rules/b.md; do
   check "build context has $f" test -f "$SNAP/$f"
 done
 check "stage copies are byte-identical to bin/repo-gate" cmp -s "$SNAP/stage/bin/repo-gate" "$W/claude/bin/repo-gate"
 check "stage copies are byte-identical to bin/java-select" cmp -s "$SNAP/stage/bin/java-select" "$W/claude/bin/java-select"
 eq "image.json records java-select's digest beside the other staged bin files" "$(shasum -a 256 < "$W/claude/bin/java-select" | cut -d' ' -f1)" "$(python3 -I -c "import json;print(json.load(open('$W/claude/state/local-implement/image.json'))['staged_bin_sha256'].get('java-select',''))")"
 check "the Dockerfile copies the whole stage/bin directory (java-select needs no line of its own)" grep -qx 'COPY stage/bin/ /opt/claude/bin/' "$REAL_CTX/Dockerfile"
+check "stage copies are byte-identical to bin/lib/gradle_xml.py (repo-gate reads it in the image)" cmp -s "$SNAP/stage/bin/lib/gradle_xml.py" "$W/claude/bin/lib/gradle_xml.py"
+eq "image.json records the lib file's digest under its relative path" "$(shasum -a 256 < "$W/claude/bin/lib/gradle_xml.py" | cut -d' ' -f1)" "$(python3 -I -c "import json;print(json.load(open('$W/claude/state/local-implement/image.json'))['staged_bin_sha256'].get('lib/gradle_xml.py',''))")"
 check "stage copies are byte-identical to rules/a.md" cmp -s "$SNAP/stage/rules/a.md" "$W/claude/rules/a.md"
 check "stage/bin has no ca-token (the image gets the offline stub)" test ! -e "$SNAP/stage/bin/ca-token"
 check "the stub ca-token is the one in the build context" cmp -s "$SNAP/ca-token" "$REAL_CTX/ca-token"
@@ -5888,7 +5891,8 @@ if [ "${LI_DOCKER_TESTS:-}" = 1 ]; then
   DK="$WORK/dk"
   mkdir -p "$DK/claude/bin" "$DK/claude/rules" "$DK/claude/sandbox/local-implement" "$DK/claude/state/local-implement"
   for f in Dockerfile start.sh mproxy.py pproxy.py prefetch.gradle ca-token; do cp -p "$REAL_CTX/$f" "$DK/claude/sandbox/local-implement/$f"; done
-  for f in repo-gate mutation-probe vet-diff redos-scan; do cp -p "$REAL_BIN/$f" "$DK/claude/bin/$f"; done
+  for f in repo-gate mutation-probe vet-diff redos-scan java-select; do cp -p "$REAL_BIN/$f" "$DK/claude/bin/$f"; done
+  mkdir -p "$DK/claude/bin/lib"; cp -p "$REAL_BIN/lib/gradle_xml.py" "$DK/claude/bin/lib/gradle_xml.py"
   cp -p "$REAL_BIN"/../rules/*.md "$DK/claude/rules/"
   printf '%s\n' "$FAKE_KEY" > "$DK/claude/local-model.key"; chmod 600 "$DK/claude/local-model.key"
   # The upstream is a closed port: the probes never reach the real model server with a fake key.
