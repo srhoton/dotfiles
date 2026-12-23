@@ -7,106 +7,216 @@
 # runs the test command, and expects it to FAIL. A test that passes with the
 # fix reverted is VACUOUS: it cannot catch the bug it claims to cover.
 #
+# With --swap the mutation is a literal text replacement instead of a revert:
+# use it to break one line on purpose, in place of editing and restoring by hand.
+#
 # Usage:
 #   mutation-probe --test '<test command>' [--together] <fix-file>...
+#   mutation-probe --test '<test command>' --swap FILE OLD NEW [--swap FILE OLD NEW]...
 #
 #   --test      Command that runs the relevant test(s). Required. Should be
 #               scoped to the new/changed tests, not the whole suite.
 #   --together  Revert ALL fix files at once and run a single probe. Use for
 #               multi-file atomic fixes where reverting one file alone would
 #               only produce a compile error rather than a meaningful failure.
+#   --swap      Replace OLD with NEW in FILE (literal text, may span lines; NEW
+#               may be empty). OLD must occur exactly once in FILE. All --swap
+#               options are applied together as one mutation and probed once;
+#               a test that still passes means the mutant survived. Not
+#               combined with fix files.
 #
 # Exit codes: 0 = all probes VALID; 1 = any VACUOUS probe, a failing baseline,
-# or a post-restore failure. The working tree is always restored from backups.
+# a post-restore failure, or a usage error (nothing is touched). The working
+# tree is restored byte for byte from backups, also on INT/TERM.
 #
 set -u
+
+usage() { awk 'NR==1{next} /^#/{sub(/^# ?/,""); print; next} {exit}' "$0"; }
+die() { echo "mutation-probe: $1" >&2; exit 1; }
 
 TEST_CMD=""
 TOGETHER=0
 FILES=()
+SW_FILE=(); SW_OLD=(); SW_NEW=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --test) TEST_CMD="${2:-}"; shift 2 ;;
     --together) TOGETHER=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    --swap)
+      [ $# -ge 4 ] || die "--swap needs FILE OLD NEW"
+      SW_FILE+=("$2"); SW_OLD+=("$3"); SW_NEW+=("$4"); shift 4 ;;
+    -h|--help) usage; exit 0 ;;
     *) FILES+=("$1"); shift ;;
   esac
 done
 
-if [ -z "$TEST_CMD" ] || [ ${#FILES[@]} -eq 0 ]; then
-  echo "usage: mutation-probe --test '<test command>' [--together] <fix-file>..." >&2
+SWAP=0
+[ ${#SW_FILE[@]} -eq 0 ] || SWAP=1
+if [ "$SWAP" -eq 1 ] && [ ${#FILES[@]} -gt 0 ]; then
+  die "--swap does not take fix files (got ${FILES[*]})"
+fi
+if [ -z "$TEST_CMD" ] || [ $((${#FILES[@]} + ${#SW_FILE[@]})) -eq 0 ]; then
+  echo "usage: mutation-probe --test '<test command>' [--together] <fix-file>... | --swap FILE OLD NEW..." >&2
   exit 1
 fi
 
 ROOT=$(git rev-parse --show-toplevel 2>/dev/null)
-if [ -z "$ROOT" ]; then
-  echo "mutation-probe: not inside a git repository" >&2
-  exit 1
-fi
-
-BACKUP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mutation-probe.XXXXXX")
-trap 'rm -rf "$BACKUP_DIR"' EXIT
-
-run_test() { ( cd "$ROOT" && eval "$TEST_CMD" ) >"$BACKUP_DIR/test.out" 2>&1; }
+[ -n "$ROOT" ] || die "not inside a git repository"
 
 relpath() {
   python3 -c 'import os,sys; print(os.path.relpath(os.path.abspath(sys.argv[1]), sys.argv[2]))' "$1" "$ROOT"
 }
 
-backup_file() { # $1=abs path, $2=rel path
-  mkdir -p "$BACKUP_DIR/tree/$(dirname "$2")"
-  cp -p "$1" "$BACKUP_DIR/tree/$2"
-}
-
-revert_file() { # $1=abs path, $2=rel path -> restore HEAD content or delete if new
-  if git -C "$ROOT" cat-file -e "HEAD:$2" 2>/dev/null; then
-    git -C "$ROOT" show "HEAD:$2" > "$1"
-  else
-    rm -f "$1"
-  fi
-}
-
-restore_file() { # $1=abs path, $2=rel path
-  mkdir -p "$(dirname "$1")"
-  cp -p "$BACKUP_DIR/tree/$2" "$1"
+abspath() { # $1 = a file; prints its absolute path, or nothing when it is not a file
+  local a
+  a=$(cd "$(dirname "$1")" 2>/dev/null && printf '%s/%s' "$PWD" "$(basename "$1")")
+  [ -n "$a" ] && [ -f "$a" ] && printf '%s' "$a"
 }
 
 # Resolve and validate files up front
-ABS=(); REL=()
-for f in "${FILES[@]}"; do
-  a=$(cd "$(dirname "$f")" 2>/dev/null && printf '%s/%s' "$PWD" "$(basename "$f")")
-  if [ -z "$a" ] || [ ! -f "$a" ]; then
-    echo "mutation-probe: fix file not found: $f" >&2
-    exit 1
+ABS=(); REL=(); SW_IDX=()
+if [ "$SWAP" -eq 1 ]; then
+  for f in "${SW_FILE[@]}"; do
+    a=$(abspath "$f") || die "swap file not found: $f"
+    idx=""
+    if [ ${#ABS[@]} -gt 0 ]; then
+      for i in $(seq 0 $((${#ABS[@]} - 1))); do
+        [ "${ABS[$i]}" -ef "$a" ] && idx=$i
+      done
+    fi
+    if [ -z "$idx" ]; then idx=${#ABS[@]}; ABS+=("$a"); REL+=("$(relpath "$a")"); fi
+    SW_IDX+=("$idx")
+  done
+else
+  for f in "${FILES[@]}"; do
+    a=$(abspath "$f") || die "fix file not found: $f"
+    ABS+=("$a"); REL+=("$(relpath "$a")")
+  done
+fi
+
+BACKUP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mutation-probe.XXXXXX") || die "cannot create a backup directory"
+PENDING=()   # indices of ABS that are mutated right now
+
+restore_file() { # $1 = index into ABS
+  mkdir -p "$(dirname "${ABS[$1]}")" && cp -p "$BACKUP_DIR/orig/$1" "${ABS[$1]}"
+}
+
+restore_pending() {
+  local idx bad=0
+  for idx in ${PENDING[@]+"${PENDING[@]}"}; do
+    restore_file "$idx" || bad=1
+  done
+  [ "$bad" -eq 0 ] || return 1
+  PENDING=()
+}
+
+cleanup() {
+  trap '' INT TERM HUP
+  if restore_pending; then
+    rm -rf "$BACKUP_DIR"
+  else
+    echo "RESTORE FAIL: could not restore every file; the originals are in $BACKUP_DIR/orig" >&2
   fi
-  ABS+=("$a"); REL+=("$(relpath "$a")")
-done
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+# The mutated content of every swapped file is built before anything is touched, so a bad
+# --swap is a usage error with the tree as it was. Arguments are compared as raw bytes.
+if [ "$SWAP" -eq 1 ]; then
+  mkdir -p "$BACKUP_DIR/mut"
+  ARGS=("$BACKUP_DIR/mut")
+  for i in $(seq 0 $((${#SW_FILE[@]} - 1))); do
+    ARGS+=("${SW_IDX[$i]}" "${ABS[${SW_IDX[$i]}]}" "${SW_OLD[$i]}" "${SW_NEW[$i]}")
+  done
+  python3 - "${ARGS[@]}" <<'PY' || exit 1
+import os, sys
+
+def die(msg):
+    sys.exit("mutation-probe: " + msg)
+
+def count(data, old):  # overlapping occurrences count too
+    n, at = 0, data.find(old)
+    while at >= 0:
+        n, at = n + 1, data.find(old, at + 1)
+    return n
+
+outdir, rest = sys.argv[1], sys.argv[2:]
+originals, mutated = {}, {}
+for k in range(0, len(rest), 4):
+    idx, path = rest[k], rest[k + 1]
+    old, new = os.fsencode(rest[k + 2]), os.fsencode(rest[k + 3])
+    if idx not in originals:
+        with open(path, "rb") as fh:
+            originals[idx] = mutated[idx] = fh.read()
+    if not old:
+        die("--swap OLD is empty")
+    if old == new:
+        die("--swap OLD and NEW are the same: %r" % rest[k + 2])
+    for data, when in ((originals[idx], ""), (mutated[idx], " after the earlier --swap options")):
+        n = count(data, old)
+        if n != 1:
+            die("--swap OLD must occur exactly once in %s%s, found %d: %r" % (path, when, n, rest[k + 2]))
+    mutated[idx] = mutated[idx].replace(old, new, 1)
+for idx, data in mutated.items():
+    with open(os.path.join(outdir, idx), "wb") as fh:
+        fh.write(data)
+PY
+fi
+
+run_test() { ( cd "$ROOT" && eval "$TEST_CMD" ) >"$BACKUP_DIR/test.out" 2>&1; }
+
+mutate_file() { # $1 = index: swapped content, or HEAD content (delete if new)
+  if [ "$SWAP" -eq 1 ]; then
+    cat "$BACKUP_DIR/mut/$1" > "${ABS[$1]}"
+  elif git -C "$ROOT" cat-file -e "HEAD:${REL[$1]}" 2>/dev/null; then
+    git -C "$ROOT" show "HEAD:${REL[$1]}" > "${ABS[$1]}"
+  else
+    rm -f "${ABS[$1]}"
+  fi
+}
 
 FAILED=0
 
 # Baseline: with the fix in place, the tests must pass.
+if [ "$SWAP" -eq 1 ]; then IN_PLACE="code unmodified"; else IN_PLACE="fix in place"; fi
 if ! run_test; then
-  echo "BASELINE FAIL: test command fails with the fix in place — nothing to probe."
+  echo "BASELINE FAIL: test command fails with the $IN_PLACE — nothing to probe."
   echo "--- last 20 lines of test output ---"
   tail -20 "$BACKUP_DIR/test.out"
   exit 1
 fi
-echo "baseline: PASS (fix in place)"
+echo "baseline: PASS ($IN_PLACE)"
 
-probe() { # $1..=indices into ABS/REL to revert together; label in $LABEL
-  local idx
-  for idx in "$@"; do backup_file "${ABS[$idx]}" "${REL[$idx]}"; done
-  for idx in "$@"; do revert_file "${ABS[$idx]}" "${REL[$idx]}"; done
-  if run_test; then
+probe() { # $1..=indices into ABS/REL to mutate together; label in $LABEL
+  local idx passed=0
+  mkdir -p "$BACKUP_DIR/orig"
+  for idx in "$@"; do cp -p "${ABS[$idx]}" "$BACKUP_DIR/orig/$idx" || die "cannot back up ${REL[$idx]}"; done
+  PENDING=("$@")
+  for idx in "$@"; do mutate_file "$idx" || die "cannot mutate ${REL[$idx]}"; done
+  run_test && passed=1
+  restore_pending || exit 1
+  if [ "$SWAP" -eq 1 ]; then
+    if [ "$passed" -eq 1 ]; then
+      echo "VACUOUS: $LABEL — the mutant survived (tests still pass)"
+      FAILED=1
+    else
+      echo "VALID:   $LABEL — tests fail with the mutation"
+    fi
+  elif [ "$passed" -eq 1 ]; then
     echo "VACUOUS: $LABEL — tests still pass with the fix reverted"
     FAILED=1
   else
     echo "VALID:   $LABEL — tests fail without the fix"
   fi
-  for idx in "$@"; do restore_file "${ABS[$idx]}" "${REL[$idx]}"; done
 }
 
-if [ "$TOGETHER" -eq 1 ]; then
+if [ "$SWAP" -eq 1 ]; then
+  LABEL="swap in ${REL[*]}"
+  probe $(seq 0 $((${#ABS[@]} - 1)))
+elif [ "$TOGETHER" -eq 1 ]; then
   LABEL="${REL[*]}"
   probe $(seq 0 $((${#ABS[@]} - 1)))
 else
@@ -121,6 +231,6 @@ if ! run_test; then
   echo "RESTORE FAIL: tests no longer pass after restoring fixes — inspect the working tree." >&2
   exit 1
 fi
-echo "restore:  PASS (fix back in place)"
+echo "restore:  PASS ($([ "$SWAP" -eq 1 ] && echo original || echo fix) back in place)"
 
 exit $FAILED

@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+#
+# pr-respond - edit an open PR's body, reply to a review thread, or add a comment, from a file.
+#
+# Usage:
+#   pr-respond body    <PR#> --file F [-R owner/repo]
+#   pr-respond reply   <PR#> --comment ID --file F [-R owner/repo]
+#   pr-respond comment <PR#> --file F [-R owner/repo]
+#
+#   body      replace the PR description with the file's text.
+#   reply     answer the review thread holding review comment ID (the number in
+#             `#discussion_r<ID>`). The comment must belong to that PR; a reply's id is answered on
+#             its thread's first comment.
+#   comment   add a conversation comment to the PR.
+#   --file F  the text. Only from a file; an empty or blank file is refused.
+#   -R o/r    repository (default: `gh repo view` in the current directory).
+#   -h, --help
+#
+# Refuses unless the PR is OPEN. Prints the resulting URL on success. This posts to GitHub.
+#
+# Exit codes: 0 posted; 1 refused or gh failed (nothing was posted unless gh says otherwise);
+# 2 usage error.
+#
+# Environment: GH replaces the `gh` command (tests).
+#
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import tempfile
+
+SELF = os.path.realpath(__file__)
+sys.path.insert(0, os.path.join(os.path.dirname(SELF), "lib"))
+sys.dont_write_bytecode = True
+
+import gh_prs  # noqa: E402
+
+SLUG_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+)$")
+
+
+def usage() -> None:
+    with open(SELF) as fh:
+        lines = fh.read().splitlines()[1:]
+    for line in lines:
+        if not line.startswith("#"):
+            break
+        print(line[2:] if line.startswith("# ") else line[1:])
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message: str):  # type: ignore[override]
+        print(f"pr-respond: {message}", file=sys.stderr)
+        sys.exit(2)
+
+
+def parse(argv: list[str]) -> argparse.Namespace:
+    if "-h" in argv or "--help" in argv:
+        usage()
+        sys.exit(0)
+    p = Parser(prog="pr-respond", add_help=False, allow_abbrev=False)
+    p.add_argument("action", choices=("body", "reply", "comment"))
+    p.add_argument("pr")
+    p.add_argument("--file")
+    p.add_argument("--comment")
+    p.add_argument("-R", dest="repo")
+    a = p.parse_args(argv)
+    if not re.fullmatch(r"[1-9][0-9]*", a.pr):
+        p.error(f"PR must be a number, got '{a.pr}'")
+    if not a.file:
+        p.error("--file is required")
+    if a.action == "reply":
+        if not a.comment or not re.fullmatch(r"[1-9][0-9]*", a.comment):
+            p.error("reply needs --comment <numeric review comment id>")
+    elif a.comment is not None:
+        p.error(f"--comment is for reply only, not {a.action}")
+    return a
+
+
+def gh_json(args: list[str], what: str) -> dict:
+    proc = gh_prs.run([*gh_prs.gh_cmd(), *args])
+    if proc.returncode != 0:
+        raise gh_prs.Failure(f"{what}: {gh_prs.first_line(proc.stderr or proc.stdout) or f'exit {proc.returncode}'}")
+    try:
+        doc = json.loads(proc.stdout)
+    except ValueError:
+        doc = None
+    if not isinstance(doc, dict):
+        raise gh_prs.Failure(f"{what}: unexpected response")
+    return doc
+
+
+def repository(repo: str | None) -> tuple[str, str]:
+    if repo is None:
+        repo = gh_json(["repo", "view", "--json", "nameWithOwner"], "gh repo view (pass -R owner/repo)").get(
+            "nameWithOwner"
+        )
+    m = SLUG_RE.match(repo or "")
+    if not m:
+        raise gh_prs.Failure(f"-R needs OWNER/REPO, got '{repo}'")
+    return m.group(1), m.group(2)
+
+
+def send(method: str, path: str, text: str) -> str:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", suffix=".json", prefix="pr-respond.") as payload:
+        json.dump({"body": text}, payload)
+        payload.flush()
+        doc = gh_json(["api", "--method", method, path, "--input", payload.name], f"gh api {method} {path}")
+    url = doc.get("html_url")
+    if not url:
+        raise gh_prs.Failure(f"gh api {method} {path}: no html_url in the response, check the PR")
+    return url
+
+
+def main(argv: list[str]) -> int:
+    a = parse(argv)
+    try:
+        try:
+            with open(a.file, encoding="utf-8") as fh:
+                text = fh.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            raise gh_prs.Failure(f"cannot read {a.file}: {exc}") from None
+        if not text.strip():
+            raise gh_prs.Failure(f"{a.file} is empty, nothing posted")
+
+        owner, name = repository(a.repo)
+        number = int(a.pr)
+        base = f"repos/{owner}/{name}"
+        states, missing = gh_prs.fetch_pr_states(owner, name, [number])
+        if number in missing:
+            raise gh_prs.Failure(f"{owner}/{name}#{number} does not exist")
+        if states.get(number) != "OPEN":
+            raise gh_prs.Failure(f"{owner}/{name}#{number} is {states.get(number)}, not OPEN: nothing posted")
+
+        if a.action == "body":
+            url = send("PATCH", f"{base}/pulls/{number}", text)
+        elif a.action == "comment":
+            url = send("POST", f"{base}/issues/{number}/comments", text)
+        else:
+            found = gh_json(["api", f"{base}/pulls/comments/{a.comment}"], f"review comment {a.comment}")
+            belongs = str(found.get("pull_request_url", ""))
+            if not belongs.lower().endswith(f"/repos/{owner}/{name}/pulls/{number}".lower()):
+                raise gh_prs.Failure(
+                    f"review comment {a.comment} does not belong to {owner}/{name}#{number}: nothing posted"
+                )
+            top = found.get("in_reply_to_id") or int(a.comment)
+            url = send("POST", f"{base}/pulls/{number}/comments/{top}/replies", text)
+    except gh_prs.Failure as exc:
+        print(f"pr-respond: {exc}", file=sys.stderr)
+        return 1
+    print(url)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

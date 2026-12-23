@@ -243,8 +243,8 @@ Once the push succeeds, the PR body's score is stale. Re-score and replace it, f
 
 ```bash
 ~/.claude/bin/risk-score --base origin/<baseRefName> --md                # add --fanout <last output file> if this run re-ran review-fanout
-gh pr view $ARGUMENTS --json body,state                                  # edit only when state is OPEN
-gh pr edit $ARGUMENTS --body-file <scratchpad>/fixit-body.md
+gh pr view $ARGUMENTS --json body -q .body > <scratchpad>/fixit-body.md  # then replace the block in this file
+~/.claude/bin/pr-respond body $ARGUMENTS --file <scratchpad>/fixit-body.md   # refuses unless the PR is OPEN; prints the URL
 ```
 
 `origin/<baseRefName>` is current from the Step 3 fetch; a bare `<baseRefName>` can resolve to a stale local branch and score commits the PR never made. Write the whole updated body to the tempfile, never an inline `--body`. If the PR is no longer OPEN, skip the edit; a merged or closed PR is not touched. If the score or the edit fails, say so in the Step 8 report and carry on to Step 7, since the replies don't depend on it.
@@ -260,12 +260,10 @@ If Step 5 or Step 6 stopped you (red build, rejected push), do **not** reply and
 Reply **in-thread** using the replies endpoint and the `databaseId` of the thread's first comment from Step 2:
 
 ```bash
-gh api --method POST \
-  "repos/$REPO/pulls/$ARGUMENTS/comments/<databaseId>/replies" \
-  -f body="<your reply>"
+~/.claude/bin/pr-respond reply $ARGUMENTS --comment <databaseId> --file <scratchpad>/reply-<databaseId>.md
 ```
 
-Fall back to `gh pr comment $ARGUMENTS --body "..."` only if the threaded reply fails, and say that you fell back.
+Write each reply to its own file; the script prints the reply's URL, and refuses a PR that is not OPEN or a comment of another PR. If the threaded reply fails on an open PR, fall back to `pr-respond comment $ARGUMENTS --file <the same file>`, and say that you fell back.
 
 Every actionable thread gets a reply — fixed, or refuted with the evidence, or deferred with the reason. This is not optional: the reply is what marks the thread as waiting on the reviewer instead of on me, and `pr-fix-queue` uses exactly that signal to stop re-queueing this PR. A fixed-but-unanswered thread will be picked up again on the next run.
 
@@ -279,7 +277,7 @@ Conversation comments have no thread to reply in, so the "handled" signal is my 
 2. **Post one reply** covering every actionable comment that is not already replied. For each, give its full URL (the `url` field, which ends in `#issuecomment-<databaseId>` — the already-replied test depends on that exact form) and the outcome — fixed (with the commit SHA), refuted (with the evidence), or deferred (with the reason):
 
    ```bash
-   gh pr comment $ARGUMENTS --body-file /tmp/fixit-reply.md
+   ~/.claude/bin/pr-respond comment $ARGUMENTS --file <scratchpad>/fixit-reply.md
    ```
 
    Write the body to a file; never an inline heredoc with backticks. Skip this when there is nothing left to reply to. If the post fails, stop here and report — add no rockets.

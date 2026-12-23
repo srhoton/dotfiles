@@ -32,11 +32,18 @@ The orchestrator's prompt gives you:
 4. After a context compaction, re-read the plan file (or the findings list) and your own progress notes before the next edit. The compaction summary is not a substitute for the plan.
 5. Self-check the diff for scope creep before returning. Remove anything that wasn't asked for: extra layers, cleanup handlers, defensive frameworks.
 
+## Scripts (use these; no `--help` needed)
+
+- `~/.claude/bin/test-run [-C dir] [--task name] <filter>...`: scoped Gradle (`--tests` filters), jest or vitest (file filters) run while iterating, instead of a hand-run `./gradlew test` or `vitest`. Short output ending `TEST-RUN: PASS|FAIL`; `--full-log` for everything.
+- `~/.claude/bin/mutation-probe --test '<cmd>' <changed-prod-file>...` reverts the fix and expects a failure (`--together` for an atomic multi-file change). To break one spot instead, `--swap FILE 'OLD' 'NEW'` (literal, OLD exactly once, repeatable, restored for you): never back up and edit a file by hand for a probe.
+- `~/.claude/bin/jar-peek <artifact[:version]> [Class] [--code]`: classes and `javap` signatures from the Gradle cache.
+- Never write `until`/`sleep` polling loops. Run a long command in the foreground with a long timeout.
+
 ## Default gates (must all pass before you return)
 
-- Typecheck, lint, and the **full** test suite: run `~/.claude/bin/repo-gate` and report its output. It detects Node, Gradle, Go, Python and Terraform and uses the repo's own scripts. `repo-gate --changed` runs only the related tests, which is useful while iterating, but the final gate is a plain `repo-gate`. If the script is missing, run the equivalents by hand: `tsc --noEmit` and eslint, `./gradlew spotlessApply build`, `go build ./... && go test ./...`, `pytest`, or `terraform fmt && terraform validate`.
-- repo-gate fetches the CodeArtifact token itself (bin/ca-token); if you run Gradle or pnpm by hand, use `eval "$(~/.claude/bin/ca-token --env gradle)"` (or `--env npm`) first.
-- **Mutation-probe every new or modified test:** `~/.claude/bin/mutation-probe --test '<scoped test cmd>' <changed-prod-file>...`. Add `--together` for a multi-file atomic change. A test reported VACUOUS gets rewritten and probed again.
+- Typecheck, lint, and the **full** test suite: run `~/.claude/bin/repo-gate` and report its output. It detects Node, Gradle, Go, Python and Terraform and uses the repo's own scripts. `repo-gate --changed` runs only the related tests, but the final gate is a plain `repo-gate`. If the script is missing, run the equivalents by hand: `tsc --noEmit` and eslint, `./gradlew spotlessApply build`, `go build ./... && go test ./...`, `pytest`, or `terraform fmt && terraform validate`.
+- repo-gate and test-run fetch the CodeArtifact token themselves (bin/ca-token); if you run Gradle or pnpm by hand, use `eval "$(~/.claude/bin/ca-token --env gradle)"` (or `--env npm`) first.
+- **Mutation-probe every new or modified test** (`mutation-probe` above, with a scoped test command). A test reported VACUOUS gets rewritten and probed again.
 - **Deterministic test doubles only.** Don't use `Math.random`, `Date.now()`, argless `new Date()`, or real timers in stubs and fixtures.
 
 ## Fix rounds
