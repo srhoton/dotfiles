@@ -2,10 +2,10 @@
 #
 # review-signals - does this diff call for the performance and data-side-effects reviewers?
 #
-# The review-fanout workflow has no filesystem or shell access, so a cheap agent runs
-# this script and hands the one JSON line back. A reviewer is skipped only when its
-# signal is false; anything unexpected reports true, so a broken signal never silently
-# drops a reviewer.
+# The review-fanout workflow has no filesystem or shell access, so its caller (/review,
+# /reviewit) runs this script and passes the one JSON line as the `signals` arg; without
+# it a cheap agent runs the script. A reviewer is skipped only when its signal is false;
+# anything unexpected reports true, so a broken signal never silently drops a reviewer.
 #
 # Usage:
 #   review-signals [-C DIR] [--base BRANCH] [FILE...]

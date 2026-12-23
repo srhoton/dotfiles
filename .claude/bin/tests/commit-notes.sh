@@ -224,15 +224,15 @@ if [ -n "$REAL_HOOKS" ] && [ -f "$REAL_HOOKS/pre-commit-checks.sh" ]; then
   eq "the real pre-commit-checks.sh lets a plain repo commit" "$RC" 0
 
   # The real hook runs `git add -u` after formatting, which sweeps every modified
-  # tracked file into the index. Stub ruff rewrites a.txt (an --add path) and
-  # stub pytest passes; the hook sees a pyproject.toml, so it takes the Python path.
+  # tracked file into the index. Stub gofmt rewrites a.txt (an --add path) and
+  # stub go passes; the hook sees a go.mod, so it takes the Go path.
   mkdir -p "$WORK/stubbin"
-  printf '#!/bin/sh\n[ "$1" = format ] && echo formatted >> a.txt\nexit 0\n' > "$WORK/stubbin/ruff"
-  printf '#!/bin/sh\nexit 0\n' > "$WORK/stubbin/pytest"
-  chmod +x "$WORK/stubbin/ruff" "$WORK/stubbin/pytest"
+  printf '#!/bin/sh\necho formatted >> a.txt\nexit 0\n' > "$WORK/stubbin/gofmt"
+  printf '#!/bin/sh\nexit 0\n' > "$WORK/stubbin/go"
+  chmod +x "$WORK/stubbin/gofmt" "$WORK/stubbin/go"
   mkrepo
-  echo '[project]' > "$R/pyproject.toml"; echo a0 > "$R/a.txt"; echo b0 > "$R/b.txt"
-  git -C "$R" add pyproject.toml a.txt b.txt; git -C "$R" commit -q -m "py project"
+  echo 'module synthetic' > "$R/go.mod"; echo a0 > "$R/a.txt"; echo b0 > "$R/b.txt"
+  git -C "$R" add go.mod a.txt b.txt; git -C "$R" commit -q -m "go project"
   echo a1 >> "$R/a.txt"; echo b1 >> "$R/b.txt"
   OUT=$(cd "$R" && PATH="$WORK/stubbin:$PATH" COMMIT_NOTES_HOOKS_DIR="$REAL_HOOKS" "$CN" -m "$MSGF" --add a.txt 2>&1); RC=$?
   eq "real hook sweeping b.txt with git add -u: exit 0" "$RC" 0
