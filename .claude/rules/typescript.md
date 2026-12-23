@@ -44,7 +44,7 @@ Rules we set beyond the presets:
 ## Dependencies
 
 - **Exact versions in `package.json`** — no `^` or `~`.
-- Every new Node/TS Lambda repo needs an `.npmrc` pointed at the @fullbay AWS CodeArtifact registry before the first PR (see CLAUDE.md → New Lambda Repos). A 404 on `@fullbay/*` is almost always a stale CodeArtifact token, not a missing package.
+- Every new Node/TS Lambda repo needs an `.npmrc` pointed at the @fullbay AWS CodeArtifact registry before the first PR. Without it `npm install` returns 404 for `@fullbay/*` and the pipeline fails at the install step, the most common CI failure. Any build/scaffold skill that creates a Node Lambda must generate the `.npmrc` or refuse to commit until one exists in the project root. In a repo that has it, a 404 on `@fullbay/*` is almost always a stale CodeArtifact token, not a missing package.
 
 ## Tests
 

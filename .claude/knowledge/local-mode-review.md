@@ -2,6 +2,10 @@
 
 Read this whole file when `/review` or `/fixit` runs in local mode (including from `/deliver --local`), and again after every compaction. Also read `~/.claude/knowledge/local-mode-deliver.md` in full: "Local sections" below is defined there. "Step 1", "Step 1.5", "Step 5", "Fix loop", "Fix discipline", "Termination" and the wrap-up are in `~/.claude/commands/review.md`.
 
+## Compaction
+
+When compacting, preserve any standalone `/review --local` or `/fixit --local` session (its key, the session-lock id from the ledger header, and the ledger, budget and host-gate file paths; re-read the ledger and check `local-implement session --key <key> status --id <id>` after the compaction).
+
 ## Local session state (local mode)
 
 One definition of the files and keys every local fix round uses, shared by `/deliver --local` (which gives its own: the ticket key as the key, the ledger, budget and 7.1 host-gate paths of local-mode-deliver.md "Local sections", no session lock), standalone `/review --local` (`~/.claude/commands/review.md`) and `/fixit --local` (`~/.claude/commands/fixit.md`, which sets it up by the same rules with its own key). Standalone mode sets it up itself, as follows.

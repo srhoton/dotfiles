@@ -12,6 +12,10 @@ This command composes existing assets. Where it says "follow `<file>`", read tha
 
 ---
 
+## Compaction
+
+When compacting a `/deliver` run that has feature flags, preserve the flag ledger path `~/.claude/scratch/<repo-basename>/flag-ledger-<ticket>.md`, the pending prod-tier run ids, and `~/.claude/rules/feature-flags.md`, which is re-read after the compaction because it loads only on matching paths. With `--local`, also preserve what "Compaction" in `~/.claude/knowledge/local-mode-deliver.md` lists.
+
 ## Phase 1: Evidence Plan (ends with a STOP for approval)
 
 1. Read the Jira ticket `$ARGUMENTS`, its epic, and any linked tickets/PRs — via the Atlassian MCP tools (`mcp__claude_ai_Atlassian__getJiraIssue`; `getConfluenceContent` for linked specs — `getConfluencePage` on a v1 server). If the Atlassian MCP server is not connected this session, say so and ask — never fall back to browser automation for Jira/Confluence.
