@@ -6496,8 +6496,9 @@ lacks "P4: ...and the old sentence that put finish, rollback and every dropped d
 # (K1) step 5 describes the new probe semantics
 has "K1: step 5 says gate commits L1 to Lk-1 into the baseline and applies only Lk uncommitted" "$DM_TEXT" '`gate` commits L1 to Lk-1 into its baseline commit (as `run` does with `--base-patch`) and applies only Lk uncommitted'
 has "K1: ...so HEAD is the real tree plus L1 to Lk-1" "$DM_TEXT" 'HEAD is the real tree plus L1 to Lk-1'
-# (K4) the Compaction rule names the host-gate file
-has "K4: CLAUDE.md's Compaction rule names the host-gate file path" "$(cat "$CLAUDE_MD")" 'the ledger file, the budget file and the host-gate file path'
+# (K4) the Compaction rule names the host-gate file: CLAUDE.md points at the list in local-mode-deliver.md
+has "K4: local-mode-deliver.md's Compaction section names the host-gate file path" "$(cat "$HERE/../../knowledge/local-mode-deliver.md")" 'the ledger file, the budget file and the host-gate file path'
+has "K4: ...and CLAUDE.md's Compaction rule points at it" "$(cat "$CLAUDE_MD")" 'preserve the state listed under "Compaction" in `knowledge/local-mode-deliver.md`'
 # (K7) `apply -h` says an aborted manifest may be applied again or dropped
 K7_HELP=$(bash "$LI" -h 2>&1 | tr '\n' ' ' | tr -s ' ')
 has "K7: apply -h says an aborted manifest does not refuse a second apply, and may be dropped" "$K7_HELP" 'does not refuse: the run may be applied again, or dropped.'
@@ -6932,7 +6933,7 @@ has "L3: the wrap-up reports fix rounds" "$DM_TEXT" 'which sections and fix roun
 has "L3 R4: the ledger fields of every fix round, local or SONNET, include iteration, measure-before and the -fix host-gate path" "$DM_TEXT" 'for every fix round, local or SONNET, also `iteration=N`, `measure-before=<value>`, `measure-after=<value>` and the `-fix` host-gate file path of an applied round (local-mode-review.md, "Ledger entry")'
 has "L3: the ledger records the blockers warning of every run" "$DM_TEXT" '`blockers-warning=<facts.blockers_warning, or none>`'
 has "L3 R4: CLAUDE.md's Compaction rule keeps the diff-growth measure of each fix round (plain mode has no ledger)" "$(cat "$CLAUDE_MD")" 'the review/fix round count and the diff-growth measure recorded before and after each fix round'
-has "L3 R4: ...and still names the ledger, budget and host-gate file path (K4)" "$(cat "$CLAUDE_MD")" 'the ledger file, the budget file and the host-gate file path'
+has "L3 R4: ...and still points at the list naming the ledger, budget and host-gate file path (K4)" "$(cat "$CLAUDE_MD")" '`knowledge/local-mode-deliver.md`, `knowledge/local-mode-review.md` and `commands/deliver.md`, and re-read the applicable ones afterwards'
 has "L3 R3: Phase 3 has no apply loop for step 8, so review.md's Pending marker says when each round's run is dropped" "$DM_TEXT" 'except that Phase 3 has no apply loop for step 8 to follow: local-mode-review.md'"'"'s "Pending marker" says when each round'"'"'s run is dropped'
 has "L3 R2: a BLOCKED fix round asks the user one question, which is not an approval pause" "$DM_TEXT" 'A BLOCKED fix round (exit 11, now only an empty patch with a real blocker) asks the user one question about the blocked finding (local-mode-review.md); that is a question, not an approval pause'
 has "L3 R8: the wrap-up fallback line says no section or fix round ran locally, so it cannot hide a fix-round report" "$DM_TEXT" 'or no section or fix round ran locally (none was sent to `local-implement`), say that instead'
@@ -7038,7 +7039,8 @@ l5_standalone_docs() {
   has "L5: fixit.md: BLOCKED leave-it means a deferred reply" "$fx" '"Leave it in the report" is a deferred reply (Step 7)'
   has "L5: fixit.md: applied is not handled (rocket and reply only after the push)" "$fx" '**Applied is not handled.**'
   has "L5: fixit.md: Step 5 excused gates" "$fx" 'the exception of deliver.md Phase 2 step 3 applies'
-  has "L5: CLAUDE.md's Compaction rule keeps a standalone session's key, lock id and file paths" "$cm" 'any standalone `/review --local` or `/fixit --local` session (its key, the session-lock id from the ledger header, and the ledger, budget and host-gate file paths'
+  has "L5: local-mode-review.md's Compaction section keeps a standalone session's key, lock id and file paths" "$(cat "$HERE/../../knowledge/local-mode-review.md")" 'any standalone `/review --local` or `/fixit --local` session (its key, the session-lock id from the ledger header, and the ledger, budget and host-gate file paths'
+  has "L5: ...and CLAUDE.md's Compaction rule points at it" "$cm" '`knowledge/local-mode-review.md`'
   # every local-implement subcommand the three commands name is one the CLI dispatches (main's case labels)
   for sub in $(printf '%s\n%s\n%s\n' "$rv" "$dm" "$fx" | grep -o 'local-implement [a-z][a-z-]*' | awk '{print $2}' | sort -u); do
     case $sub in sections|state|run-id) continue ;; esac   # prose: "local-implement sections" is not a command
