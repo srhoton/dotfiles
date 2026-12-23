@@ -1,18 +1,21 @@
 export const meta = {
   name: 'review-fanout',
-  description: 'Specialist reviewers in parallel (performance and data-side-effects only when the diff has a perf or persistence signal), dedup, then adversarial verification of CRITICAL/HIGH findings. args: { repoRoot, files, intent, scopeNote?, perf?, dataSideEffects? } as an object or a JSON string; perf/dataSideEffects: true force those reviewers on',
+  description: 'Specialist reviewers in parallel (performance and data-side-effects only when the diff has a perf or persistence signal), dedup, then adversarial verification of CRITICAL/HIGH findings. args: { repoRoot, files, intent, scopeNote?, perf?, dataSideEffects?, signals? } as an object or a JSON string; perf/dataSideEffects: true force those reviewers on; signals is the JSON bin/review-signals prints',
   phases: [
-    { title: 'Review', detail: 'a cheap signal check, then the specialist reviewers over the changed files' },
+    { title: 'Review', detail: 'the signals (from the caller, else a cheap agent), then the specialist reviewers over the changed files' },
     { title: 'Verify', detail: 'one skeptic per CRITICAL/HIGH finding tries to refute it' },
   ],
 }
 
-// args: { repoRoot: string, files: string[], intent: string, scopeNote?: string, perf?: boolean, dataSideEffects?: boolean }
+// args: { repoRoot: string, files: string[], intent: string, scopeNote?: string, perf?: boolean, dataSideEffects?: boolean,
+//         signals?: { perf: boolean, persistence: boolean, ... } }
+// signals is the JSON line bin/review-signals prints, run by the caller for the current tree. Missing or malformed
+// (perf or persistence not a boolean): an agent runs the script instead.
 // Either a JSON object or a JSON string of that object (callers have passed the string form).
 // Functional, quality and adr always run. performance runs only when the diff has a perf signal
 // (or perf: true); data-side-effects only when it has a persistence signal (or dataSideEffects: true).
 // Invoked by ~/.claude/commands/review.md and reviewit.md (Step 2).
-const ARGS_SHAPE = '{ repoRoot: string, files: string[], intent: string, scopeNote?: string, perf?: boolean, dataSideEffects?: boolean }'
+const ARGS_SHAPE = '{ repoRoot: string, files: string[], intent: string, scopeNote?: string, perf?: boolean, dataSideEffects?: boolean, signals?: object }'
 let parsedArgs = args
 if (typeof parsedArgs === 'string') {
   try {
@@ -131,7 +134,8 @@ const REVIEWERS = [
   },
 ]
 
-// Workflow scripts have no shell, so a cheap agent runs bin/review-signals and relays its JSON.
+// Workflow scripts have no shell. The caller normally runs bin/review-signals and passes its JSON as `signals`;
+// without a usable one a cheap agent runs the script and relays it.
 const SIGNALS_SCHEMA = {
   type: 'object',
   required: ['perf', 'persistence'],
@@ -144,8 +148,10 @@ const SIGNALS_SCHEMA = {
   },
 }
 
+const isSignals = s => !!s && typeof s.perf === 'boolean' && typeof s.persistence === 'boolean'
+
 phase('Review')
-const signalsRaw = await agent(
+const signalsRaw = isSignals(parsedArgs.signals) ? parsedArgs.signals : await agent(
   'Run exactly this one command and nothing else, then return its JSON fields verbatim (do not interpret, edit or re-derive them):\n' +
   `~/.claude/bin/review-signals -C ${JSON.stringify(repoRoot)} ${files.map(f => JSON.stringify(f)).join(' ')}\n` +
   'It prints one JSON line with perf, persistence, perfMatches, persistenceMatches (and error, if it failed). ' +
@@ -153,7 +159,7 @@ const signalsRaw = await agent(
   { label: 'signals', phase: 'Review', model: 'haiku', schema: SIGNALS_SCHEMA }
 )
 // Fail open: a missing or malformed signal runs every reviewer.
-const signalsValid = !!signalsRaw && typeof signalsRaw.perf === 'boolean' && typeof signalsRaw.persistence === 'boolean'
+const signalsValid = isSignals(signalsRaw)
 const signals = signalsValid ? signalsRaw : { perf: true, persistence: true }
 if (!signalsValid) log('signals agent returned nothing usable; running every reviewer')
 else if (signals.error) log(`review-signals reported an error (${signals.error}); it fails open, so no reviewer is gated`)

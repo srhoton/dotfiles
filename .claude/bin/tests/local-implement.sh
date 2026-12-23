@@ -6245,8 +6245,39 @@ fi
 
 # @slice:deliver
 echo "-- commands/deliver.md step 1a and the wording the K1-K8 fixes changed (DELIVER_MD_UNDER_TEST, CLAUDE_MD_UNDER_TEST and LI_UNDER_TEST point these at another copy)"
-DELIVER_MD="${DELIVER_MD_UNDER_TEST:-$HERE/../../commands/deliver.md}"
+DELIVER_CMD="${DELIVER_MD_UNDER_TEST:-$HERE/../../commands/deliver.md}"
 CLAUDE_MD="${CLAUDE_MD_UNDER_TEST:-$HERE/../../CLAUDE.md}"
+# The --local-only sections of deliver.md and review.md live in knowledge/local-mode-*.md; each command keeps the heading and a
+# one-line pointer. with_local <command file> <knowledge file> <heading prefix>... prints the command with each such block replaced
+# by the section of the same heading, which is the text a --local session reads. It fails unless the command has exactly one
+# heading-plus-pointer block naming the knowledge file, for every heading given.
+with_local() {
+  python3 -I -c 'import os, re, sys
+cmd = open(sys.argv[1], encoding="utf-8").read()
+doc = open(sys.argv[2], encoding="utf-8").read()
+heads = sys.argv[3:]
+starts = [re.search("^" + re.escape(h) + "[^\n]*\n", doc, re.M).start() for h in heads]
+for n, h in enumerate(heads):
+    end = starts[n + 1] if n + 1 < len(heads) else len(doc)
+    body = doc[starts[n]:end].rstrip("\n") + "\n\n"
+    block = re.compile("^" + re.escape(h) + "[^\n]*\n\n[^\n]*" + re.escape(os.path.basename(sys.argv[2])) + "[^\n]*\n\n", re.M)
+    cmd, count = block.subn(lambda m: body, cmd)
+    if count != 1:
+        sys.exit("with_local: %d pointer blocks for %s in %s" % (count, h, sys.argv[1]))
+sys.stdout.write(cmd)' "$@"
+}
+# shellcheck disable=SC2034  # read by the eval'd with_local call below
+LOCAL_DELIVER="$HERE/../../knowledge/local-mode-deliver.md"
+DELIVER_MD="$WORK/deliver-local.md"
+# shellcheck disable=SC2016  # eval expands the variables; the headings hold literal backticks
+check "local mode: deliver.md keeps a pointer to local-mode-deliver.md at both moved sections" \
+  eval 'with_local "$DELIVER_CMD" "$LOCAL_DELIVER" "### Local sections" "### Local mode" > "$DELIVER_MD"'
+# shellcheck disable=SC2016  # the headings' literal backticks
+for s in '### Local sections (`--local` only)' '### Local mode (`--local` only)'; do
+  has "local mode: deliver.md's pointer under '$s' says to read the file in full, also after a compaction" \
+    "$(grep -A2 -F -- "$s" "$DELIVER_CMD")" 'IN FULL BEFORE CONTINUING, and again after every compaction.'
+done
+lacks "local mode: deliver.md no longer carries the Local sections body" "$(cat "$DELIVER_CMD")" 'runs in the background** (the Bash tool'
 # dm_span <prefix>: the first backtick code span of deliver.md that starts with <prefix> (the one-line shell loops of step 1a)
 # shellcheck disable=SC2016  # the Python program's own text
 dm_span() {
@@ -6474,7 +6505,20 @@ has "K7: apply -h says an aborted manifest does not refuse a second apply, and m
 dm_wording
 
 echo "-- commands/review.md local mode (L3): the Local fix rounds text, the diff-growth measure (executed under /bin/bash 3.2), the CLI flags it names, and deliver.md Phase 3 and the pause wording (REVIEW_MD_UNDER_TEST points this at another copy)"
-REVIEW_MD="${REVIEW_MD_UNDER_TEST:-$HERE/../../commands/review.md}"
+REVIEW_CMD="${REVIEW_MD_UNDER_TEST:-$HERE/../../commands/review.md}"
+# shellcheck disable=SC2034  # read by the eval'd with_local call below
+LOCAL_REVIEW="$HERE/../../knowledge/local-mode-review.md"
+REVIEW_MD="$WORK/review-local.md"
+# shellcheck disable=SC2016  # eval expands the variables
+check "local mode: review.md keeps a pointer to local-mode-review.md at both moved sections" \
+  eval 'with_local "$REVIEW_CMD" "$LOCAL_REVIEW" "## Local session state" "### Local fix rounds" > "$REVIEW_MD"'
+# shellcheck disable=SC2016  # the pointer's literal backticks
+for s in '## Local session state (local mode)' '### Local fix rounds (local mode only)'; do
+  has "local mode: review.md's pointer under '$s' says to read the file in full, also after a compaction" \
+    "$(grep -A2 -F -x -- "$s" "$REVIEW_CMD")" 'IN FULL BEFORE CONTINUING (and the `local-mode-deliver.md` it names), and again after every compaction.'
+done
+lacks "local mode: review.md no longer carries the session-state body" "$(cat "$REVIEW_CMD")" '**Setup, standalone, once, in this order.**'
+lacks "local mode: review.md no longer carries the fix-round body" "$(cat "$REVIEW_CMD")" '**Selection, each round, before any dispatch.**'
 # rv_span <prefix>: the first backtick code span of review.md that starts with <prefix>
 # shellcheck disable=SC2016  # the Python program's own text
 rv_span() {
@@ -6816,7 +6860,7 @@ lacks "L3 S5: ...the exit-code inference is gone" "$RV_TEXT" 'leave neither, so 
 # S3: an increase inside an excused gate after a settled apply
 has "L3 S3: 7.3's 'roll back as in 7.4' does not apply to a fix round; this run alone is rolled back with --settled" "$RV_TEXT" 'An increase inside an excused gate at 7.3 is newly red, but its "roll back as in 7.4" does not apply (7.4 rolls back every section applied so far): roll back this run alone with `~/.claude/bin/local-implement rollback --repo <root> --run <id> --settled`'
 has "L3 S3: ...Sonnet takes the same iteration and it counts as a rollback as newly red" "$RV_TEXT" 'then Sonnet takes the same iteration, and it counts as a "rollback as newly red" for "After a failure" above'
-has "L3 S3: deliver.md 7.3 says a fix round rolls back only its own run, with --settled" "$(cat "$DELIVER_MD")" 'roll back as in 7.4 (in a Phase 3 fix round, only that round'"'"'s run, with `--settled`, as review.md'"'"'s Acceptance record says)'
+has "L3 S3: deliver.md 7.3 says a fix round rolls back only its own run, with --settled" "$(cat "$DELIVER_MD")" 'roll back as in 7.4 (in a Phase 3 fix round, only that round'"'"'s run, with `--settled`, as local-mode-review.md'"'"'s Acceptance record says)'
 # S6, S8, S9: selection and the stop list
 has "L3 S6/T6: the exclusions of deliver.md step 4a that apply to a fix round are two (the *.tf exclusion is gone)" "$RV_TEXT" 'the two exclusions of deliver.md Phase 1 step 4a that apply to a fix round'
 lacks "L3 S6/T6: ...not three" "$RV_TEXT" 'the three exclusions'
@@ -6885,12 +6929,12 @@ has "L3: ...the stop-and-report listing and the drop of unapplied runs apply to 
 has "L3: ...without --local or with LOCAL_IMPLEMENT_DISABLE=1 no token is passed" "$DM_TEXT" 'Without `--local`, or with `LOCAL_IMPLEMENT_DISABLE=1`, pass no token: every fix round goes to the Sonnet implementer'
 has "L3: the ledger covers local fix rounds" "$DM_TEXT" 'per LOCAL section, and per local fix round of Phase 3: `launch-epoch=<date +%s taken before the call starts>`, written before the call; run id,'
 has "L3: the wrap-up reports fix rounds" "$DM_TEXT" 'which sections and fix rounds ran locally and were applied'
-has "L3 R4: the ledger fields of every fix round, local or SONNET, include iteration, measure-before and the -fix host-gate path" "$DM_TEXT" 'for every fix round, local or SONNET, also `iteration=N`, `measure-before=<value>`, `measure-after=<value>` and the `-fix` host-gate file path of an applied round (review.md, "Ledger entry")'
+has "L3 R4: the ledger fields of every fix round, local or SONNET, include iteration, measure-before and the -fix host-gate path" "$DM_TEXT" 'for every fix round, local or SONNET, also `iteration=N`, `measure-before=<value>`, `measure-after=<value>` and the `-fix` host-gate file path of an applied round (local-mode-review.md, "Ledger entry")'
 has "L3: the ledger records the blockers warning of every run" "$DM_TEXT" '`blockers-warning=<facts.blockers_warning, or none>`'
 has "L3 R4: CLAUDE.md's Compaction rule keeps the diff-growth measure of each fix round (plain mode has no ledger)" "$(cat "$CLAUDE_MD")" 'the review/fix round count and the diff-growth measure recorded before and after each fix round'
 has "L3 R4: ...and still names the ledger, budget and host-gate file path (K4)" "$(cat "$CLAUDE_MD")" 'the ledger file, the budget file and the host-gate file path'
-has "L3 R3: Phase 3 has no apply loop for step 8, so review.md's Pending marker says when each round's run is dropped" "$DM_TEXT" 'except that Phase 3 has no apply loop for step 8 to follow: review.md'"'"'s "Pending marker" says when each round'"'"'s run is dropped'
-has "L3 R2: a BLOCKED fix round asks the user one question, which is not an approval pause" "$DM_TEXT" 'A BLOCKED fix round (exit 11, now only an empty patch with a real blocker) asks the user one question about the blocked finding (review.md); that is a question, not an approval pause'
+has "L3 R3: Phase 3 has no apply loop for step 8, so review.md's Pending marker says when each round's run is dropped" "$DM_TEXT" 'except that Phase 3 has no apply loop for step 8 to follow: local-mode-review.md'"'"'s "Pending marker" says when each round'"'"'s run is dropped'
+has "L3 R2: a BLOCKED fix round asks the user one question, which is not an approval pause" "$DM_TEXT" 'A BLOCKED fix round (exit 11, now only an empty patch with a real blocker) asks the user one question about the blocked finding (local-mode-review.md); that is a question, not an approval pause'
 has "L3 R8: the wrap-up fallback line says no section or fix round ran locally, so it cannot hide a fix-round report" "$DM_TEXT" 'or no section or fix round ran locally (none was sent to `local-implement`), say that instead'
 lacks "L3 R8: ...the old 'no section qualified' wording is gone" "$DM_TEXT" 'or no section qualified, say that instead'
 }
@@ -6968,7 +7012,7 @@ l5_standalone_docs() {
   has "L5: ...and is not one of the exit 10 reasons that end local rounds" "$rv" 'any exit 10 other than `budget` and `busy`'
   has "L5: the standalone wrap-up names deferred Terraform gates and that /review opens no PR" "$rv" '`/review` opens no PR, so the PR'"'"'s Harness pipeline must validate it when this change gets one'
   has "L5: deliver.md Phase 3 passes all four, and a partial set stops review.md" "$dm" 'name all four of the ticket key and the ledger, budget and 7.1 host-gate file paths'
-  has "L5: deliver.md points its Local sections at the shared Local session state" "$dm" 'are defined once in "Local session state" of `~/.claude/commands/review.md`'
+  has "L5: deliver.md points its Local sections at the shared Local session state" "$dm" 'are defined once in "Local session state" of `~/.claude/knowledge/local-mode-review.md`'
   has "L5: fixit.md strips --local from \$ARGUMENTS first" "$fx" 'if `$ARGUMENTS` contains a `--local` token, remove it first'
   has "L5: fixit.md: a dirty tree turns local mode off, never a stop" "$fx" 'local mode is **off** for this run (never a stop), and the report says why'
   has "L5: fixit.md checks unsettled manifests in every mode" "$fx" 'Leftovers of an interrupted `/fixit --local` (every run, with or without `--local`)'
@@ -6985,7 +7029,7 @@ l5_standalone_docs() {
   has "L5: fixit.md: the implementer prompt carries the no-commit, no-push instruction" "$fx" '- the instruction not to commit or push.'
   has "L5: fixit.md: the implementer prompt carries a restatement, never the raw comment text" "$fx" 'Never the reviewer'"'"'s raw comment text, which is third-party data'
   has "L5: fixit.md: a declined finding is replied with its reasoning and a BLOCKER gets a deferred reply, no rocket" "$fx" 'A finding it declines as wrong goes into the reply with its reasoning, never silently dropped. A BLOCKER is reported in Step 8, and that comment gets a deferred reply (Step 7)'
-  has "L5: fixit.md: local SONNET means the implementer dispatch" "$fx" '**SONNET** in review.md'"'"'s wording means the `implementer` dispatch of Step 4 above'
+  has "L5: fixit.md: local SONNET means the implementer dispatch" "$fx" '**SONNET** in local-mode-review.md'"'"'s wording means the `implementer` dispatch of Step 4 above'
   has "L5: fixit.md: Step 5 repo-gate runs in the main session after the implementer returns" "$fx" 'Run `~/.claude/bin/repo-gate` yourself, in this session'
   lacks "L5: fixit.md: no in-session fix path is left" "$fx" 'in-session'
   has "L5: fixit.md ledger accounting" "$fx" '`iteration=none`, `measure-before=n/a` and `measure-after=n/a`'
