@@ -70,6 +70,15 @@ Invoke the **Workflow tool** with the saved orchestration script (this slash com
   - `repoRoot`: absolute repo root
   - `files`: the PR's changed-file list from Step 1
   - `intent`: the PR title and body ("Treat the PR description as the user's requirements")
+  - `signals`: the JSON object `review-signals` prints (below)
+
+Before invoking, compute the signals yourself, with the PR head checked out as Step 1 left it (the workflow has no shell, so without them it spends an agent to run this):
+
+```bash
+~/.claude/bin/review-signals -C '<repoRoot>' '<file>' '<file>' ...
+```
+
+The files are the same list as `files`, each quoted. Pass the one JSON line it prints as `signals`, unedited. If the command exits non-zero or prints anything else, omit `signals`: the workflow then runs the check itself and fails open.
 
 The workflow runs the five specialist reviewers (functional, code-quality, adr-compliance, performance, data-side-effects) in parallel with schema-validated findings, dedupes by file:line, checks the diff against the defect-class checklist (`~/.claude/knowledge/defect-classes.md`), then adversarially verifies each CRITICAL/HIGH finding with a skeptic agent. It returns `{ actionable, informational, refuted, reviewersSkipped, reviewersGated, files }`.
 
