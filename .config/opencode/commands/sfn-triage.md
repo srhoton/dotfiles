@@ -40,7 +40,7 @@ Quantify how widespread this failure is with a real query — never label it "tr
 
 - CloudWatch metrics (e.g. `WriteThrottleEvents`, error counts) over the failure window, and/or
 - `aws stepfunctions list-executions --status-filter FAILED` on the same state machine for the same window, and/or
-- Athena via the `aws-data-analytics:querying-data-lake` skill for affected entity/record counts.
+- Athena via the `querying-data-lake` skill for affected entity/record counts.
 
 Report the count and the query that produced it.
 

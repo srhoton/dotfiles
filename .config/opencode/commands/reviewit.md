@@ -60,47 +60,46 @@ If the digest says `risk: skipped (...)` or `FAILED (...)`, do not simply run `-
 
 ---
 
-## Step 2: Run Reviews via the review-fanout Workflow
+## Step 2: Run Reviews (parallel subagent dispatch)
 
-Invoke the **Workflow tool** with the saved orchestration script (this slash command IS your explicit opt-in to run it):
+opencode has no Workflow tool. Dispatch five parallel task calls, one per specialist subagent (functional, code-quality, adr-compliance, performance, data-side-effects). Each prompt carries:
 
-- `name`: `review-fanout` — launch the saved workflow by name. Do not pass a `scriptPath`: the Workflow tool does not expand `~`, and rejects absolute paths outside the current worktree.
-- `args` (JSON object, not a string):
+- `subagent_type`: the specialist agent name (e.g. `functional-reviewer`); dispatch all five in one parallel block.
+- Prompt contents:
   - `repoRoot`: absolute repo root
   - `files`: the PR's changed-file list from Step 1
   - `intent`: the PR title and body ("Treat the PR description as the user's requirements")
   - `signals`: the JSON object `review-signals` prints (below)
 
-Before invoking, compute the signals yourself, with the PR head checked out as Step 1 left it (the workflow has no shell, so without them it spends an agent to run this):
+Before dispatching, compute the signals yourself, with the PR head checked out as Step 1 left it, and include the JSON line in each prompt (without it, each subagent spends a turn running this itself):
 
 ```bash
 ~/.claude/bin/review-signals -C '<repoRoot>' '<file>' '<file>' ...
 ```
 
-The files are the same list as `files`, each quoted. Pass the one JSON line it prints as `signals`, unedited. If the command exits non-zero or prints anything else, omit `signals`: the workflow then runs the check itself and fails open.
+The files are the same list as `files`, each quoted. Include the one JSON line it prints in each prompt as `signals`, unedited. If the command exits non-zero or prints anything else, omit `signals`: each subagent then runs the check itself and fails open.
 
-The workflow runs the five specialist reviewers (functional, code-quality, adr-compliance, performance, data-side-effects) in parallel with schema-validated findings, dedupes by file:line, checks the diff against the defect-class checklist (`~/.claude/knowledge/defect-classes.md`), then adversarially verifies each CRITICAL/HIGH finding with a skeptic agent. It returns `{ actionable, informational, refuted, reviewersSkipped, reviewersGated, files }`.
+Each dispatch prompt contains the repo root + changed-file list (plus PR title/body for the functional reviewer), these scope bounds — (1) that list is the agent's ENTIRE scope, (2) do not explore sibling repos or spawn further agents, (3) report out-of-scope evidence gaps as notes instead of expanding — and a request for delimited findings blocks (severity CRITICAL/HIGH/MEDIUM/LOW, file, line, description). Instruct the functional and data-side-effects reviewers to also check the diff against `~/.claude/knowledge/defect-classes.md`. Dedup by file:line yourself. Then verify each CRITICAL/HIGH finding with a `finding-verifier` dispatch; refuted findings move to `refuted`, the rest stay `actionable` with `verified: true/false` (`false` when the verifier errored or the finding was beyond the verify cap). Collect the results as `{ actionable, informational, refuted, reviewersSkipped, reviewersGated, files }`.
 
 - `actionable` findings carry `verified: true/false` — `false` means the skeptic errored or the finding was beyond the verify cap; treat those with extra suspicion, don't drop them.
 - `refuted` findings were disproved with cited evidence — never propose them as PR comments; show them in the terminal summary so the user can spot-check.
 - If `reviewersSkipped` is non-empty, say so.
 
-**opencode has no Workflow tool, so always run reviews this way:** dispatch five parallel task calls to the same five subagent types, each prompt containing the repo root + changed-file list (plus PR title/body for the functional reviewer), these scope bounds — (1) that list is the agent's ENTIRE scope, (2) do not explore sibling repos or spawn further agents, (3) report out-of-scope evidence gaps as notes instead of expanding — and a request for delimited findings blocks (severity CRITICAL/HIGH/MEDIUM/LOW, file, line, description). Instruct the functional and data-side-effects reviewers to also check the diff against `~/.claude/knowledge/defect-classes.md`. Then dedup by file:line yourself.
 
 ---
 
 ## Step 3: Prepare Comments
 
-From the workflow's returned structure (or your own aggregation in the fallback case):
+From the collected findings:
 
-0. Run `~/.claude/bin/fanout-report <workflow output file> --repo <repo name>`. It writes the full report (actionable, refuted with refutations, informational, skipped reviewers) to `~/.claude/scratch/<repo>/` and prints the path and counts. Use the report for the steps below instead of re-parsing the output by hand, and give the user its path.
+0. Assemble the collected findings into a JSON file (same schema: `{actionable, informational, refuted, reviewersSkipped, reviewersGated, files}`, each finding an object with severity, file, line and description) under `~/.claude/scratch/<repo>/`, then run `~/.claude/bin/fanout-report <findings JSON file> --repo <repo name>`. It writes the full report (actionable, refuted with refutations, informational, skipped reviewers) to `~/.claude/scratch/<repo>/` and prints the path and counts. Use the report for the steps below instead of re-parsing the output by hand, and give the user its path.
 0b. Compute the final risk score. It adds the review's results (gated or skipped reviewers, actionable findings, refuted ratio) and the PR's state (unresolved threads, human approvals, and a PR head that is no longer the checked-out SHA, which forces the review gap to 5):
 
     ```bash
-    ~/.claude/bin/risk-score --base origin/<pr.baseRefName> --fanout <workflow output file> --pr $ARGUMENTS -R <owner/repo> --md
+    ~/.claude/bin/risk-score --base origin/<pr.baseRefName> --fanout <findings JSON file> --pr $ARGUMENTS -R <owner/repo> --md
     ```
 
-    If this PR was reviewed in more than one round, pass the LAST round's output file (the output has no resolved flag). Write the block to a file in the scratchpad (`RISK_BLOCK`). Steps 4 and 5 and "Approving" use it. If the score is higher than the pre-review one, say why.
+    If this PR was reviewed in more than one round, pass the LAST round's findings file (the findings JSON has no resolved flag). Write the block to a file in the scratchpad (`RISK_BLOCK`). Steps 4 and 5 and "Approving" use it. If the score is higher than the pre-review one, say why.
 1. **Actionable** = the returned CRITICAL/HIGH findings that survived verification
 2. **Informational** = MEDIUM and LOW findings
 3. For each actionable finding, prepare an inline comment with:

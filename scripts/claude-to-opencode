@@ -40,8 +40,25 @@ COMMON_REWRITES: list[tuple[str, str]] = [
     (r"\bAskUserQuestion\b", "question"),
     (r"\bTodoWrite\b", "todowrite"),
     (r"mcp__claude_ai_Atlassian__", "Atlassian_"),
-    (r"\*\*Fallback — Workflow tool unavailable this session:\*\*",
-     "**opencode has no Workflow tool, so always run reviews this way:**"),
+    # opencode ships a built-in `explore` subagent; Claude's is `Explore`.
+    (r"\bExplore\b", "explore"),
+    # Plugin-qualified skill/MCP references in prose, not backticked `aws-data-analytics:name`.
+    (r"`aws-data-analytics` plugin's `([a-z-]+)` skill", r"`\1` skill"),
+    (r"`aws-data-analytics` plugin's `aws-mcp`", "`aws-mcp`"),
+    # Plugin skills are copied under their bare name; the `aws-data-analytics:` prefix
+    # and retrieve_skill have no opencode equivalent.
+    (r"`aws-data-analytics:([a-z-]+)`", r"`\1`"),
+    (r"\(`retrieve_skill`, or `aws-data-analytics:\*`\)",
+     "(load it by name with the `skill` tool)"),
+    (r"load the `aws-secrets-manager` skill first",
+     "load the `aws-secrets-manager` skill first if it is installed "
+     "(it is not copied into opencode; if it is absent, still never fetch the "
+     "value directly — use runtime resolution)"),
+    (r"set by `settings\.json`", "set by `~/.claude/settings.json`"),
+    (r"Keep AWS plugins current: `/plugin marketplace update`, then `/reload-plugins`",
+     "Keep the generated config current: rerun `scripts/claude-to-opencode` "
+     "after enabling a plugin in `~/.claude/settings.json` (opencode has no "
+     "plugin marketplace)"),
 ]
 
 # AGENTS.md-only rewrites. Each must match at least once: a miss means CLAUDE.md changed
@@ -66,11 +83,30 @@ AGENTS_RULES: list[tuple[str, str, str]] = [
     ),
 ]
 
-AGENT_DROP_KEYS = {"name", "model", "color", "tools"}
-# disable-model-invocation has no opencode equivalent; description is carried over as-is.
+# hooks and autoCompactWindow are Claude-only agent frontmatter: opencode has no
+# per-agent hooks (plugins see session.idle but not which agent is stopping), so
+# the implementer Stop gate cannot be carried over. model/color are dropped too:
+# opencode agents inherit the session model.
+AGENT_DROP_KEYS = {"name", "model", "color", "tools", "hooks", "autoCompactWindow"}
+# disable-model-invocation, argument-hint, allowed-tools and model have no
+# opencode command equivalent; description is carried over as-is.
 COMMAND_DROP_KEYS = {"allowed-tools", "argument-hint", "disable-model-invocation", "model", "name"}
-WRITE_TOOLS = {"Write", "Edit", "MultiEdit", "NotebookEdit"}
-TASK_TOOLS = {"Task", "Agent"}
+# Claude tool -> opencode permission key, for tools a Claude `tools:` list can grant.
+# Claude `tools:` is an allowlist; opencode `permission:` is deny-only, so every
+# action the agent was not granted gets an explicit deny. Order is the output order.
+CLAUDE_TOOL_PERMISSIONS: list[tuple[str, str]] = [
+    ("Read", "read"), ("Glob", "glob"), ("Grep", "grep"), ("Bash", "shell"),
+    ("Write", "edit"), ("Edit", "edit"), ("MultiEdit", "edit"),
+    ("NotebookEdit", "edit"), ("NotebookRead", "read"),
+    ("Task", "subagent"), ("Agent", "subagent"),
+    ("WebFetch", "webfetch"), ("WebSearch", "websearch"),
+    ("Skill", "skill"), ("AskUserQuestion", "question"), ("TodoWrite", "todowrite"),
+]
+# Every opencode permission key an agent may be denied; `browser` and `mcp` have
+# no Claude built-in tool, so they are denied unless a tool maps onto them.
+PERMISSION_UNIVERSE = ["read", "glob", "grep", "shell", "edit", "subagent",
+                       "webfetch", "websearch", "skill", "question", "todowrite",
+                       "browser", "mcp"]
 
 # MCP servers not carried over: GitHub goes through the gh CLI.
 SKIP_MCP = {"Github"}
@@ -165,11 +201,13 @@ def convert_agent(text: str) -> str:
     tools_raw = frontmatter_value(entries, "tools")
     permission: list[str] = []
     if tools_raw:
-        tools = {t.strip() for t in tools_raw.split(",") if t.strip()}
-        if not tools & WRITE_TOOLS:
-            permission.append("  edit: deny")
-        if not tools & TASK_TOOLS:
-            permission.append("  task: deny")
+        granted: set[str] = set()
+        for tool in (t.strip() for t in tools_raw.split(",") if t.strip()):
+            if tool.startswith("mcp__"):
+                granted.add("mcp")
+            else:
+                granted.update(key for name, key in CLAUDE_TOOL_PERMISSIONS if name == tool)
+        permission = [f"  {key}: deny" for key in PERMISSION_UNIVERSE if key not in granted]
     lines = ["---"]
     for key, raw in entries:
         if key not in AGENT_DROP_KEYS:
@@ -252,8 +290,242 @@ def describe_command(body: str) -> str:
     raise GenerationError("command has no prose line to describe it")
 
 
-def convert_command(text: str) -> str:
+def _review_rewrites(pr_extra: str) -> list[tuple[str, str, str]]:
+    """Promote the review/reviewit Workflow fallback to the sole path.
+
+    opencode has no Workflow tool, so the parallel task dispatch (plus a
+    finding-verifier pass, which the Workflow did and the fallback omitted)
+    becomes Step 2, and Step 3 assembles a findings JSON file for
+    fanout-report instead of consuming workflow output.
+    """
+    dispatch = (
+        "Each dispatch prompt contains the repo root + changed-file list" + pr_extra
+        + ", these scope bounds — (1) that list is the agent's ENTIRE scope, "
+        "(2) do not explore sibling repos or spawn further agents, "
+        "(3) report out-of-scope evidence gaps as notes instead of expanding — "
+        "and a request for delimited findings blocks (severity CRITICAL/HIGH/MEDIUM/LOW, "
+        "file, line, description). Instruct the functional and data-side-effects reviewers "
+        "to also check the diff against `~/.claude/knowledge/defect-classes.md`. "
+        "Dedup by file:line yourself. Then verify each CRITICAL/HIGH finding with a "
+        "`finding-verifier` dispatch; refuted findings move to `refuted`, the rest stay "
+        "`actionable` with `verified: true/false` (`false` when the verifier errored or "
+        "the finding was beyond the verify cap). Collect the results as "
+        "`{ actionable, informational, refuted, reviewersSkipped, reviewersGated, files }`."
+    )
+    return [
+        ("step 2 heading",
+         r"^## Step 2: Run Reviews via the review-fanout Workflow$",
+         "## Step 2: Run Reviews (parallel subagent dispatch)"),
+        ("invoke workflow",
+         r"Invoke the \*\*Workflow tool\*\* with the saved orchestration script "
+         r"\(this slash command IS your explicit opt-in to run it\):",
+         "opencode has no Workflow tool. Dispatch five parallel task calls, one per "
+         "specialist subagent (functional, code-quality, adr-compliance, performance, "
+         "data-side-effects). Each prompt carries:"),
+        ("args bullet",
+         r"- `args` \(JSON object, not a string\):", "- Prompt contents:"),
+        ("name bullet",
+         r"- `name`: `review-fanout` — launch the saved workflow by name\. "
+         r"Do not pass a `scriptPath`: the Workflow tool does not expand `~`, "
+         r"and rejects absolute paths outside the current worktree\.",
+         "- `subagent_type`: the specialist agent name (e.g. `functional-reviewer`); "
+         "dispatch all five in one parallel block."),
+        ("signals intro",
+         r"Before (?:each invocation|invoking), compute the signals yourself"
+         r"(\, with the PR head checked out as Step 1 left it)? "
+         r"\(the workflow has no shell, so without them it spends an agent to run this\):",
+         r"Before dispatching, compute the signals yourself\1, and include the JSON "
+         r"line in each prompt (without it, each subagent spends a turn running this itself):"),
+        ("signals pass",
+         r"Pass the one JSON line it prints as `signals`, unedited\. If the command "
+         r"exits non-zero or prints anything else, omit `signals`: the workflow then "
+         r"runs the check itself and fails open\.",
+         "Include the one JSON line it prints in each prompt as `signals`, unedited. "
+         "If the command exits non-zero or prints anything else, omit `signals`: "
+         "each subagent then runs the check itself and fails open."),
+        ("workflow description",
+         r"The workflow runs the five specialist reviewers \(functional, code-quality, "
+         r"adr-compliance, performance, data-side-effects\) in parallel with "
+         r"schema-validated findings, dedupes by file:line, checks the diff against "
+         r"the defect-class checklist \(`~/.claude/knowledge/defect-classes\.md`\), "
+         r"then adversarially verifies each CRITICAL/HIGH finding with a skeptic agent\. "
+         r"It returns `\{ actionable, informational, refuted, reviewersSkipped, "
+         r"reviewersGated, files \}`\.",
+         dispatch),
+        ("drop fallback paragraph",
+         r"\*\*Fallback — Workflow tool unavailable this session:\*\*.*\n", ""),
+    ]
+
+
+# Per-command rewrites, applied after COMMON_REWRITES. Each must match exactly
+# once: a miss means the source command changed under the generator.
+COMMAND_REWRITES: dict[str, list[tuple[str, str, str]]] = {
+    "review": _review_rewrites("") + [
+        ("assemble findings",
+         r"First run `~/.claude/bin/fanout-report <workflow output file> --repo <repo name>`\.",
+         "First assemble the collected findings into a JSON file (schema: "
+         "`{actionable, informational, refuted, reviewersSkipped, reviewersGated, files}`, "
+         "each finding an object with severity, file, line and description) under "
+         "`~/.claude/scratch/<repo>/`, then run `~/.claude/bin/fanout-report "
+         "<findings JSON file> --repo <repo name>`."),
+        ("last round findings",
+         r"The workflow output records no resolved flag, so when the review ran in "
+         r"several rounds pass the LAST round's output file \(earlier rounds' findings "
+         r"may already be fixed\):",
+         "The findings JSON records no resolved flag, so when the review ran in "
+         "several rounds pass the LAST round's findings file (earlier rounds' findings "
+         "may already be fixed):"),
+        ("refuted wording",
+         r"If the workflow returned `refuted` findings",
+         "If the collected findings include `refuted` findings"),
+        ("findings file placeholder",
+         r"<workflow output file>", "<findings JSON file>"),
+        ("display findings",
+         r"Using the workflow's returned structure \(or your own aggregation in the "
+         r"fallback case\), display ALL findings:",
+         "Using the collected findings, display ALL findings:"),
+        ("re-review",
+         r"Re-invoke the review-fanout workflow on the changed files \(same as Step 2, "
+         r"fresh run — files changed, so no cache reuse; run `~/.claude/bin/review-signals` "
+         r"again first and pass the new `signals`\)",
+         "Re-run Step 2 on the changed files (fresh parallel dispatch — files changed, "
+         "so no cache reuse; run `~/.claude/bin/review-signals` again first and include "
+         "the new `signals` in each prompt)"),
+    ],
+    "reviewit": _review_rewrites(" (plus PR title/body for the functional reviewer)") + [
+        ("display findings",
+         r"From the workflow's returned structure \(or your own aggregation in the "
+         r"fallback case\):",
+         "From the collected findings:"),
+        ("assemble findings",
+         r"0\. Run `~/.claude/bin/fanout-report <workflow output file> --repo <repo name>`\.",
+         "0. Assemble the collected findings into a JSON file (same schema: "
+         "`{actionable, informational, refuted, reviewersSkipped, reviewersGated, files}`, "
+         "each finding an object with severity, file, line and description) under "
+         "`~/.claude/scratch/<repo>/`, then run `~/.claude/bin/fanout-report "
+         "<findings JSON file> --repo <repo name>`."),
+        ("last round findings",
+         r"pass the LAST round's output file \(the output has no resolved flag\)",
+         "pass the LAST round's findings file (the findings JSON has no resolved flag)"),
+        ("findings file placeholder",
+         r"<workflow output file>", "<findings JSON file>"),
+    ],
+    "doc-sweep": [
+        ("explore split",
+         r"at most 3 `model: sonnet` `explore` agents",
+         "at most 3 `explore` subagents (task-tool dispatch, no `model` in opencode; "
+         "the agent inherits the session model)"),
+        ("bulk jira dispatch",
+         r"Dispatch \*\*one\*\* `model: haiku` agent \(AGENTS\.md bulk-Jira rule\) with "
+         r"exactly those saved ops verbatim",
+         "Dispatch **one** task (no `model` in opencode; the agent inherits the session "
+         "model; AGENTS.md bulk-Jira rule) with exactly those saved ops verbatim"),
+    ],
+    "deliver": [
+        ("poll dispatch",
+         r"each handed to ONE `Agent` dispatch with `model: haiku`, as `shipit\.md`'s "
+         r"Polling Rules do",
+         "each handed to ONE task dispatch (no `model` in opencode; the agent inherits "
+         "the session model), as `shipit.md`'s Polling Rules do"),
+        ("bulk jira dispatch",
+         r"then dispatch \*\*one\*\* `model: haiku` agent to apply them with the "
+         r"Atlassian MCP tools",
+         "then dispatch **one** task (no `model` in opencode; the agent inherits the "
+         "session model) to apply them with the Atlassian MCP tools"),
+    ],
+    "gap-step": [
+        ("research dispatch",
+         r"at most 3 `model: sonnet` agents \(`explore`, or `general-purpose` with "
+         r"`model: sonnet` when the work needs Athena or Snowflake queries\)",
+         "at most 3 agents (`explore`, or `general` when the work needs Athena or "
+         "Snowflake queries; no `model` in opencode — the agent inherits the session model)"),
+        ("publish step",
+         r"Call the artifacts `guide` once per session first, then `publish_files` with "
+         r"\`\{title, icon, files:\[\{as:\"index\.html\", path:<local path>\}\]\}\`. It is "
+         r"created private\. \(On the re-run path, call it with \`\{slug, base_version, "
+         r"files, label\}\` instead, `base_version` from `get_artifact`\.\) Record the URL, "
+         r"local path, `assumed after` and the artifact `version` that the publish returned "
+         r"\(or `get_artifact` shows\) in the context file's step list\.",
+         "opencode has no artifacts publish tool: the page stays at its local path "
+         "(`~/.claude/scratch/<slug>/<step-dir>/index.html`). Record the local path, "
+         "`assumed after` and version `local` in the context file's step list."),
+        ("link parent",
+         r"Read the parent with `get_artifact` \(its current `version` is the "
+         r"`base_version`; if it is shared live, pass `shared_live` with the mode it "
+         r"reports\)\. Use `edit_version` with `edits:\[\{old_text,new_text\}\]`",
+         "Edit the parent's local HTML copy directly (exact-match replacements, as "
+         "`edit_version` would)"),
+        ("adversarial dispatch",
+         r"Dispatch \*\*one\*\* `general-purpose` agent with \*\*no `model` override\*\*: "
+         r"it inherits the session model and is meant to run on Opus, so run this command "
+         r"from an Opus session\.",
+         "Dispatch **one** `general` agent (no `model` in opencode; the agent inherits "
+         "the session model, so run this command from a strong-model session)."),
+        ("adversarial url",
+         r"\(published at <url>\)", "(local file only in opencode)"),
+    ],
+    "plan-schedule": [
+        ("cron banner",
+         r"(You are the long-lived `plan-schedule` session[^\n]*)",
+         r"\1\n\n**opencode note:** there are no `CronList`/`CronCreate`/`CronDelete` "
+         r"tools in opencode. Create, list and delete the recurring jobs with whatever "
+         r"scheduling mechanism the session has (opencode automations or a shell `cron` "
+         r"entry); treat the `Cron*` steps below as that mechanism's list/delete/create, "
+         r"and do not assume job ids are visible to the helper."),
+        ("dispatch",
+         r"dispatch \*\*one\*\* `Agent` call: `subagent_type: general-purpose`, "
+         r"`model: sonnet` for `refresh` and `model: opus` for `sweep`, with the prompt below",
+         "dispatch **one** task call: `subagent_type: general` (no `model` in opencode; "
+         "the agent inherits the session model, for both `refresh` and `sweep`), with the "
+         "prompt below"),
+    ],
+    "plan-next": [
+        ("artifact tools rule",
+         r"- The two tools that read the artifact are `mcp__claude-artifacts__list_files` "
+         r"and `mcp__claude-artifacts__read_file`\. Do not use `read_artifact`: it returns "
+         r"the HTML page, not the plan\.",
+         "- opencode has no claude-artifacts MCP tools: read `plan.json` from the local "
+         "staged copy under `~/.claude/scratch/plans/<slug>/` (impl-plan-sync stages it "
+         "there). If no local copy exists for the URL's slug, stop with \"not an "
+         "/impl-plan artifact (no local plan.json)\" — do not fetch the HTML."),
+        ("read plan steps",
+         r"1\. Call `mcp__claude-artifacts__list_files` on the URL\. If `plan\.json` is "
+         r"not in the listing, stop with \"not an /impl-plan artifact \(no plan\.json\)\"\. "
+         r"Do not fall back to the HTML\.\n2\. Call `mcp__claude-artifacts__read_file` "
+         r"with path `plan\.json`\.\n3\. The slug is the last non-empty path segment of "
+         r"the URL \(query and fragment removed\), lowercased, every run of characters "
+         r"outside `a-z0-9` replaced by one `-`\. If that leaves nothing, use `plan`\.",
+         "1. Derive the slug (last non-empty path segment of the URL, query and "
+         "fragment removed, lowercased, every run of characters outside `a-z0-9` "
+         "replaced by one `-`; `plan` if nothing remains) and read "
+         "`~/.claude/scratch/plans/<slug>/plan.json`. If it does not exist, stop with "
+         "\"not an /impl-plan artifact (no local plan.json)\". Do not fall back to the HTML.\n"
+         "2. Use that file's content as the plan."),
+        ("renumber save step",
+         r"^4\. Save the file's content", "3. Save the file's content"),
+    ],
+    "shipit": [
+        ("poll dispatch",
+         r"handed to ONE `Agent` dispatch with `model: haiku`",
+         "handed to ONE task dispatch (no `model` in opencode; the agent inherits the "
+         "session model)"),
+    ],
+}
+
+
+def apply_command_rewrites(stem: str, text: str) -> str:
+    for label, pattern, repl in COMMAND_REWRITES.get(stem, []):
+        text, count = re.subn(pattern, repl, text, flags=re.MULTILINE)
+        if count != 1:
+            raise GenerationError(
+                f"command rewrite '{label}' for {stem} matched {count} times, expected 1")
+    return text
+
+
+def convert_command(text: str, stem: str = "") -> str:
     entries, body = split_frontmatter(text)
+    # Rewrite first, so a derived description never leaks a Claude-only idiom.
+    body = apply_command_rewrites(stem, apply_common(body))
     kept = [(k, raw) for k, raw in entries if k not in COMMAND_DROP_KEYS]
     if not any(k == "description" for k, _ in kept):
         kept.insert(0, ("description", ["description: " + json.dumps(describe_command(body), ensure_ascii=False)]))
@@ -261,7 +533,7 @@ def convert_command(text: str) -> str:
     for _, raw in kept:
         lines.extend(raw)
     lines.append("---")
-    return "\n".join(lines) + "\n" + apply_common(body)
+    return "\n".join(lines) + "\n" + body
 
 
 def mcp_entry(name: str, server: dict, settings_env: dict) -> dict:
@@ -375,7 +647,8 @@ def generate(src: Path, out: Path, claude_home: Path, mcp_sources: list[Path]) -
     (out / "commands").mkdir()
     for command in sorted((src / "commands").glob("*.md")):
         if command.stem not in disabled:
-            (out / "commands" / command.name).write_text(convert_command(command.read_text()))
+            (out / "commands" / command.name).write_text(
+                convert_command(command.read_text(), command.stem))
 
     (out / "skills").mkdir()
     copy_skills(plugin_dirs, out)

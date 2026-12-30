@@ -3,7 +3,14 @@ description: Reviews code for performance bottlenecks, inefficient algorithms, a
 mode: subagent
 permission:
   edit: deny
-  task: deny
+  subagent: deny
+  webfetch: deny
+  websearch: deny
+  skill: deny
+  question: deny
+  todowrite: deny
+  browser: deny
+  mcp: deny
 ---
 
 # Performance Reviewer

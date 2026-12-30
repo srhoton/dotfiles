@@ -23,8 +23,8 @@ node --test scripts/tests/claude-hooks.test.mjs
 |---|---|
 | `CLAUDE.md` | `AGENTS.md`: tool names rewritten, the model-tier rule dropped |
 | `*_rules.md` | `rules/`, loaded through `instructions` in `opencode.json` |
-| `agents/` | `agents/` as `mode: subagent`. A missing Write/Edit or Task tool becomes `edit: deny` or `task: deny`. |
-| `commands/` | `commands/`, except the ones `settings.json` `skillOverrides` turns off |
+| `agents/` | `agents/` as `mode: subagent`. Claude `tools:` is an allowlist, so every action the agent was not granted becomes an explicit `deny` (e.g. a read-only reviewer denies `edit`, `subagent`, `webfetch`, `websearch`, `skill`, `question`, `todowrite`, `browser`, `mcp`). |
+| `commands/` | `commands/`, except the ones `settings.json` `skillOverrides` turns off. Claude-only idioms are rewritten to opencode equivalents (Workflow fanout becomes parallel task dispatches; `Explore`/`general-purpose` and `model:` pins become `explore`/`general` on the session model; artifact publishing becomes local files). |
 | Enabled plugins' skills (AWS agent toolkit) | `skills/`, with the toolkit's Apache-2.0 `LICENSE` and `NOTICE` |
 | MCP servers (`.claude.json`, `~/.claude.json`, enabled plugins, plus the Port.io connector) | `opencode.json` `mcp`. Env values are written as `{env:NAME}`, never copied. |
 | Hooks in `~/.claude/settings.json` | `plugins/claude-hooks.js` reads them at startup and runs the same scripts with Claude's stdin JSON. Exit 2 blocks a tool call. |
@@ -37,7 +37,12 @@ Scripts in `~/.claude/bin`, `~/.claude/knowledge`, and `~/.claude/scratch` are r
 ### Not carried over
 
 - Statusline, cloud routines, and Claude-only UI settings (theme, tui, remote control).
-- The Workflow tool. `/review` and `/reviewit` use their parallel-subagent path instead.
+- The Workflow tool. `/review` and `/reviewit` use their parallel-subagent path instead, with a `finding-verifier` pass for CRITICAL/HIGH findings and a findings JSON file for `fanout-report`/`risk-score`.
+- Per-agent hooks: opencode has no agent-level hooks, so the `implementer` Stop gate (`implementer-gate.sh`) is dropped. The orchestrator's own `repo-gate` re-run remains the authority.
+- Path-scoped rules: `opencode.json` loads every `rules/*.md` on every session. Each generated rule opens with an `Applies to:` line naming its files.
+- `disable-model-invocation`, `argument-hint`, `allowed-tools` and `model` on commands, and `model`/`color` on agents. Commands are always user-invocable; agents inherit the session model.
+- `permissions.deny` and `defaultMode` from `settings.json`: safety in opencode rests on `plugins/claude-hooks.js` being installed.
+- The `aws-secrets-manager` skill (not copied from any enabled plugin) and Claude-only cron/artifact tools: `plan-schedule`'s `Cron*` steps and `gap-step`/`plan-next` publishing fall back to the session's scheduling mechanism and local staged files under `~/.claude/scratch/`.
 - claude.ai connectors other than Atlassian and Port.io (US region, `https://mcp.us.port.io/v1`): Slack, Google, and the rest.
 
 ### One-time setup

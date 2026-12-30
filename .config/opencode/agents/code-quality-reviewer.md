@@ -3,7 +3,14 @@ description: Reviews code quality, ensuring adherence to best practices, linting
 mode: subagent
 permission:
   edit: deny
-  task: deny
+  subagent: deny
+  webfetch: deny
+  websearch: deny
+  skill: deny
+  question: deny
+  todowrite: deny
+  browser: deny
+  mcp: deny
 ---
 
 # Code Quality Reviewer

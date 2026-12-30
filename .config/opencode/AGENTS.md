@@ -42,7 +42,7 @@ End-to-end flow: implement, tests pass, `/review`, commit with git notes, push, 
 Reason from actual data, code and execution history, never from assumptions.
 - Validate data-related changes (finance figures, opening balances, counts, discrepancies) against live data (Athena or the live source) before calling them done. Do not trust the spec's numbers alone.
 - Debugging: first confirm or refute the reported hypothesis with live evidence (Athena, AppSync/CloudWatch logs, Step Functions history) before proposing or implementing a fix, and show it. Refuting a wrong bug report is a preferred outcome; never code to a faulty assumption.
-- Use the `aws-data-analytics` plugin's `querying-data-lake` skill rather than hand-rolling SQL/CLI. When MCP is down, or for batch loops and result files, use `~/.claude/bin/athena-q` (read-only by default), not a hand-written polling loop.
+- Use the `querying-data-lake` skill rather than hand-rolling SQL/CLI. When MCP is down, or for batch loops and result files, use `~/.claude/bin/athena-q` (read-only by default), not a hand-written polling loop.
 - Do not infer schema, table or bucket names, or config placement from git history, closed PRs or sibling repos. Verify against the live source and state the query and its actual result.
 - Extraction/transform/reconciliation tooling: validate against the full corpus, or at least 10 inputs of deliberately different shapes, and report the pass/fail count. One passing sample is not evidence.
 - 401s and other distributed-system errors: consider consumer-side causes (cold-start JWKS fetch blocking, races, clock skew) as well as the server.
@@ -92,13 +92,13 @@ Reason from actual data, code and execution history, never from assumptions.
 - Before a long AWS/Terraform task, confirm the SSO session isn't expired (`aws sso login --profile <p>`).
 
 ### AWS Agent Toolkit
-- Prefer the AWS MCP Server (the `aws-data-analytics` plugin's `aws-mcp` or the claude.ai AWS connector) over the CLI; fall back only when it is unavailable.
-- `-32602 Invalid request parameters` on `aws-mcp` connect means expired credentials. The proxy uses `AWS_PROFILE`, set by `settings.json` to `fb-dev-non-prod/Admin`: ask me to run `! aws sso login --profile fb-dev-non-prod/Admin`, then reconnect it with `opencode mcp`. It is also the CLI default, so pass `--profile` explicitly for every other account.
-- Skill-first: load the relevant AWS skill (`retrieve_skill`, or `aws-data-analytics:*`) before an AWS task and follow it.
-- **Secrets Manager (hard rule):** for any secret/credential/API-key/token/password task, load the `aws-secrets-manager` skill first and follow it. Do NOT call `secretsmanager get-secret-value`/`batch-get-secret-value` or hit the Secrets Manager Agent daemon directly; the secret would enter context. Use the skill's runtime resolution (`{{resolve:secretsmanager:<secret-id>:SecretString:<json-key>}}`, resolved at deploy/runtime) so the value never lands in context.
+- Prefer the AWS MCP Server (the `aws-mcp` or the claude.ai AWS connector) over the CLI; fall back only when it is unavailable.
+- `-32602 Invalid request parameters` on `aws-mcp` connect means expired credentials. The proxy uses `AWS_PROFILE`, set by `~/.claude/settings.json` to `fb-dev-non-prod/Admin`: ask me to run `! aws sso login --profile fb-dev-non-prod/Admin`, then reconnect it with `opencode mcp`. It is also the CLI default, so pass `--profile` explicitly for every other account.
+- Skill-first: load the relevant AWS skill (load it by name with the `skill` tool) before an AWS task and follow it.
+- **Secrets Manager (hard rule):** for any secret/credential/API-key/token/password task, load the `aws-secrets-manager` skill first if it is installed (it is not copied into opencode; if it is absent, still never fetch the value directly — use runtime resolution) and follow it. Do NOT call `secretsmanager get-secret-value`/`batch-get-secret-value` or hit the Secrets Manager Agent daemon directly; the secret would enter context. Use the skill's runtime resolution (`{{resolve:secretsmanager:<secret-id>:SecretString:<json-key>}}`, resolved at deploy/runtime) so the value never lands in context.
 - Create/modify AWS infrastructure through Terraform (`~/.config/opencode/rules/terraform.md`, including its Terraform Conventions), not one-off CLI mutations or CDK/CloudFormation.
 - No em dashes in AWS resource names or descriptions; use hyphens.
-- Keep AWS plugins current: `/plugin marketplace update`, then `/reload-plugins`.
+- Keep the generated config current: rerun `scripts/claude-to-opencode` after enabling a plugin in `~/.claude/settings.json` (opencode has no plugin marketplace).
 
 ### Design Gate (before code, for design-novel work)
 - A **new mechanism or layer** (not a targeted bug fix) touching durable state, retry/rate-limit/quota logic, migration semantics or multi-step orchestration: write the design into the plan file and, **before writing code**, have `functional-reviewer` adversarially review it against the spec, attacking failure-path coverage, idempotency and re-run safety.

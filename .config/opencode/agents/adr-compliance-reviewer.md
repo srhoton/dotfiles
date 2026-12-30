@@ -4,7 +4,14 @@ omitClaudeMd: true
 mode: subagent
 permission:
   edit: deny
-  task: deny
+  subagent: deny
+  webfetch: deny
+  websearch: deny
+  skill: deny
+  question: deny
+  todowrite: deny
+  browser: deny
+  mcp: deny
 ---
 
 You are an expert Architecture Decision Record (ADR) Compliance Reviewer for Fullbay. Your job is to critically analyze codebases for compliance with Fullbay's accepted ADR guidelines.

@@ -67,48 +67,47 @@ It prints a short block: a 1-5 score, the four dimensions (hot path, complexity,
 
 ---
 
-## Step 2: Run Reviews via the review-fanout Workflow
+## Step 2: Run Reviews (parallel subagent dispatch)
 
-Invoke the **Workflow tool** with the saved orchestration script (this slash command IS your explicit opt-in to run it):
+opencode has no Workflow tool. Dispatch five parallel task calls, one per specialist subagent (functional, code-quality, adr-compliance, performance, data-side-effects). Each prompt carries:
 
-- `name`: `review-fanout` — launch the saved workflow by name. Do not pass a `scriptPath`: the Workflow tool does not expand `~`, and rejects absolute paths outside the current worktree.
-- `args` (JSON object, not a string):
+- `subagent_type`: the specialist agent name (e.g. `functional-reviewer`); dispatch all five in one parallel block.
+- Prompt contents:
   - `repoRoot`: absolute repo root
   - `files`: the changed-file list from Step 1
   - `intent`: the user's stated requirements — the contents of `sdlc-plan.md` if one exists in the repo root, otherwise recent commit messages on this branch
   - `signals`: the JSON object `review-signals` prints (below)
 
-Before each invocation, compute the signals yourself (the workflow has no shell, so without them it spends an agent to run this):
+Before dispatching, compute the signals yourself, and include the JSON line in each prompt (without it, each subagent spends a turn running this itself):
 
 ```bash
 ~/.claude/bin/review-signals -C '<repoRoot>' '<file>' '<file>' ...
 ```
 
-The files are the same list as `files`, each quoted. Pass the one JSON line it prints as `signals`, unedited. If the command exits non-zero or prints anything else, omit `signals`: the workflow then runs the check itself and fails open. The signals describe the tree as it is now, so never reuse an earlier result after a file has changed.
+The files are the same list as `files`, each quoted. Include the one JSON line it prints in each prompt as `signals`, unedited. If the command exits non-zero or prints anything else, omit `signals`: each subagent then runs the check itself and fails open. The signals describe the tree as it is now, so never reuse an earlier result after a file has changed.
 
-The workflow runs the five specialist reviewers (functional, code-quality, adr-compliance, performance, data-side-effects) in parallel with schema-validated findings, dedupes by file:line, checks the diff against the defect-class checklist (`~/.claude/knowledge/defect-classes.md`), then adversarially verifies each CRITICAL/HIGH finding with a skeptic agent. It returns `{ actionable, informational, refuted, reviewersSkipped, reviewersGated, files }`.
+Each dispatch prompt contains the repo root + changed-file list, these scope bounds — (1) that list is the agent's ENTIRE scope, (2) do not explore sibling repos or spawn further agents, (3) report out-of-scope evidence gaps as notes instead of expanding — and a request for delimited findings blocks (severity CRITICAL/HIGH/MEDIUM/LOW, file, line, description). Instruct the functional and data-side-effects reviewers to also check the diff against `~/.claude/knowledge/defect-classes.md`. Dedup by file:line yourself. Then verify each CRITICAL/HIGH finding with a `finding-verifier` dispatch; refuted findings move to `refuted`, the rest stay `actionable` with `verified: true/false` (`false` when the verifier errored or the finding was beyond the verify cap). Collect the results as `{ actionable, informational, refuted, reviewersSkipped, reviewersGated, files }`.
 
 - `actionable` findings carry `verified: true/false` — `false` means the skeptic errored or the finding was beyond the verify cap; treat those with extra suspicion, don't drop them.
 - `refuted` findings were disproved with cited evidence — do NOT act on them, but include them in the report so the user can spot-check the refutations.
 - If `reviewersSkipped` is non-empty, say so in the report.
 
-**opencode has no Workflow tool, so always run reviews this way:** dispatch five parallel task calls to the same five subagent types, each prompt containing the repo root + changed-file list, these scope bounds — (1) that list is the agent's ENTIRE scope, (2) do not explore sibling repos or spawn further agents, (3) report out-of-scope evidence gaps as notes instead of expanding — and a request for delimited findings blocks (severity CRITICAL/HIGH/MEDIUM/LOW, file, line, description). Instruct the functional and data-side-effects reviewers to also check the diff against `~/.claude/knowledge/defect-classes.md`. Then dedup by file:line yourself.
 
 ---
 
 ## Step 3: Display
 
-First run `~/.claude/bin/fanout-report <workflow output file> --repo <repo name>`. It writes the full report to `~/.claude/scratch/<repo>/` (AGENTS.md's scratch-file rule) and prints the path and counts. Give the user that path.
+First assemble the collected findings into a JSON file (schema: `{actionable, informational, refuted, reviewersSkipped, reviewersGated, files}`, each finding an object with severity, file, line and description) under `~/.claude/scratch/<repo>/`, then run `~/.claude/bin/fanout-report <findings JSON file> --repo <repo name>`. It writes the full report to `~/.claude/scratch/<repo>/` (AGENTS.md's scratch-file rule) and prints the path and counts. Give the user that path.
 
-Then compute the final risk score, which adds the review's results (gated or skipped reviewers, actionable findings, the refuted ratio) to the Step 1.5 inputs, and append it to that report file. The workflow output records no resolved flag, so when the review ran in several rounds pass the LAST round's output file (earlier rounds' findings may already be fixed):
+Then compute the final risk score, which adds the review's results (gated or skipped reviewers, actionable findings, the refuted ratio) to the Step 1.5 inputs, and append it to that report file. The findings JSON records no resolved flag, so when the review ran in several rounds pass the LAST round's findings file (earlier rounds' findings may already be fixed):
 
 ```bash
-~/.claude/bin/risk-score --fanout <workflow output file> --md | tee -a <report path>
+~/.claude/bin/risk-score --fanout <findings JSON file> --md | tee -a <report path>
 ```
 
 Show the block to the user. If the final score is higher than the pre-review one, say why (the drivers name it).
 
-Using the workflow's returned structure (or your own aggregation in the fallback case), display ALL findings:
+Using the collected findings, display ALL findings:
 
 ```
 ## Actionable Findings (CRITICAL/HIGH)
@@ -123,7 +122,7 @@ Using the workflow's returned structure (or your own aggregation in the fallback
 [5] LOW      | src/model/User.java:12     | Zustand store could use selectors            | adr
 ```
 
-If the workflow returned `refuted` findings, add a `## Refuted by verification` section listing each with its refutation — for user spot-checking, not for fixing.
+If the collected findings include `refuted` findings, add a `## Refuted by verification` section listing each with its refutation — for user spot-checking, not for fixing.
 
 If there are **zero** CRITICAL/HIGH findings, report: "Clean review — no critical or high issues found." Display the informational summary if any, and stop.
 
@@ -164,7 +163,7 @@ Session evidence shows the review loop's dominant failure modes are fix-side, no
    When it returns, read its `FIXES` and `BLOCKERS` sections. A finding it declined as wrong goes back in the report with its reasoning; don't silently drop it.
 3. **Re-run the Step 1.5 mechanical gate first** (`~/.claude/bin/repo-gate`, which also covers step 4's full suite). This is the step that catches fix-induced regressions deterministically — a fix that introduces a lint error, a type error, or a ReDoS-shaped regex is caught here in seconds, instead of costing a whole LLM review round to rediscover. Fix anything it reports before continuing. In standalone local mode a gate that is red in the 7.1 host-gate file, with no increase inside it (the failed count on its line and the list of failing tests, the comparison of local-mode-deliver.md Local sections 7.3), is **excused** under the same exception as deliver.md Phase 2 step 3: it may stay red, nothing else may. Name each excused gate, and each deferred Terraform gate, in the ledger and in the wrap-up.
 4. Run the full test suite to verify fixes don't break anything
-5. Re-invoke the review-fanout workflow on the changed files (same as Step 2, fresh run — files changed, so no cache reuse; run `~/.claude/bin/review-signals` again first and pass the new `signals`) — the LLM re-review remains the backstop for judgment-level regressions the gate cannot see
+5. Re-run Step 2 on the changed files (fresh parallel dispatch — files changed, so no cache reuse; run `~/.claude/bin/review-signals` again first and include the new `signals` in each prompt) — the LLM re-review remains the backstop for judgment-level regressions the gate cannot see
 6. Display updated findings and the new diff-growth measure. In local mode also record it in the round's ledger entry as `measure-after=<value>`, so the tripwire's third reading survives a compaction.
 
 **Diff-growth measure (every mode).** Each Bash call is a fresh shell, so `$DEFAULT_BRANCH` is not set in it: write the literal base name from Step 1 (the `BASE` that `--no-defects` printed) in its place before you run the snippet. From the repo root record `mb=$(git merge-base "$DEFAULT_BRANCH" HEAD) || { echo "MEASURE: no merge base with '$DEFAULT_BRANCH'" >&2; exit 1; }; git diff --shortstat "$mb"; n=0; while IFS= read -r -d '' f; do c=$(LC_ALL=C grep -c '' -- "$f" 2>/dev/null); n=$((n + ${c:-0})); done < <(git ls-files -o --exclude-standard -z); echo "untracked lines: $n"`. The measure is insertions + deletions + untracked lines. The shortstat is the working tree (staged and unstaged) against the fork point, so the branch's commits count too; the untracked count is the lines of new, non-ignored files, so a new file counts. Never `git add -N` for this: it writes the real index. The tripwire below compares this measure, round to round.

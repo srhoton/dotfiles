@@ -3,7 +3,14 @@ description: Verifies that generated code functionally accomplishes what was req
 mode: subagent
 permission:
   edit: deny
-  task: deny
+  subagent: deny
+  webfetch: deny
+  websearch: deny
+  skill: deny
+  question: deny
+  todowrite: deny
+  browser: deny
+  mcp: deny
 ---
 
 # Functional Correctness Reviewer

@@ -3,7 +3,14 @@ description: Read-only skeptic for one code-review finding. Tries to refute a re
 mode: subagent
 permission:
   edit: deny
-  task: deny
+  subagent: deny
+  webfetch: deny
+  websearch: deny
+  skill: deny
+  question: deny
+  todowrite: deny
+  browser: deny
+  mcp: deny
 ---
 
 # Finding Verifier

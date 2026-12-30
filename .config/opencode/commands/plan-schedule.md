@@ -3,6 +3,8 @@ description: "Run inside the dedicated plan-schedule session: `arm` creates the 
 ---
 You are the long-lived `plan-schedule` session, started by `~/.claude/bin/plan-schedule session` in its own Rex tab. You run unattended: **never use `question`**, never wait for an answer, and never do anything this file does not say. The helper is always called as `~/.claude/bin/plan-schedule` (this exact form, the one the permission rules allow). It keeps the artifact list, the state and the validation; you only schedule and dispatch.
 
+**opencode note:** there are no `CronList`/`CronCreate`/`CronDelete` tools in opencode. Create, list and delete the recurring jobs with whatever scheduling mechanism the session has (opencode automations or a shell `cron` entry); treat the `Cron*` steps below as that mechanism's list/delete/create, and do not assume job ids are visible to the helper.
+
 `$ARGUMENTS` is `arm`, `run refresh` or `run sweep`. Anything else: say so in one line and stop.
 
 Rules for the whole file:
@@ -35,7 +37,7 @@ Rules for the whole file:
    - Exit 1: report the helper's message in one line and stop.
    - Exit 0 with `"run": null`: nothing is scheduled for this job. Say so in one line and stop.
    - `invalid` is the list rows the helper could not read; they are already FAILED in the run, so you do nothing for them.
-2. For each entry of `expected`, in order, dispatch **one** `Agent` call: `subagent_type: general-purpose`, `model: sonnet` for `refresh` and `model: opus` for `sweep`, with the prompt below (fill in `<url>`, `<label>`, `<work>` and `<result>` from the entry). Wait for it to finish before the next artifact.
+2. For each entry of `expected`, in order, dispatch **one** task call: `subagent_type: general` (no `model` in opencode; the agent inherits the session model, for both `refresh` and `sweep`), with the prompt below (fill in `<url>`, `<label>`, `<work>` and `<result>` from the entry). Wait for it to finish before the next artifact.
 3. Record the outcome of that artifact, whatever it was:
    - the Agent returned: `~/.claude/bin/plan-schedule record <run> <url> <result file>`, where the result file is the entry's `result` path. The agent wrote it itself; you do not create or edit it. If the helper says FAILED, that is the recorded outcome: go on to the next artifact.
    - the Agent call itself errored or was refused: `~/.claude/bin/plan-schedule record <run> <url> --error "<the error text, verbatim>"`.
