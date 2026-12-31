@@ -1,0 +1,3 @@
+Tests: bin/tests/local-implement.sh default tier 4324 passed 0 failed; all other bin/tests (42) and hooks/tests (7) suites exit 0; scripts/tests unittest and node tests pass.
+Review: review-fanout, 0 CRITICAL/HIGH; one fix round for 3 MEDIUM + 6 LOW findings. Diff growth: +131/-12 before the round, +180/-21 after.
+Before evidence: new tests failed 47 times against the original script, and 31 times with the round's fixes 1-3 reverted.
