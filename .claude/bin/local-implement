@@ -10,7 +10,7 @@
 #
 # Usage:
 #   local-implement run    --repo <root> --scope <path>... --prompt-file <f> [--base-patch <p>...]
-#                          [--model <id>] [--max-ctx 150000] [--timeout <secs, min(5400, budget left)>]
+#                          [--model <id>] [--max-ctx <n>] [--timeout <secs, min(5400, budget left)>]
 #                          [--stall 1200] [--budget-file <f>]
 #   local-implement gate   --repo <root> --patch <p>... [--probe <cmd>] [--budget-file <f>]
 #   local-implement apply  --repo <root> --run <id> [--baseline-gate <file>]
@@ -23,8 +23,9 @@
 #   local-implement reclaim [<run> | --cache <repo>]
 #   local-implement --build
 #   local-implement --probe [p0|p1|p3|p3b ...] [--repo <root> --sandbox-gate <f> --host-gate <f>]
-#                           [--model <id>] [--max-ctx 150000]
+#                           [--model <id>] [--max-ctx <n>]
 #   local-implement -h | --help
+#   (--max-ctx <n>: the context budget; its default and the other sources are under "Context budget" below)
 #
 #   run        Steps 1-12: lock, preflight, seed, stage A (fetch, tokens), A' (baseline), B (the model, with its
 #              watchdogs and the nudge), D (diff), G (gate), host acceptance and hand back to
@@ -150,11 +151,18 @@
 #
 # ~/.claude/local-model.env has a STRICT format. Every line is one of: blank (whitespace and a CR only); a comment (first
 # non-whitespace character `#`); or `[export<whitespace>]KEY=value`, where KEY (surrounding whitespace allowed) is exactly one of
-# LOCAL_URL, LOCAL_URL_CMD, LOCAL_MODEL, LOCAL_KEY_FILE. Anything else (a line with no '=', such as `LOCAL_URL_CMD echo ...`, a
+# LOCAL_URL, LOCAL_URL_CMD, LOCAL_MODEL, LOCAL_KEY_FILE, LOCAL_MAX_CTX. Anything else (a line with no '=', such as `LOCAL_URL_CMD echo ...`, a
 # different key, `export` alone) is FALLBACK unavailable (exit 10) naming local-model.env, the line number and the key text, never
 # the value. `reclaim` (which never uses the config) only warns on stderr. The first occurrence of a key wins.
 #
-# Environment (tests and unusual setups): LI_CLAUDE_DIR (default ~/.claude), LI_BIN_DIR, LI_CTX_DIR,
+# Context budget (the --max-ctx the preflight and the watchdog use), highest first: the --max-ctx flag, LI_MAX_CTX (environment;
+# empty counts as unset), LOCAL_MAX_CTX in local-model.env (first occurrence wins), 150000. The server must report a context of at
+# least the budget + 8192 (Studio: context_length; llama-server: meta.n_ctx), so a 131072-token llama-server needs LOCAL_MAX_CTX
+# of 122880 or less. A LI_MAX_CTX or LOCAL_MAX_CTX that is not a whole number >= 8192 is FALLBACK unavailable naming it, never a
+# quiet fall back to a lower source. `reclaim` ignores it. report.json records max_ctx and max_ctx_source (flag, LI_MAX_CTX,
+# LOCAL_MAX_CTX or default).
+#
+# Environment (tests and unusual setups): LI_MAX_CTX (above), LI_CLAUDE_DIR (default ~/.claude), LI_BIN_DIR, LI_CTX_DIR,
 # LI_STATE_DIR, LI_PARITY_FILE, LI_KEY_FILE, LI_LOCAL_URL, LI_LOCAL_URL_CMD, LI_URL_CMD_TIMEOUT (seconds the URL command may
 # take; default 10), LI_MODEL, LI_RUN_ID (a run id; refused when the run already holds a
 # pending marker, patch.diff, apply.json or a `dropped` record), LI_NOW (epoch), LI_MISE (the mise binary the
@@ -415,10 +423,11 @@ li_env_bad() {
     printf '%s: local-model.env line %s (key %s) is not KEY=value with a known key; ignored by reclaim\n' "$SELF" "$n" "$name" >&2
     return 0
   fi
-  fallback unavailable "local-model.env line $n (key $name) is not blank, a # comment or [export ]KEY=value with KEY one of LOCAL_URL, LOCAL_URL_CMD, LOCAL_MODEL, LOCAL_KEY_FILE"
+  fallback unavailable "local-model.env line $n (key $name) is not blank, a # comment or [export ]KEY=value with KEY one of LOCAL_URL, LOCAL_URL_CMD, LOCAL_MODEL, LOCAL_KEY_FILE, LOCAL_MAX_CTX"
 }
 
-# li_load_conf [static]: sets LOCAL_URL, LOCAL_URL_SRC, LOCAL_MODEL and KEY_FILE. LOCAL_URL, highest first: LI_LOCAL_URL,
+# li_load_conf [static]: sets LOCAL_URL, LOCAL_URL_SRC, LOCAL_MODEL and KEY_FILE, and reads LOCAL_MAX_CTX into F_MAXCTX /
+# F_MAXCTX_SET (li_resolve_maxctx judges it; `static` never does). LOCAL_URL, highest first: LI_LOCAL_URL,
 # LI_LOCAL_URL_CMD, LOCAL_URL_CMD (env file), LOCAL_URL (env file), the default. The command is run here, once per call,
 # so a call uses one URL throughout. `static` (reclaim, which never contacts the server) does not run a command, so a
 # broken resolver cannot stop a cleanup. `static` still reads LOCAL_MODEL and LOCAL_KEY_FILE (and runs the LOCAL_MODEL check),
@@ -427,9 +436,10 @@ li_load_conf() {
   local mode=${1:-} envf="$CLAUDE_DIR/local-model.env" line k k0 v raw n=0 f_url="" f_cmd="" f_cmd_set=0
   LOCAL_MODEL=${LI_MODEL:-}
   KEY_FILE=${LI_KEY_FILE:-}
+  F_MAXCTX=""; F_MAXCTX_SET=0
   if [ -f "$envf" ]; then
     # STRICT FORMAT: every line is blank, a `#` comment, or `[export<whitespace>]KEY=value` with KEY one of LOCAL_URL,
-    # LOCAL_URL_CMD, LOCAL_MODEL, LOCAL_KEY_FILE. Any other line (no '=', a key with other characters, an unknown key, `export`
+    # LOCAL_URL_CMD, LOCAL_MODEL, LOCAL_KEY_FILE, LOCAL_MAX_CTX. Any other line (no '=', a key with other characters, an unknown key, `export`
     # alone) is li_env_bad: FALLBACK unavailable naming the line number and the key text, never the value (`static` only warns).
     # The whole line is split at the first '=', so a value keeps a trailing '=' (a command may end in one). The key is what
     # precedes that '=' with leading and trailing whitespace trimmed, then `export` plus its whitespace, then trimmed again:
@@ -450,7 +460,7 @@ li_load_conf() {
         *) li_env_bad "$mode" "$n" "${k:-$k0}"; continue ;;
       esac
       case $k in
-        LOCAL_URL|LOCAL_URL_CMD|LOCAL_MODEL|LOCAL_KEY_FILE) ;;
+        LOCAL_URL|LOCAL_URL_CMD|LOCAL_MODEL|LOCAL_KEY_FILE|LOCAL_MAX_CTX) ;;
         *) li_env_bad "$mode" "$n" "${k:-$k0}"; continue ;;
       esac
       raw=${line#*=}
@@ -461,6 +471,7 @@ li_load_conf() {
         LOCAL_URL_CMD) if [ "$f_cmd_set" = 0 ]; then f_cmd_set=1; f_cmd=$(li_unquote "$raw"); fi ;;
         LOCAL_MODEL) [ -n "$LOCAL_MODEL" ] || LOCAL_MODEL=$v ;;
         LOCAL_KEY_FILE) [ -n "$KEY_FILE" ] || KEY_FILE=$v ;;
+        LOCAL_MAX_CTX) if [ "$F_MAXCTX_SET" = 0 ]; then F_MAXCTX_SET=1; F_MAXCTX=$v; fi ;;
       esac
     done < "$envf"
   fi
@@ -481,6 +492,29 @@ li_load_conf() {
   LOCAL_URL=${LOCAL_URL%/}
   KEY_FILE=${KEY_FILE:-$CLAUDE_DIR/local-model.key}
   li_check_conf "$mode"
+}
+
+# li_resolve_maxctx <--max-ctx value or empty>: sets MAXCTX and MAXCTX_SRC. Highest first: the flag, LI_MAX_CTX (empty counts as
+# unset), LOCAL_MAX_CTX in local-model.env, 150000. A bad LI_MAX_CTX or LOCAL_MAX_CTX (not a whole number >= 8192) is FALLBACK
+# unavailable naming that source, never a quiet use of a lower-priority value. Run after li_load_conf.
+# li_flag_maxctx <value>: a --max-ctx flag, given (empty included): a whole number of 1 to 9 digits, normalised to decimal
+# (090000 is 90000, never octal) into FLAG_MAXCTX. Anything else is a usage error. No 8192 floor: a small flag is allowed.
+li_flag_maxctx() {
+  is_uint "${1:-}" && [ ${#1} -le 9 ] && [ "$((10#$1))" -gt 0 ] || die_usage "--max-ctx needs a positive number (1 to 9 digits)"
+  FLAG_MAXCTX=$((10#$1))
+}
+li_resolve_maxctx() {
+  local v src
+  if [ -n "${1:-}" ]; then MAXCTX=$1; MAXCTX_SRC=flag; return 0; fi
+  if [ -n "${LI_MAX_CTX:-}" ]; then v=$LI_MAX_CTX; src=LI_MAX_CTX
+  elif [ "${F_MAXCTX_SET:-0}" = 1 ]; then v=$F_MAXCTX; src=LOCAL_MAX_CTX
+  else MAXCTX=150000; MAXCTX_SRC=default; return 0
+  fi
+  if ! is_uint "$v" || [ ${#v} -gt 9 ] || [ "$((10#$v))" -lt 8192 ]; then
+    case $src in LOCAL_MAX_CTX) src="LOCAL_MAX_CTX in local-model.env" ;; *) src="$src in the environment" ;; esac
+    fallback unavailable "$src must be a whole number of at least 8192"
+  fi
+  MAXCTX=$((10#$v)); MAXCTX_SRC=$src
 }
 
 # li_check_conf [static]: refuses a LOCAL_URL or LOCAL_MODEL this script would mishandle, with a clear error. li_upstream
@@ -1073,7 +1107,8 @@ li_begin_run() {
 }
 
 # ---- preflight (run step 2, 4.3-f, R6-4) ----------------------------------------------------------------------
-# li_models_verdict <models.json> <model> <min context>: prints ok <ctx> | absent | unloaded | ctx <n> | badjson
+# An entry is loaded when `loaded` is true or status.value is "loaded" (Unsloth Studio), or when it has neither key (llama-server).
+# li_models_verdict <models.json> <model> <min context>: prints ok <ctx> | absent | unloaded | ctx <n> <field the n came from: context_length|meta.n_ctx|none> | badjson
 li_models_verdict() {
   python3 -I - "$1" "$2" "$3" <<'PY'
 import json, sys
@@ -1086,11 +1121,23 @@ hit = [m for m in data if m.get("id") == model]
 if not hit:
     print("absent"); sys.exit(0)
 m = hit[0]
-loaded = m.get("loaded") is True or (m.get("status") or {}).get("value") == "loaded"
+st = m.get("status")
+if "loaded" not in m and "status" not in m:
+    # A single-model llama-server lists only the model it serves, with neither key. The check is shape-based: it also needs
+    # llama-server's owned_by or its meta object, so an entry of some other shape stays unloaded.
+    loaded = m.get("owned_by") == "llamacpp" or isinstance(m.get("meta"), dict)
+else:
+    loaded = m.get("loaded") is True or (isinstance(st, dict) and st.get("value") == "loaded")
 if not loaded:
     print("unloaded"); sys.exit(0)
-ctx = int(m.get("context_length") or 0)
-print(("ok %d" % ctx) if ctx >= need else ("ctx %d" % ctx))
+def pos(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+meta = m.get("meta")
+# Studio: context_length. llama.cpp: meta.n_ctx (never n_ctx_train). Unknown stays 0, so the preflight never passes blind.
+cl = pos(m.get("context_length"))
+nc = pos(meta.get("n_ctx") if isinstance(meta, dict) else None)
+ctx, field = (cl, "context_length") if cl else (nc, "meta.n_ctx") if nc else (0, "none")
+print(("ok %d" % ctx) if ctx >= need else ("ctx %d %s" % (ctx, field)))
 PY
 }
 
@@ -1119,6 +1166,7 @@ li_preflight() {
   need=$((maxctx + 8192))
   # which server this run used: the resolved URL and where it came from, never the command
   li_fact local_url "$LOCAL_URL"; li_fact local_url_source "${LOCAL_URL_SRC:-}"
+  li_fact max_ctx "$maxctx"; li_fact max_ctx_source "${MAXCTX_SRC:-}"
   li_need_timeout
   li_docker_up || fallback docker "Docker is not reachable"
   li_require_image
@@ -1136,7 +1184,7 @@ li_preflight() {
     "ok "*) ;;
     absent) fallback unavailable "model $model is not listed by the server" ;;
     unloaded) fallback unavailable "model $model is not loaded" ;;
-    "ctx "*) fallback unavailable "context_length ${verdict#ctx } is below max-ctx $maxctx + 8192" ;;
+    "ctx "*) pc=${verdict#ctx }; fallback unavailable "server context ${pc%% *} (${pc#* }) is below max-ctx $maxctx + 8192" ;;
     *) fallback unavailable "unreadable /v1/models answer" ;;
   esac
   mem=$(li_mem_sample)
@@ -2184,7 +2232,7 @@ PY
 
 cmd_probe() {
   local names=() n need_model=0 need_lock=0 secs=0
-  P1_REPO=""; P1_SANDBOX_GATE=""; P1_HOST_GATE=""; P_MAXCTX=150000; P_MODEL=""
+  P1_REPO=""; P1_SANDBOX_GATE=""; P1_HOST_GATE=""; P_MAXCTX=""; P_MODEL=""
   while [ $# -gt 0 ]; do
     case $1 in
       p0|p1|p3|p3b) names+=("$1"); shift ;;
@@ -2192,12 +2240,13 @@ cmd_probe() {
       --sandbox-gate) need_arg "$@"; P1_SANDBOX_GATE=$2; shift 2 ;;
       --host-gate) need_arg "$@"; P1_HOST_GATE=$2; shift 2 ;;
       --model) need_arg "$@"; P_MODEL=$2; shift 2 ;;
-      --max-ctx) need_arg "$@"; is_uint "$2" || die_usage "--max-ctx needs a number"; P_MAXCTX=$2; shift 2 ;;
+      --max-ctx) need_arg "$@"; li_flag_maxctx "$2"; P_MAXCTX=$FLAG_MAXCTX; shift 2 ;;
       *) die_usage "unknown --probe argument: $1" ;;
     esac
   done
   [ ${#names[@]} -gt 0 ] || names=(p0 p3)
   li_load_conf
+  li_resolve_maxctx "$P_MAXCTX"; P_MAXCTX=$MAXCTX
   MODEL=${P_MODEL:-$LOCAL_MODEL}
   [ -z "$MODEL" ] || is_model_id "$MODEL" || die_usage "--model has characters a model id cannot"
   for n in "${names[@]}"; do
@@ -4926,7 +4975,7 @@ li_run_stages() {
 # ---- run / gate / apply / rollback ----------------------------------------------------------------------------------
 # Sets the globals RUN_* from the `run` arguments.
 parse_run_args() {
-  RUN_REPO=""; RUN_PROMPT=""; RUN_MODEL=""; RUN_MAXCTX=150000; RUN_TIMEOUT=""; RUN_STALL=1200; RUN_BUDGET_FILE=""
+  RUN_REPO=""; RUN_PROMPT=""; RUN_MODEL=""; RUN_MAXCTX=""; RUN_TIMEOUT=""; RUN_STALL=1200; RUN_BUDGET_FILE=""
   RUN_SCOPE=(); RUN_BASEPATCH=()
   local got
   while [ $# -gt 0 ]; do
@@ -4934,7 +4983,7 @@ parse_run_args() {
       --repo) need_arg "$@"; RUN_REPO=$2; shift 2 ;;
       --prompt-file) need_arg "$@"; RUN_PROMPT=$2; shift 2 ;;
       --model) need_arg "$@"; RUN_MODEL=$2; shift 2 ;;
-      --max-ctx) need_arg "$@"; RUN_MAXCTX=$2; shift 2 ;;
+      --max-ctx) need_arg "$@"; li_flag_maxctx "$2"; RUN_MAXCTX=$FLAG_MAXCTX; shift 2 ;;
       --timeout) need_arg "$@"; RUN_TIMEOUT=$2; shift 2 ;;
       --stall) need_arg "$@"; RUN_STALL=$2; shift 2 ;;
       --budget-file) need_arg "$@"; RUN_BUDGET_FILE=$2; shift 2 ;;
@@ -4956,7 +5005,6 @@ parse_run_args() {
   [ ${#RUN_SCOPE[@]} -gt 0 ] || die_usage "run needs --scope"
   [ -n "$RUN_PROMPT" ] || die_usage "run needs --prompt-file"
   [ -f "$RUN_PROMPT" ] || die_usage "--prompt-file is not a file: $RUN_PROMPT"
-  is_uint "$RUN_MAXCTX" && [ "$RUN_MAXCTX" -gt 0 ] || die_usage "--max-ctx needs a positive number"
   is_uint "$RUN_STALL" && [ "$RUN_STALL" -gt 0 ] || die_usage "--stall needs a positive number of seconds"
   [ -z "$RUN_TIMEOUT" ] || { is_uint "$RUN_TIMEOUT" && [ "$RUN_TIMEOUT" -gt 0 ] || die_usage "--timeout needs a positive number of seconds"; }
   [ -z "$RUN_MODEL" ] || is_model_id "$RUN_MODEL" || die_usage "--model has characters a model id cannot"
@@ -4978,6 +5026,7 @@ cmd_run() {
   local left tb deadline
   parse_run_args "$@"
   li_load_conf
+  li_resolve_maxctx "$RUN_MAXCTX"; RUN_MAXCTX=$MAXCTX
   MODEL=${RUN_MODEL:-$LOCAL_MODEL}
   [ -n "$MODEL" ] || die "no model id (LOCAL_MODEL in $CLAUDE_DIR/local-model.env, or --model)"
   li_repo_root "$RUN_REPO"

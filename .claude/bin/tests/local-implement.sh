@@ -691,7 +691,7 @@ CAT
   : > "$W/fd/calls.log"
   git -C "$W/repo" init -q 2>/dev/null; printf 'prompt\n' > "$W/prompt.md"
   export LI_CLAUDE_DIR="$W/claude" FAKE_DIR="$W/fd" LI_RUN_ID="$RUN_ID" LI_NOW="$NOW0"
-  unset LI_STATE_DIR LI_PARITY_FILE LI_KEY_FILE LI_LOCAL_URL LI_LOCAL_URL_CMD LI_URL_CMD_TIMEOUT LI_MODEL FAKE_BREAK_SHAPE FAKE_BUILD_FAIL FAKE_FAIL_CP FAKE_FAIL_CHOWN FAKE_FREE_PCT
+  unset LI_STATE_DIR LI_PARITY_FILE LI_KEY_FILE LI_LOCAL_URL LI_LOCAL_URL_CMD LI_URL_CMD_TIMEOUT LI_MODEL LI_MAX_CTX FAKE_BREAK_SHAPE FAKE_BUILD_FAIL FAKE_FAIL_CP FAKE_FAIL_CHOWN FAKE_FREE_PCT
   unset FAKE_FAIL_VOLINSPECT FAKE_FAIL_VOLRM FAKE_HANG_VOLRM FAKE_FAIL_LOCKINSPECT LI_DOCKER_RM_TIMEOUT LI_APPLY_BEFORE_APPLY
   unset FAKE_OOM FAKE_FAIL_EXEC FAKE_FAIL_RUNNING LI_XS_OUT_MAX LI_XS_ERR_MAX LI_STREAM_ERR_MAX LI_DEADLINE_SCAN_T LI_WATCH_INTERVAL LI_WATCH_FAILS LI_WATCH_EXEC_T LI_STREAM_MAX LI_STOP_ON_COMPACT LI_GRADLE_HOME LI_GRADLE_CA_MIRROR TF_TOKEN_app_harness_io FONT_AWESOME_AUTH_TOKEN
   IMG_ID="sha256:$(printf 'a%.0s' $(seq 64))"
@@ -1766,6 +1766,113 @@ li reclaim
 eq "env-file strict: reclaim still reads the file's LOCAL_MODEL past a malformed line and refuses a bad one (exit 1)" 1 "$RC"
 has "env-file strict: ...naming LOCAL_MODEL" "$ERR" "LOCAL_MODEL"
 # the user's real file: exactly LOCAL_URL=, LOCAL_MODEL=, LOCAL_KEY_FILE= (each with '='), dummy values; it parses as it always did
+# ---- llama.cpp /v1/models entries, and the context budget (LOCAL_MAX_CTX / LI_MAX_CTX / --max-ctx)
+# mverdict <models.json text> <need>: li_models_verdict for model qwen4, stderr kept (a traceback would show)
+mverdict() { printf '%s' "$1" > "$WORK/mv.json"; bash -c '. "$1"; li_models_verdict "$2" qwen4 "$3"' _ "$LI" "$WORK/mv.json" "$2" 2>&1; }
+LCPP='{"models":[{"name":"qwen4","model":"qwen4"}],"object":"list","data":[{"id":"qwen4","aliases":["qwen4"],"tags":[],"object":"model","owned_by":"llamacpp","meta":{"vocab_type":2,"n_vocab":248320,"n_ctx":131072,"n_ctx_train":1048576,"ftype":"Q8_0"}}]}'
+eq "llama.cpp entry (no loaded/status, meta.n_ctx) is ok with its context when need fits" "ok 131072" "$(mverdict "$LCPP" 131072)"
+eq "llama.cpp entry: need above n_ctx is ctx 131072 (n_ctx_train is not used)" "ctx 131072 meta.n_ctx" "$(mverdict "$LCPP" 131073)"
+eq "Studio loaded entry is ok (unchanged)" "ok 190464" "$(mverdict '{"data":[{"id":"qwen4","loaded":true,"context_length":190464}]}' 158192)"
+eq "Studio status.value loaded is ok (unchanged)" "ok 190464" "$(mverdict '{"data":[{"id":"qwen4","status":{"value":"loaded"},"context_length":190464}]}' 158192)"
+eq "Studio unloaded entry stays unloaded" "unloaded" "$(mverdict '{"data":[{"id":"qwen4","loaded":false,"status":{"value":"unloaded"},"context_length":190464,"meta":{"n_ctx":190464}}]}' 1000)"
+eq "status loading is unloaded" "unloaded" "$(mverdict '{"data":[{"id":"qwen4","status":{"value":"loading"},"meta":{"n_ctx":190464}}]}' 1000)"
+eq "a status that is not an object is unloaded, no traceback" "unloaded" "$(mverdict '{"data":[{"id":"qwen4","status":"loaded","meta":{"n_ctx":190464}}]}' 1000)"
+eq "a bare entry (neither loaded/status nor owned_by/meta) is unloaded" "unloaded" "$(mverdict '{"data":[{"id":"qwen4"}]}' 1000)"
+for badctx in '"131072"' '-1' 'true' '0' '1.5' 'null' '[]'; do
+  eq "meta.n_ctx $badctx is treated as absent: ctx 0, no traceback" "ctx 0 none" "$(mverdict '{"data":[{"id":"qwen4","meta":{"n_ctx":'"$badctx"'}}]}' 1000)"
+done
+eq "meta that is not an object: ctx 0" "unloaded" "$(mverdict '{"data":[{"id":"qwen4","meta":"x"}]}' 1000)"
+eq "no key, no owned_by/meta, but a context_length: unloaded (shape-based)" "unloaded" "$(mverdict '{"data":[{"id":"qwen4","context_length":190464}]}' 1000)"
+eq "no key, owned_by llamacpp and no meta: loaded, ctx 0 none" "ctx 0 none" "$(mverdict '{"data":[{"id":"qwen4","owned_by":"llamacpp"}]}' 1000)"
+eq "no key, a meta object without n_ctx: ctx 0 none" "ctx 0 none" "$(mverdict '{"data":[{"id":"qwen4","meta":{}}]}' 1000)"
+eq "context_length is named as the field when it is the source" "ctx 5000 context_length" "$(mverdict '{"data":[{"id":"qwen4","loaded":true,"context_length":5000}]}' 6000)"
+eq "a bad context_length falls to meta.n_ctx" "ok 131072" "$(mverdict '{"data":[{"id":"qwen4","context_length":"big","meta":{"n_ctx":131072}}]}' 1000)"
+eq "context_length wins over meta.n_ctx" "ok 190464" "$(mverdict '{"data":[{"id":"qwen4","context_length":190464,"meta":{"n_ctx":131072}}]}' 1000)"
+# the budget, through a real run (exit 1: preflight passed, no commit); report.json records max_ctx and max_ctx_source
+# mc <label> <budget> <source> [run args...]: runs with whatever env the caller set, then checks the facts
+mc() {
+  local l=$1 b=$2 sx=$3; shift 3
+  li run --repo "$W/repo" --scope src --prompt-file "$W/prompt.md" "$@"
+  eq "max-ctx: $l: preflight passed (exit 1)" 1 "$RC"
+  eq "max-ctx: $l: budget $b from $sx" "$b|$sx" "$(python3 -I -c 'import json,sys;f=json.load(open(sys.argv[1]))["facts"];print("%s|%s" % (f.get("max_ctx"), f.get("max_ctx_source")))' "$W/claude/state/local-runs/$RUN_ID/report.json")"
+}
+new_world mc1; uenv 'LOCAL_URL=http://127.0.0.1:8888'
+mc "nothing set" 150000 default
+new_world mc2; uenv 'LOCAL_URL=http://127.0.0.1:8888' 'LOCAL_MAX_CTX=120000'
+mc "LOCAL_MAX_CTX in the file" 120000 LOCAL_MAX_CTX
+new_world mc2b; uenv 'LOCAL_MAX_CTX=120000' 'LOCAL_MAX_CTX=abc'
+mc "the first LOCAL_MAX_CTX wins" 120000 LOCAL_MAX_CTX
+new_world mc2c; uenv '  export LOCAL_MAX_CTX =120000'
+mc "export and spaces around the key" 120000 LOCAL_MAX_CTX
+new_world mc3; uenv 'LOCAL_MAX_CTX=120000'
+mc "--max-ctx beats the file" 90000 flag --max-ctx 90000
+new_world mc4; uenv 'LOCAL_MAX_CTX=120000'
+LI_MAX_CTX=100000 mc "LI_MAX_CTX beats the file" 100000 LI_MAX_CTX
+new_world mc5; uenv 'LOCAL_MAX_CTX=120000'
+LI_MAX_CTX=100000 mc "the flag beats LI_MAX_CTX" 90000 flag --max-ctx 90000
+new_world mc6; uenv 'LOCAL_MAX_CTX=120000'
+LI_MAX_CTX='' mc "an empty LI_MAX_CTX is unset" 120000 LOCAL_MAX_CTX
+new_world mc7; uenv 'LOCAL_MAX_CTX=abc'
+mc "a bad file value does not matter when the flag is given" 90000 flag --max-ctx 90000
+# a llama-server with a 131072 context passes through the whole preflight once the budget fits
+new_world mc8; uenv 'LOCAL_MAX_CTX=120000'
+printf '{"models":[{"name":"test/model-1"}],"data":[{"id":"test/model-1","meta":{"n_ctx":131072,"n_ctx_train":1048576}}]}' > "$FAKE_DIR/models.json"
+mc "llama.cpp server, n_ctx 131072, budget 120000" 120000 LOCAL_MAX_CTX
+new_world mc9; uenv 'LOCAL_URL=http://127.0.0.1:8888'
+printf '{"data":[{"id":"test/model-1","meta":{"n_ctx":131072}}]}' > "$FAKE_DIR/models.json"
+li run --repo "$W/repo" --scope src --prompt-file "$W/prompt.md"
+eq "llama.cpp server, n_ctx 131072, default budget 150000: exit 10" 10 "$RC"; has "...names the value and the field it came from" "$OUT" "server context 131072 (meta.n_ctx) is below max-ctx 150000 + 8192"
+# a bad value is FALLBACK unavailable naming LOCAL_MAX_CTX and where it came from, never another key's value
+for badv in abc '' 100 8191 ' 120000' '-5' '12.5' '99999999999999999999'; do
+  new_world mcb; uenv 'LOCAL_URL=http://secmc.example.com:1' "LOCAL_MAX_CTX=$badv"
+  lir
+  eq "max-ctx: LOCAL_MAX_CTX=[$badv]: exit 10" 10 "$RC"
+  has "max-ctx: LOCAL_MAX_CTX=[$badv]: names LOCAL_MAX_CTX and local-model.env" "$OUT" "LOCAL_MAX_CTX in local-model.env must be a whole number of at least 8192"
+  lacks "max-ctx: LOCAL_MAX_CTX=[$badv]: no other key's value" "$OUT$ERR" "secmc.example"
+  eq "max-ctx: LOCAL_MAX_CTX=[$badv]: no curl call, so no quiet 150000" "" "$(curl_log)"
+done
+new_world mcb2; uenv 'LOCAL_MAX_CTX=120000'
+LI_MAX_CTX=abc lir
+eq "max-ctx: LI_MAX_CTX=abc is FALLBACK unavailable naming LI_MAX_CTX" 10 "$RC"; has "...message" "$OUT" "LI_MAX_CTX in the environment must be a whole number"
+new_world mcb3; uenv 'LOCAL_MAX_CTX=abc'
+li reclaim
+eq "max-ctx: reclaim with a bad LOCAL_MAX_CTX still works" 0 "$RC"
+lacks "max-ctx: ...and says nothing about it" "$OUT$ERR" "LOCAL_MAX_CTX"
+new_world mcb4; uenv 'LOCAL_MAX_CTX=abc'
+LI_MAX_CTX=zzz li reclaim
+eq "max-ctx: reclaim with a bad LI_MAX_CTX still works" 0 "$RC"
+# the flag: normalised, bounded, and a usage error (exit 1) whenever it is given badly, empty and 0 included, for run and probe
+new_world mf1; uenv 'LOCAL_MAX_CTX=120000'
+mc "a flag with a leading zero (090000) is 90000, not octal" 90000 flag --max-ctx 090000
+for badf in '' 0 000 abc -5 1234567890 99999999999999999999; do
+  new_world mf2; uenv 'LOCAL_MAX_CTX=120000'
+  li run --repo "$W/repo" --scope src --prompt-file "$W/prompt.md" --max-ctx "$badf"
+  eq "max-ctx flag [$badf]: run is a usage error (exit 1)" 1 "$RC"; has "max-ctx flag [$badf]: run says so" "$ERR" "--max-ctx needs a positive number"
+  eq "max-ctx flag [$badf]: run made no curl call" "" "$(curl_log)"
+  li --probe p3 --max-ctx "$badf"
+  eq "max-ctx flag [$badf]: probe is a usage error (exit 1)" 1 "$RC"; has "max-ctx flag [$badf]: probe says so" "$ERR" "--max-ctx needs a positive number"
+done
+new_world mf3; uenv 'LOCAL_MAX_CTX=120000'
+LI_MAX_CTX=100 lir
+eq "max-ctx: a bad LI_MAX_CTX (100) over a valid LOCAL_MAX_CTX is exit 10" 10 "$RC"; has "...naming LI_MAX_CTX" "$OUT" "LI_MAX_CTX in the environment must be a whole number"
+# the probe path resolves the budget the same way (llama.cpp n_ctx 131072 + LOCAL_MAX_CTX 125000 needs 133192: refused, naming 125000)
+new_world mf4; uenv 'LOCAL_MAX_CTX=125000'
+printf '{"data":[{"id":"test/model-1","meta":{"n_ctx":131072}}]}' > "$FAKE_DIR/models.json"
+li --probe p3
+eq "probe: LOCAL_MAX_CTX is its budget (exit 10)" 10 "$RC"; has "...125000 + 8192" "$OUT" "server context 131072 (meta.n_ctx) is below max-ctx 125000 + 8192"
+new_world mf5; uenv 'LOCAL_MAX_CTX=abc'
+li --probe p3
+eq "probe: a bad LOCAL_MAX_CTX is exit 10" 10 "$RC"; has "...naming LOCAL_MAX_CTX" "$OUT" "LOCAL_MAX_CTX in local-model.env must be a whole number"
+new_world mf6; uenv 'LOCAL_MAX_CTX=90000'
+printf '{"data":[{"id":"test/model-1","meta":{"n_ctx":131072}}]}' > "$FAKE_DIR/models.json"
+li --probe p3 --max-ctx 0125000
+eq "probe: the flag beats LOCAL_MAX_CTX (125000 + 8192 does not fit 131072; leading zero normalised)" 10 "$RC"; has "...names 125000" "$OUT" "is below max-ctx 125000 + 8192"
+# an unknown key is still loud, and the message lists LOCAL_MAX_CTX among the allowed keys
+new_world mcu; uenv 'LOCAL_URL=http://127.0.0.1:8888' 'LOCAL_MAXCTX=120000'
+lir
+eq "env-file strict: an unknown key (LOCAL_MAXCTX) is exit 10" 10 "$RC"
+has "env-file strict: ...naming the key" "$OUT" "(key LOCAL_MAXCTX)"
+has "env-file strict: ...and listing LOCAL_MAX_CTX among the allowed keys" "$OUT" "LOCAL_KEY_FILE, LOCAL_MAX_CTX"
 new_world ucreal; printf 'LOCAL_URL=http://real.example.com:1234\nLOCAL_MODEL=org/real-model:q4\nLOCAL_KEY_FILE=%s\n' "/k/real.key" > "$W/claude/local-model.env"
 eq "env-file strict: the three-line real shape parses identically" "http://real.example.com:1234|org/real-model:q4|/k/real.key" "$(ucparse)"
 new_world ucreal2; printf 'LOCAL_URL=\nLOCAL_MODEL=\nLOCAL_KEY_FILE=\n' > "$W/claude/local-model.env"
@@ -2933,7 +3040,7 @@ has "the answer line names the run, patch, gate, report and base volume" "$OUT" 
 if [ "$RC" -ne 0 ]; then echo "      stderr: $ERR" | head -20; echo "      stdout: $OUT" | head; fi
 eq "report.json: outcome, mode, exit" "ACCEPTED|run|0|None" "$(rj 'd["outcome"] + "|" + d["mode"] + "|" + str(d["exit"]) + "|" + str(d["failed_stage"])')"
 eq "report.json: a timing for every stage the run went through" "accept,baseline,diff,gate,install,model,nudge,seed" "$(rj '",".join(sorted(d["stages"]))')"
-eq "report.json: the facts every stage recorded" "accept,baseline,baseline_gate_rc,deferred_gates,gate_rc,install_log,judge,local_url,local_url_source,model_model,probe_rc,report,scan,seed,tripwire" "$(rj '",".join(sorted(d["facts"]))')"
+eq "report.json: the facts every stage recorded" "accept,baseline,baseline_gate_rc,deferred_gates,gate_rc,install_log,judge,local_url,local_url_source,max_ctx,max_ctx_source,model_model,probe_rc,report,scan,seed,tripwire" "$(rj '",".join(sorted(d["facts"]))')"
 eq "runs.jsonl: one row for the run" 1 "$(wc -l < "$W/claude/state/local-runs/runs.jsonl" | tr -d ' ')"
 check "patch.diff is the patch stage D made, byte for byte" cmp -s "$RO/patch.diff" "$FAKE_DIR/patch.diff"
 check "stage G was handed the same patch" cmp -s "$FAKE_DIR/gate_patch.diff" "$FAKE_DIR/patch.diff"
@@ -5898,7 +6005,7 @@ if [ "${LI_DOCKER_TESTS:-}" = 1 ]; then
   # The upstream is a closed port: the probes never reach the real model server with a fake key.
   printf 'LOCAL_URL=http://127.0.0.1:9\nLOCAL_MODEL=test/model-1\nLOCAL_KEY_FILE=%s\n' "$DK/claude/local-model.key" > "$DK/claude/local-model.env"
   export LI_CLAUDE_DIR="$DK/claude"
-  unset FAKE_DIR LI_RUN_ID LI_NOW LI_STATE_DIR LI_PARITY_FILE LI_KEY_FILE LI_LOCAL_URL LI_MODEL
+  unset FAKE_DIR LI_RUN_ID LI_NOW LI_STATE_DIR LI_PARITY_FILE LI_KEY_FILE LI_LOCAL_URL LI_MODEL LI_MAX_CTX
   PRE_IMAGES=$(docker images --format '{{.Repository}}:{{.Tag}}' | sort -u)
   PRE_CACHES=$(docker volume ls -q | grep '^li-cache-' | sort -u || true)  # the shared caches the tier's runs create are removed at the end
   dk_cleanup() {
